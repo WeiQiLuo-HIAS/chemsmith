@@ -272,22 +272,30 @@ def render_png(
             stroke_c = _hex_to_rgba(item.stroke, 255) if item.stroke else None
             sw = max(1, int(round(item.stroke_width * s)))
             if item.gradient_sphere and fill_c:
-                draw.ellipse(box, fill=fill_c)
-                # Soft highlight crescent at upper-left
+                # Smooth ChemDraw-authentic 3D sShaded orbital radial gradient
                 r0, g0, b0, _ = fill_c
-                for k_ring, frac in enumerate((0.82, 0.58, 0.34)):
+                # Slightly deepen outer rim when borderless so soft blush spheres stay crisp on white
+                rim_scale = 0.965 if not stroke_c else 1.0
+                r_base = max(0, min(255, int(round(r0 * rim_scale))))
+                g_base = max(0, min(255, int(round(g0 * rim_scale))))
+                b_base = max(0, min(255, int(round(b0 * rim_scale))))
+                n_steps = 24
+                for k_step in range(n_steps):
+                    t_s = k_step / float(n_steps - 1)
+                    frac = 1.0 - 0.84 * (t_s ** 0.92)
                     rrx, rry = rx * frac, ry * frac
-                    hx = cx - rx * 0.22 * (1.0 - frac * 0.4)
-                    hy = cy - ry * 0.24 * (1.0 - frac * 0.4)
-                    t_blend = (k_ring + 1) / 4.2
+                    shift = (1.0 - frac) * 0.34
+                    hx = cx - rx * shift * 0.88
+                    hy = cy - ry * shift * 0.95
+                    t_blend = t_s ** 1.15
                     col_b = (
-                        int(r0 + (255 - r0) * t_blend),
-                        int(g0 + (255 - g0) * t_blend),
-                        int(b0 + (255 - b0) * t_blend),
-                        215,
+                        int(round(r_base + (255 - r_base) * t_blend)),
+                        int(round(g_base + (255 - g_base) * t_blend)),
+                        int(round(b_base + (255 - b_base) * t_blend)),
+                        255,
                     )
                     draw.ellipse([hx - rrx, hy - rry, hx + rrx, hy + rry], fill=col_b)
-                if stroke_c:
+                if stroke_c and sw > 0:
                     draw.ellipse(box, outline=stroke_c, width=sw)
             else:
                 draw.ellipse(box, fill=fill_c, outline=stroke_c, width=sw if stroke_c else 0)

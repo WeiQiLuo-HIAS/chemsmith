@@ -2,23 +2,86 @@
 
 from __future__ import annotations
 
+import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape
 
 from ..core.rich_text import parse_atom_label, parse_rich_text, resolve_atom_label_layout
+try:
+    from ..core.rich_text import flip_left_chem_label as _flip_left_chem_label
+except ImportError:  # pragma: no cover - fallback when rich_text lacks flip_left_chem_label
+    _flip_left_chem_label = None
 from ..layout.models import (
     AssembledMolecule,
     AssembledScene,
     ensure_builtin_colors,
+    is_sshaded_sphere,
     resolve_ring_double_position,
+    resolve_scene_color_table,
 )
 from ..layout.scene_primitives import (
     ensure_failed_arrow_label_clearance,
     scene_bbox,
     scene_heteroatom_label_bounds,
 )
+
+
+_FALLBACK_LEFT_FLIPS: Dict[str, str] = {
+    "CF3": "F3C", "CCl3": "Cl3C", "CBr3": "Br3C", "CI3": "I3C",
+    "OCF3": "F3CO", "SCF3": "F3CS", "SF5": "F5S",
+    "NO2": "O2N", "CN": "NC", "CHO": "OHC",
+    "CO2Me": "MeO2C", "CO2Et": "EtO2C", "CO2Bn": "BnO2C", "CO2tBu": "tBuO2C", "CO2H": "HO2C",
+    "SO2Me": "MeO2S", "SO2Ph": "PhO2S", "SO2CF3": "F3CO2S",
+    "PPh3": "Ph3P", "AuPPh3": "Ph3PAu",
+    "CH2CF3": "F3CCH2", "CH2OH": "HOH2C",
+    "NHAc": "AcHN", "NHBoc": "BocHN", "NHFmoc": "FmocHN", "NHTroc": "TrocHN",
+    "NHTs": "TsHN", "NHNs": "NsHN", "NHMs": "MsHN", "NHCbz": "CbzHN",
+    "NPhth": "PhthN", "NMe2": "Me2N", "NEt2": "Et2N",
+}
+
+
+def _safe_flip_left_chem_label(text: str) -> str:
+    if _flip_left_chem_label is not None:
+        return _flip_left_chem_label(text)
+    s = str(text or "").strip()
+    if not s or len(s) < 2:
+        return text
+    if s in _FALLBACK_LEFT_FLIPS:
+        return _FALLBACK_LEFT_FLIPS[s]
+    if s.startswith("Au") and len(s) >= 3 and not s.endswith("Au"):
+        return _safe_flip_left_chem_label(s[2:]) + "Au"
+    if s[0] == "O" and not s[1].isdigit() and not s.startswith(("Os", "Og")) and not s.endswith("O"):
+        return s[1:] + "O"
+    if s[0] == "S" and not s[1].isdigit() and not s.startswith(("Si", "Se", "Sn", "Sb", "Sc", "Sm", "Sr")) and not s.endswith("S"):
+        return s[1:] + "S"
+    if s.startswith("NH") and len(s) >= 3 and not s.endswith(("N", "HN")):
+        return s[2:] + "HN"
+    return s
+
+
+def _format_sshaded_orbital_xml(
+    id_val: int,
+    z_val: int,
+    color_idx: int,
+    cx_s: str,
+    cy_s: str,
+    cx_r_s: str,
+    cy_r_s: str,
+    orbital_type: str = "sShaded",
+) -> str:
+    otype = str(orbital_type or "sShaded").strip() or "sShaded"
+    olow = otype.lower()
+    oval_type = "Circle Shaded" if "shaded" in olow else ("Circle Filled" if "filled" in olow else "Circle")
+    return (
+        f'  <graphic id="{id_val}" Z="{z_val}" color="{color_idx}" '
+        f'GraphicType="Orbital" OvalType="{oval_type}" OrbitalType="{escape(otype)}" '
+        f'BoundingBox="{cx_r_s} {cy_s} {cx_s} {cy_s}" '
+        f'Center3D="{cx_s} {cy_s} 0.0" '
+        f'MajorAxisEnd3D="{cx_r_s} {cy_s} 0.0" '
+        f'MinorAxisEnd3D="{cx_s} {cy_r_s} 0.0"/>'
+    )
 
 
 def _hex_to_rgb01(hx: str) -> Tuple[float, float, float]:
@@ -78,7 +141,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
     symbol_font_id = int(style.get("symbol_font_id", 7))
     symbol_font_name = str(style.get("symbol_font_name", "Symbol"))
 
-    colors_dict, cidx_map = ensure_builtin_colors(style)
+    colors_dict, cidx_map = resolve_scene_color_table(scene)
 
     ensure_failed_arrow_label_clearance(scene, style)
 
@@ -179,8 +242,12 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
             f'BoundingBox="{sx(p1[0])} {sy(p1[1])} {sx(p2[0])} {sy(p2[1])}" '
             f'color="{int(dv.get("color_idx", 3))}" LineWidth="{lw:.2f}"/>'
         )
+    deferred_scene_spheres: List[Dict[str, Any]] = []
     for gr in getattr(scene, "graphics", []):
         gkind = gr.get("kind", "")
+        if gkind in ("orbital_sphere", "sphere"):
+            deferred_scene_spheres.append(gr)
+            continue
         gcol = int(gr.get("color_idx", 3))
         glw = float(gr.get("line_width", 1.2))
         if gkind == "orbital_lobe":
@@ -262,8 +329,10 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                     f'<s font="{label_font_id}" size="{label_size:.1f}" face="1" color="{bx.color_idx}">{escape(bx.caption)}</s></t>'
                 )
 
-        # 2. Emit sphere link stubs (trimmed at sphere rim so bond never cuts into sphere label)
-        for sp in mol.spheres:
+        # 2. Emit legacy Oval sphere link stubs (trimmed at sphere rim so bond never cuts into sphere label)
+        legacy_spheres = [sp for sp in mol.spheres if not is_sshaded_sphere(sp)]
+        sshaded_spheres = [sp for sp in mol.spheres if is_sshaded_sphere(sp)]
+        for sp in legacy_spheres:
             if sp.attach_atom_id and sp.attach_atom_id in mol.nodes:
                 an = mol.nodes[sp.attach_atom_id]
                 dx_sp = sp.cx - an["x"]
@@ -281,8 +350,8 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                     f'color="{lcol}"{disp_attr}{lw_attr}/>'
                 )
 
-        # 3. Emit Shaded Oval/Orbital spheres (Circle Shaded -> radial gradient fill!) + high-Z centered labels
-        for sp in mol.spheres:
+        # 3. Emit legacy Shaded Oval spheres (Circle Shaded -> radial gradient fill!)
+        for sp in legacy_spheres:
             lines.append(
                 f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" '
                 f'GraphicType="Oval" OvalType="Circle Shaded" FillType="Shaded" '
@@ -291,7 +360,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 f'MinorAxisEnd3D="{sx(sp.cx)} {sy(sp.cy + sp.radius)} 0" '
                 f'color="{sp.color_idx}"/>'
             )
-        # Emit sphere labels AFTER molecule nodes/bonds so Z ordering stays clean, or keep track cleanly
+        # Native sShaded orbital spheres & sphere labels are emitted AFTER </fragment> so bond < sphere < label!
 
         # 4. Emit molecular fragment (<fragment>)
         frag_id = idg.next_id()
@@ -344,6 +413,34 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 fd = nd["fragment_data"]
                 tl = fd["text_layout"]
                 just = tl["justification"]
+                tx_f = float(tl["x"])
+                ty_f = float(tl["y"])
+                nb_ids_f = [x for x in adj_mol.get(aid, []) if x in mol.nodes]
+                left_geom_f = False
+                right_geom_f = False
+                if len(nb_ids_f) == 1:
+                    nb_f = mol.nodes[nb_ids_f[0]]
+                    dx_f = float(nd["x"]) - float(nb_f["x"])
+                    dy_f = float(nd["y"]) - float(nb_f["y"])
+                    len_f = math.hypot(dx_f, dy_f)
+                    if len_f > 1e-4:
+                        left_geom_f = dx_f < -0.35 * len_f
+                        right_geom_f = dx_f > 0.35 * len_f
+                is_rev_f = (not tl.get("preserve_ltr")) and (
+                    left_geom_f or (bool(tl.get("reversed_visual")) and not right_geom_f)
+                )
+                if is_rev_f and just != "Right":
+                    just = "Right"
+                    tx_f = float(nd["x"]) + 0.39 * label_size
+                frag_disp = _safe_flip_left_chem_label(str(fd["label"])) if is_rev_f else str(fd["label"])
+                frag_spans = parse_atom_label(
+                    frag_disp,
+                    default_color_idx=col,
+                    default_size=label_size,
+                    label_font_id=label_font_id,
+                    symbol_font_id=symbol_font_id,
+                    style=style,
+                )
                 lines.append(
                     f'    <n id="{nid}" p="{px} {py}" Z="{nz}" NodeType="Fragment" NeedsClean="yes" '
                     f'color="{col}" LabelJustification="{just}">'
@@ -378,8 +475,8 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                     )
                 lines.append("      </fragment>")
                 lines.append(
-                    f'      <t p="{sx(tl["x"])} {sy(tl["y"])}" Justification="{just}" LabelJustification="{just}">'
-                    f'<s font="{label_font_id}" size="{label_size:.1f}" color="{col}">{escape(fd["label"])}</s></t>'
+                    f'      <t p="{sx(tx_f)} {sy(ty_f)}" Justification="{just}" LabelJustification="{just}">'
+                    f'{_spans_to_s_xml(frag_spans)}</t>'
                 )
                 lines.append("    </n>")
             else:
@@ -446,14 +543,39 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                             nh_val = 0
                     nh_attr = f' NumHydrogens="{nh_val}"'
                 col_attr = f' color="{col}"' if col != 3 else ""
+                ldisp_val = nd.get("label_display")
+                ldisp_attr = f' LabelDisplay="{escape(str(ldisp_val))}"' if ldisp_val else ""
                 extra_custom = nd.get("custom_text")
                 exp_lbl = nd.get("explicit_label")
                 shown_lbl = extra_custom or exp_lbl or ("H" if el == 1 else None)
                 if shown_lbl and not nd.get("suppress_label"):
                     lbl_node = nd if (extra_custom or exp_lbl) else {**nd, "explicit_label": shown_lbl}
-                    disp_lbl, just, tx, ty = resolve_atom_label_layout(
-                        lbl_node, nbr_xs_map.get(aid, []), bond_len=bond_len, label_size=label_size
-                    )
+                    explicit_just = str(nd.get("label_justification") or "").strip()
+                    if explicit_just.lower() == "center":
+                        disp_lbl = str(shown_lbl)
+                        just = "Center"
+                        tx = float(nd["x"])
+                        ty = float(nd["y"]) + 0.35 * label_size
+                    elif explicit_just.lower() in ("left", "right"):
+                        disp_lbl = str(shown_lbl)
+                        just = "Right" if explicit_just.lower() == "right" else "Left"
+                        tx = float(nd["x"]) + (0.36 * label_size if just == "Right" else -0.36 * label_size)
+                        ty = float(nd["y"]) + 0.39 * label_size
+                    else:
+                        disp_lbl, just, tx, ty = resolve_atom_label_layout(
+                            lbl_node, nbr_xs_map.get(aid, []), bond_len=bond_len, label_size=label_size
+                        )
+                        nb_ids_g = [x for x in adj_mol.get(aid, []) if x in mol.nodes]
+                        if len(nb_ids_g) == 1:
+                            nb_g = mol.nodes[nb_ids_g[0]]
+                            dx_g = float(nd["x"]) - float(nb_g["x"])
+                            dy_g = float(nd["y"]) - float(nb_g["y"])
+                            len_g = math.hypot(dx_g, dy_g)
+                            if len_g > 1e-4 and dx_g < -0.35 * len_g:
+                                just = "Right"
+                                tx = float(nd["x"]) + 0.36 * label_size
+                                if disp_lbl == str(shown_lbl):
+                                    disp_lbl = _safe_flip_left_chem_label(str(shown_lbl))
                     if nt_val == "GenericNickname" and just == "Right" and ("(" in disp_lbl or ")" in disp_lbl):
                         nt_val = "Nickname"
                     nt_attr = f' NodeType="{nt_val}"' if nt_val not in ("", "Element") else ""
@@ -466,7 +588,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                         style=style,
                     )
                     lines.append(
-                        f'    <n id="{nid}" p="{px} {py}" Z="{nz}"{nt_attr}{el_attr}{chg_attr}{rad_attr}{iso_attr}{nh_attr}{col_attr}>'
+                        f'    <n id="{nid}" p="{px} {py}" Z="{nz}"{nt_attr}{el_attr}{chg_attr}{rad_attr}{iso_attr}{nh_attr}{col_attr}{ldisp_attr}>'
                     )
                     lines.append(
                         f'      <t p="{sx(tx)} {sy(ty)}" Justification="{just}" LabelJustification="{just}">'
@@ -476,7 +598,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 else:
                     nt_attr = f' NodeType="{nt_val}"' if nt_val not in ("", "Element") else ""
                     lines.append(
-                        f'    <n id="{nid}" p="{px} {py}" Z="{nz}"{nt_attr}{el_attr}{chg_attr}{rad_attr}{iso_attr}{nh_attr}{col_attr}/>'
+                        f'    <n id="{nid}" p="{px} {py}" Z="{nz}"{nt_attr}{el_attr}{chg_attr}{rad_attr}{iso_attr}{nh_attr}{col_attr}{ldisp_attr}/>'
                     )
 
         # Write bonds
@@ -602,13 +724,45 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                         f'BoundingBox="{sx(rx)} {sy(ry)} {sx(rx + 10.0)} {sy(ry)}" color="{rcol}"/>'
                     )
 
-        # 5. Sphere centered labels AFTER bonds & fragment so high Z renders crisply on sphere!
+        # 4d. Native ChemDraw sShaded orbital spheres AFTER </fragment> so bond < sphere < bold label!
+        for sp in sshaded_spheres:
+            if sp.attach_atom_id and sp.attach_atom_id in mol.nodes:
+                an = mol.nodes[sp.attach_atom_id]
+                lcol = sp.link_color_idx if sp.link_color_idx is not None else 3
+                disp_attr = f' LineType="{sp.display_link}"' if sp.display_link else ""
+                lw_attr = f' LineWidth="{bold_width:.2f}"' if sp.display_link == "Bold" else ""
+                lines.append(
+                    f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" GraphicType="Line" '
+                    f'BoundingBox="{sx(sp.cx)} {sy(sp.cy)} {sx(an["x"])} {sy(an["y"])}" '
+                    f'color="{lcol}"{disp_attr}{lw_attr}/>'
+                )
+            lines.append(
+                _format_sshaded_orbital_xml(
+                    id_val=idg.next_id(),
+                    z_val=idg.next_z(),
+                    color_idx=sp.color_idx,
+                    cx_s=sx(sp.cx),
+                    cy_s=sy(sp.cy),
+                    cx_r_s=sx(sp.cx + sp.radius),
+                    cy_r_s=sy(sp.cy + sp.radius),
+                    orbital_type=sp.orbital_type or "sShaded",
+                )
+            )
+
+        # 5. Sphere centered labels AFTER bonds & sShaded spheres so high Z renders crisply on top!
         for sp in mol.spheres:
+            if not str(sp.label or "").strip():
+                continue
+            sp_sz = (
+                float(sp.label_size)
+                if sp.label_size is not None
+                else (round(0.554 * bond_len, 1) if is_sshaded_sphere(sp) else label_size * 0.85)
+            )
             lines.append(
                 f'  <t id="{idg.next_id()}" Z="{idg.next_z()}" '
-                f'p="{sx(sp.cx)} {sy(sp.cy + 0.34 * (label_size * 0.85))}" '
+                f'p="{sx(sp.cx)} {sy(sp.cy + 0.34 * sp_sz)}" '
                 f'CaptionJustification="Center" Justification="Center" LabelJustification="Center">'
-                f'<s font="{label_font_id}" size="{label_size * 0.85:.1f}" face="1" color="{sp.text_color_idx}">{escape(sp.label)}</s></t>'
+                f'<s font="{label_font_id}" size="{sp_sz:.1f}" face="1" color="{sp.text_color_idx}">{escape(sp.label)}</s></t>'
             )
 
         # 5b. Per-molecule graphics (e.g. symmetric anhydride curved parentheses) & captions (e.g. subscript "2")
@@ -616,7 +770,23 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
             gkind = gr.get("kind", "")
             gcol = int(gr.get("color_idx", 3))
             glw = float(gr.get("line_width", 1.2))
-            if gkind == "orbital_lobe":
+            if gkind in ("orbital_sphere", "sphere"):
+                cx_m, cy_m = gr["center"]
+                r_m = float(gr.get("radius", 0.60 * bond_len))
+                otype = str(gr.get("orbital_type", "sShaded") or "sShaded")
+                lines.append(
+                    _format_sshaded_orbital_xml(
+                        id_val=idg.next_id(),
+                        z_val=idg.next_z(),
+                        color_idx=gcol,
+                        cx_s=sx(cx_m),
+                        cy_s=sy(cy_m),
+                        cx_r_s=sx(cx_m + r_m),
+                        cy_r_s=sy(cy_m + r_m),
+                        orbital_type=otype,
+                    )
+                )
+            elif gkind == "orbital_lobe":
                 cx_m, cy_m = gr["center"]
                 tx_om, ty_om = gr["tip"]
                 otype = gr.get("orbital_type", "pFilled")
@@ -679,6 +849,25 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 + _spans_to_s_xml(spans_mc)
                 + "</t>"
             )
+
+    # 5c. Scene-level sShaded orbital spheres (e.g. substituent legend) emitted AFTER molecules and BEFORE captions
+    for gr in deferred_scene_spheres:
+        cx_o, cy_o = gr["center"]
+        r_o = float(gr.get("radius", 0.60 * bond_len))
+        gcol_o = int(gr.get("color_idx", 3))
+        otype_o = str(gr.get("orbital_type", "sShaded") or "sShaded")
+        lines.append(
+            _format_sshaded_orbital_xml(
+                id_val=idg.next_id(),
+                z_val=idg.next_z(),
+                color_idx=gcol_o,
+                cx_s=sx(cx_o),
+                cy_s=sy(cy_o),
+                cx_r_s=sx(cx_o + r_o),
+                cy_r_s=sy(cy_o + r_o),
+                orbital_type=otype_o,
+            )
+        )
 
     # 6. Scene arrows (linear, curved, dashed, retrosynthetic, double-headed, no-go) and multi-span captions
     for arr in scene.arrows:

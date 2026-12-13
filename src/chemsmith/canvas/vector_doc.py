@@ -23,11 +23,17 @@ from ..core.rich_text import (
     parse_rich_text,
     resolve_atom_label_layout,
 )
+try:
+    from ..core.rich_text import flip_left_chem_label as _flip_left_chem_label
+except ImportError:  # pragma: no cover - fallback when rich_text lacks flip_left_chem_label
+    _flip_left_chem_label = None
 from ..layout.models import (
     AssembledMolecule,
     AssembledScene,
     ensure_builtin_colors,
+    is_sshaded_sphere,
     resolve_ring_double_position,
+    resolve_scene_color_table,
 )
 from ..layout.scene_primitives import (
     ensure_failed_arrow_label_clearance,
@@ -416,14 +422,19 @@ _LEFT_FORMULA_FLIPS = {
     "NEt2": "Et2N",
     "CO2Me": "MeO2C",
     "CO2Et": "EtO2C",
+    "CO2Bn": "BnO2C",
+    "CO2tBu": "tBuO2C",
     "CO2H": "HO2C",
     "CH2CF3": "F3CCH2",
     "CF3": "F3C",
     "CCl3": "Cl3C",
+    "CBr3": "Br3C",
+    "CI3": "I3C",
     "OCF3": "F3CO",
     "SCF3": "F3CS",
     "SF5": "F5S",
     "PPh3": "Ph3P",
+    "AuPPh3": "Ph3PAu",
     "OTs": "TsO",
     "OMs": "MsO",
     "CN": "NC",
@@ -431,17 +442,32 @@ _LEFT_FORMULA_FLIPS = {
     "CHO": "OHC",
     "SO2Me": "MeO2S",
     "SO2Ph": "PhO2S",
+    "SO2CF3": "F3CO2S",
     "CH2OH": "HOH2C",
 }
 
+_ALREADY_REVERSED_LEFT_LABELS: Set[str] = set(_LEFT_FORMULA_FLIPS.values()) | {
+    "OHC", "O2N", "NC", "HO", "HS", "H2N", "H3C",
+    "BnO", "BzO", "AcO", "MeO", "EtO", "PhO", "TsO", "MsO", "TfO", "PivO",
+    "PMBO", "MOMO", "THPO", "AllO", "NapO", "LevO", "TMSO", "TESO", "TBSO", "TIPSO", "TBDPSO",
+    "FmocO", "BocO", "CbzO", "AllocO", "TrocO", "iPrO", "tBuO", "nBuO", "ArO", "RO", "PGO",
+    "TolS", "PhS", "MeS", "EtS", "ArS", "RS", "Ph3P", "Ph3PAu", "PhthN",
+}
 
-def _flip_superatom_for_left(label: str) -> str:
-    """Flip Fragment superatom labels for left-side display (OBn->BnO, STol->TolS, NHAc->AcHN)."""
+
+def _flip_superatom_for_left(label: str, *, skip_if_reversed: bool = False) -> str:
+    """Flip Fragment/GenericNickname substituent labels for left-side display (CF3->F3C, AuPPh3->Ph3PAu, OBn->BnO)."""
     s = str(label or "").strip()
     if not s or s in _PRESERVE_LTR_FRAGMENTS:
         return s
+    if skip_if_reversed and s in _ALREADY_REVERSED_LEFT_LABELS:
+        return s
+    if _flip_left_chem_label is not None:
+        return _flip_left_chem_label(s)
     if s in _LEFT_FORMULA_FLIPS:
         return _LEFT_FORMULA_FLIPS[s]
+    if s.startswith("Au") and len(s) >= 3 and not s.endswith("Au"):
+        return _flip_superatom_for_left(s[2:]) + "Au"
     if s.startswith("O") and len(s) >= 2:
         return flip_prefix_oxygen_label(s)
     if s.startswith("S") and len(s) >= 2 and not s.startswith(("Si", "Se", "Sn", "Sb")) and not s.endswith("S"):
@@ -560,6 +586,65 @@ def _heteroatom_display(
     return ((tuple(runs),), "center", x, ty)
 
 
+def _compute_wavy_half_waves(length: float, target_hw: float = 4.2) -> int:
+    """Choose exact integer half-waves fitting length cleanly (period within ~[0.85x, 1.15x] of target_hw)."""
+    if length <= 1e-4:
+        return 2
+    n_lo = max(2, int(math.floor(length / target_hw)))
+    n_hi = max(2, int(math.ceil(length / target_hw)))
+    if n_lo == n_hi:
+        return n_lo
+    err_lo = abs((length / (n_lo * target_hw)) - 1.0)
+    err_hi = abs((length / (n_hi * target_hw)) - 1.0)
+    return n_lo if err_lo <= err_hi else n_hi
+
+
+def _estimate_vtext_glyph_box(
+    lines: Tuple[Tuple[VTextRun, ...], ...],
+    align: str,
+    tx: float,
+    ty: float,
+    label_size: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Estimate tight screen-space glyph ink bbox (gx0, gy0, gx1, gy1) of an atom/superatom label."""
+    if not lines or not lines[0]:
+        return None
+    line0 = lines[0]
+    w_tot = 0.0
+    max_sz = 0.0
+    for r in line0:
+        sz = float(r.size or label_size)
+        max_sz = max(max_sz, sz)
+        eff_sz = sz * (0.72 if r.script in ("sub", "super") else 1.0)
+        for ch in str(r.text or ""):
+            if ch in "OQGDMW":
+                w_tot += 0.78 * eff_sz
+            elif ch in "NHCBKRUAX":
+                w_tot += 0.72 * eff_sz
+            elif ch in "SPEFTVYZ":
+                w_tot += 0.66 * eff_sz
+            elif ch in "Ilij1'.,|:; ":
+                w_tot += 0.32 * eff_sz
+            elif ch.isupper():
+                w_tot += 0.68 * eff_sz
+            else:
+                w_tot += 0.54 * eff_sz
+    if w_tot <= 0.1:
+        return None
+    if max_sz <= 0.1:
+        max_sz = label_size
+    al = str(align or "left").strip().lower()
+    if al == "right":
+        gx0, gx1 = tx - w_tot, tx
+    elif al == "center":
+        gx0, gx1 = tx - 0.5 * w_tot, tx + 0.5 * w_tot
+    else:
+        gx0, gx1 = tx, tx + w_tot
+    gy0 = ty - 0.73 * max_sz
+    gy1 = ty + 0.02 * max_sz
+    return (gx0, gy0, gx1, gy1)
+
+
 def _trim_seg(
     p1: Tuple[float, float],
     p2: Tuple[float, float],
@@ -568,6 +653,11 @@ def _trim_seg(
     label_size: float,
     start_h_dir: int = 0,
     end_h_dir: int = 0,
+    *,
+    is_wavy: bool = False,
+    start_box: Optional[Tuple[float, float, float, float]] = None,
+    end_box: Optional[Tuple[float, float, float, float]] = None,
+    line_width: float = 1.59,
 ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
     """Trim bond endpoints directionally away from labeled atom centers so bonds never overlap letters."""
     if not trim_start and not trim_end:
@@ -579,6 +669,47 @@ def _trim_seg(
     if L < 1e-4:
         return p1, p2
     ux, uy = dx / L, dy / L
+    if is_wavy:
+        # Target crisp 1.5-2.5 pt visual ink-to-ink gap from the heteroatom/superatom glyph edge
+        pad = max(2.1, 1.75 + 0.5 * float(line_width))
+        max_trim = 0.44 * L
+
+        def _ray_exit_box(
+            ax: float,
+            ay: float,
+            rx: float,
+            ry: float,
+            box: Optional[Tuple[float, float, float, float]],
+            h_dir: int,
+        ) -> float:
+            if box is not None:
+                bx0, by0, bx1, by1 = box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad
+                ts: List[float] = []
+                if rx > 1e-5:
+                    ts.append((bx1 - ax) / rx)
+                elif rx < -1e-5:
+                    ts.append((bx0 - ax) / rx)
+                if ry > 1e-5:
+                    ts.append((by1 - ay) / ry)
+                elif ry < -1e-5:
+                    ts.append((by0 - ay) / ry)
+                pos_ts = [t for t in ts if t > 0.0]
+                if pos_ts:
+                    return min(min(pos_ts), max_trim)
+            hx = 1.05 * label_size if (h_dir != 0 and rx * h_dir > 0.15) else (0.40 * label_size + pad)
+            hy_w = 0.39 * label_size + pad
+            return min(hx / max(abs(rx), 1e-4), hy_w / max(abs(ry), 1e-4), max_trim)
+
+        if trim_start:
+            ds = _ray_exit_box(x1, y1, ux, uy, start_box, start_h_dir)
+            x1 += ux * ds
+            y1 += uy * ds
+        if trim_end:
+            de = _ray_exit_box(x2, y2, -ux, -uy, end_box, end_h_dir)
+            x2 -= ux * de
+            y2 -= uy * de
+        return (x1, y1), (x2, y2)
+
     base_hx = 0.44 * label_size
     hy = 0.48 * label_size
     if trim_start:
@@ -1005,8 +1136,9 @@ def _emit_bond_items(
         return
 
     if disp_l == "wavy":
-        n_hw = max(4, int(round(length / 4.2)))
-        items.append(VWavy(x1, y1, x2, y2, stroke=color, width=line_width, amplitude=2.3, half_waves=n_hw, z=z_base))
+        n_hw = _compute_wavy_half_waves(length, target_hw=4.2)
+        amp_w = min(2.2, 0.55 * (length / float(n_hw)))
+        items.append(VWavy(x1, y1, x2, y2, stroke=color, width=line_width, amplitude=amp_w, half_waves=n_hw, z=z_base))
         return
 
     items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, cap="round", z=z_base))
@@ -1025,6 +1157,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
     symbol_font_id = int(style.get("symbol_font_id", 7))
     symbol_font_name = str(style.get("symbol_font_name", "Symbol"))
 
+    resolve_scene_color_table(scene)
     ctable = _color_table_from_style(style)
     bg_hex = ctable.get(2, "#FFFFFF")
 
@@ -1099,13 +1232,15 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         p1, p2 = dv["p1"], dv["p2"]
         lt = str(dv.get("line_type", "")).lower()
         if "wavy" in lt:
+            dw_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            dw_hw = _compute_wavy_half_waves(dw_len, target_hw=4.2)
             items.append(
                 VWavy(
                     sx(p1[0]), sy(p1[1]), sx(p2[0]), sy(p2[1]),
                     stroke=_resolve_color_hex(int(dv.get("color_idx", 3)), ctable),
                     width=float(dv.get("line_width", 1.4)),
-                    amplitude=2.2,
-                    half_waves=max(4, int(round(math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / 4.2))),
+                    amplitude=min(2.2, 0.55 * (dw_len / float(dw_hw))) if dw_len > 1e-4 else 2.2,
+                    half_waves=dw_hw,
                     z=10.0,
                 )
             )
@@ -1120,12 +1255,35 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 )
             )
 
-    # 3. Scene-level graphics (orbitals, brackets, arcs, symbols)
+    # 3. Scene-level graphics (orbitals, sShaded spheres, brackets, arcs, symbols)
     for gr in getattr(scene, "graphics", []):
         gkind = gr.get("kind", "")
         gcol = _resolve_color_hex(int(gr.get("color_idx", 3)), ctable)
         glw = float(gr.get("line_width", 1.2))
-        if gkind == "orbital_lobe":
+        if gkind in ("orbital_sphere", "sphere"):
+            cx, cy = gr["center"]
+            r_o = float(gr.get("radius", 0.60 * bond_len))
+            otype = str(gr.get("orbital_type", "sShaded") or "sShaded").lower()
+            is_sh = ("shaded" in otype) or (otype in ("s", "sshaded", "sfilled"))
+            is_fl = ("filled" in otype) or is_sh
+            s_stroke_raw = gr.get("stroke_hex")
+            if not s_stroke_raw and gr.get("stroke_color_idx") is not None:
+                s_stroke_raw = _resolve_color_hex(int(gr["stroke_color_idx"]), ctable)
+            s_stroke = str(s_stroke_raw) if s_stroke_raw else (None if is_fl else gcol)
+            items.append(
+                VOval(
+                    cx=sx(cx),
+                    cy=sy(cy),
+                    rx=r_o,
+                    ry=r_o,
+                    fill=gcol if is_fl else None,
+                    stroke=s_stroke,
+                    stroke_width=float(gr.get("stroke_width", 1.0)) if s_stroke else 0.0,
+                    gradient_sphere=is_sh,
+                    z=40.0,
+                )
+            )
+        elif gkind == "orbital_lobe":
             cx, cy = gr["center"]
             tx_o, ty_o = gr["tip"]
             otype = str(gr.get("orbital_type", "pFilled")).lower()
@@ -1247,41 +1405,137 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
 
         labeled_nodes: Set[str] = set()
         h_dir_map: Dict[str, int] = {}
+        label_boxes: Dict[str, Tuple[float, float, float, float]] = {}
+        resolved_label_vtexts: Dict[str, VText] = {}
         for aid, nd in mol.nodes.items():
+            nbr_xs_chk = [float(mol.nodes[x]["x"]) for x in adj.get(aid, []) if x in mol.nodes]
             if nd.get("node_type") == "Fragment" and nd.get("fragment_data"):
                 labeled_nodes.add(aid)
+                fd = nd["fragment_data"]
+                tl = fd["text_layout"]
+                just_f = str(tl.get("justification", "Left"))
+                tx_f = float(tl["x"])
+                ty_f = float(tl["y"])
+                nb_ids_f = [x for x in adj.get(aid, []) if x in mol.nodes]
+                left_geom_f = False
+                right_geom_f = False
+                if len(nb_ids_f) == 1:
+                    nb_f = mol.nodes[nb_ids_f[0]]
+                    dx_f = float(nd["x"]) - float(nb_f["x"])
+                    dy_f = float(nd["y"]) - float(nb_f["y"])
+                    len_f = math.hypot(dx_f, dy_f)
+                    if len_f > 1e-4:
+                        left_geom_f = dx_f < -0.35 * len_f
+                        right_geom_f = dx_f > 0.35 * len_f
+                is_rev_f = (not tl.get("preserve_ltr")) and (
+                    left_geom_f or (bool(tl.get("reversed_visual")) and not right_geom_f)
+                )
+                if is_rev_f and just_f != "Right":
+                    just_f = "Right"
+                    tx_f = float(nd["x"]) + 0.39 * label_size
+                frag_disp = _flip_superatom_for_left(fd["label"]) if is_rev_f else fd["label"]
+                spans = parse_atom_label(
+                    frag_disp,
+                    default_color_idx=int(nd.get("color_idx", 3)),
+                    default_size=label_size,
+                    label_font_id=int(style.get("label_font_id", 3)),
+                    symbol_font_id=symbol_font_id,
+                    style=style,
+                )
+                runs_l = _runs_from_spans(spans, ctable, label_font_name, symbol_font_id, symbol_font_name)
+                if runs_l:
+                    vt_f = VText(x=sx(tx_f), y=sy(ty_f), lines=runs_l, align=just_f.lower(), halo_fill=None, z=36.0)
+                    resolved_label_vtexts[aid] = vt_f
+                    gbox = _estimate_vtext_glyph_box(runs_l, vt_f.align, vt_f.x, vt_f.y, label_size)
+                    if gbox is not None:
+                        label_boxes[aid] = gbox
             elif (nd.get("custom_text") or nd.get("explicit_label")) and not nd.get("suppress_label"):
                 labeled_nodes.add(aid)
+                shown_raw = str(nd.get("custom_text") or nd.get("explicit_label") or "")
+                explicit_just = str(nd.get("label_justification") or "").strip()
+                if explicit_just.lower() == "center":
+                    disp_lbl = shown_raw
+                    just = "Center"
+                    tx = float(nd["x"])
+                    ty = float(nd["y"]) + 0.35 * label_size
+                elif explicit_just.lower() in ("left", "right"):
+                    disp_lbl = shown_raw
+                    just = "Right" if explicit_just.lower() == "right" else "Left"
+                    tx = float(nd["x"]) + (0.36 * label_size if just == "Right" else -0.36 * label_size)
+                    ty = float(nd["y"]) + 0.39 * label_size
+                else:
+                    disp_lbl, just, tx, ty = resolve_atom_label_layout(nd, nbr_xs_chk, bond_len=bond_len, label_size=label_size)
+                    nb_ids_g = [x for x in adj.get(aid, []) if x in mol.nodes]
+                    if len(nb_ids_g) == 1:
+                        nb_g = mol.nodes[nb_ids_g[0]]
+                        dx_g = float(nd["x"]) - float(nb_g["x"])
+                        dy_g = float(nd["y"]) - float(nb_g["y"])
+                        len_g = math.hypot(dx_g, dy_g)
+                        if len_g > 1e-4 and dx_g < -0.35 * len_g:
+                            just = "Right"
+                            tx = float(nd["x"]) + 0.36 * label_size
+                            if disp_lbl == shown_raw:
+                                disp_lbl = _flip_superatom_for_left(shown_raw)
+                spans = parse_atom_label(
+                    disp_lbl,
+                    default_color_idx=int(nd.get("color_idx", 3)),
+                    default_size=label_size,
+                    label_font_id=int(style.get("label_font_id", 3)),
+                    symbol_font_id=symbol_font_id,
+                    style=style,
+                )
+                chg = int(nd.get("charge", 0) or 0)
+                if chg and not nd.get("suppress_inline_charge"):
+                    spans.append({
+                        "text": _charge_str(chg),
+                        "font": int(style.get("label_font_id", 3)),
+                        "size": label_size,
+                        "face": 64,
+                        "color_idx": int(nd.get("color_idx", 3)),
+                    })
+                runs_l = _runs_from_spans(spans, ctable, label_font_name, symbol_font_id, symbol_font_name)
+                if runs_l:
+                    vt_g = VText(x=sx(tx), y=sy(ty), lines=runs_l, align=just.lower(), halo_fill=None, z=36.0)
+                    resolved_label_vtexts[aid] = vt_g
+                    gbox = _estimate_vtext_glyph_box(runs_l, vt_g.align, vt_g.x, vt_g.y, label_size)
+                    if gbox is not None:
+                        label_boxes[aid] = gbox
             elif not nd.get("suppress_label"):
-                nbr_xs_chk = [float(mol.nodes[x]["x"]) for x in adj.get(aid, []) if x in mol.nodes]
                 nbr_pts_chk = [(float(mol.nodes[x]["x"]), float(mol.nodes[x]["y"])) for x in adj.get(aid, []) if x in mol.nodes]
                 res_chk = _heteroatom_display(
                     nd, inc_bonds_map.get(aid, []), nbr_xs_chk, ctable, label_font_name, label_size, nbr_pts=nbr_pts_chk
                 )
                 if res_chk is not None:
                     labeled_nodes.add(aid)
-                    if len(res_chk[0][0]) >= 2:
-                        if res_chk[1] == "left":
+                    runs_h, align_h, htx, hty = res_chk
+                    vt_h = VText(x=sx(htx), y=sy(hty), lines=runs_h, align=align_h, halo_fill=None, z=36.0)
+                    resolved_label_vtexts[aid] = vt_h
+                    gbox = _estimate_vtext_glyph_box(runs_h, align_h, vt_h.x, vt_h.y, label_size)
+                    if gbox is not None:
+                        label_boxes[aid] = gbox
+                    if len(runs_h[0]) >= 2:
+                        if align_h == "left":
                             h_dir_map[aid] = 1
-                        elif res_chk[1] == "right":
+                        elif align_h == "right":
                             h_dir_map[aid] = -1
 
         # Sphere link stubs
         for sp in mol.spheres:
             if sp.attach_atom_id and sp.attach_atom_id in mol.nodes:
                 an = mol.nodes[sp.attach_atom_id]
-                dx_sp = sp.cx - an["x"]
-                dy_sp = sp.cy - an["y"]
-                dist_sp = math.hypot(dx_sp, dy_sp) or 1.0
-                ux_sp, uy_sp = dx_sp / dist_sp, dy_sp / dist_sp
-                rim_x = sp.cx - ux_sp * sp.radius
-                rim_y = sp.cy - uy_sp * sp.radius
                 p_start = (sx(an["x"]), sy(an["y"]))
-                p_rim = (sx(rim_x), sy(rim_y))
-                p_start, p_rim = _trim_seg(p_start, p_rim, sp.attach_atom_id in labeled_nodes, False, label_size)
+                if is_sshaded_sphere(sp):
+                    p_end_sp = (sx(sp.cx), sy(sp.cy))
+                else:
+                    dx_sp = sp.cx - an["x"]
+                    dy_sp = sp.cy - an["y"]
+                    dist_sp = math.hypot(dx_sp, dy_sp) or 1.0
+                    ux_sp, uy_sp = dx_sp / dist_sp, dy_sp / dist_sp
+                    p_end_sp = (sx(sp.cx - ux_sp * sp.radius), sy(sp.cy - uy_sp * sp.radius))
+                p_start, p_end_sp = _trim_seg(p_start, p_end_sp, sp.attach_atom_id in labeled_nodes, False, label_size)
                 lcol = _resolve_color_hex(sp.link_color_idx if sp.link_color_idx is not None else 3, ctable)
                 lw_sp = bold_width if sp.display_link == "Bold" else line_width
-                items.append(VLine(p_start[0], p_start[1], p_rim[0], p_rim[1], stroke=lcol, width=lw_sp, z=24.0))
+                items.append(VLine(p_start[0], p_start[1], p_end_sp[0], p_end_sp[1], stroke=lcol, width=lw_sp, z=24.0))
 
         # Crossing-bond white gap detection + ordered bond Z (supports both intra-mol and cross-fragment!)
         sorted_bonds = sorted(mol.bonds, key=lambda b: int(b.get("z_boost", 0)))
@@ -1339,6 +1593,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 bond_orders=bond_orders_m,
             )
 
+            disp_low = disp.strip().lower()
             tp1, tp2 = _trim_seg(
                 p1,
                 p2,
@@ -1347,6 +1602,10 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 label_size,
                 start_h_dir=h_dir_map.get(b_id, 0),
                 end_h_dir=h_dir_map.get(e_id, 0),
+                is_wavy=(disp_low == "wavy"),
+                start_box=label_boxes.get(b_id),
+                end_box=label_boxes.get(e_id),
+                line_width=line_width,
             )
             if ksort in cross_under_keys:
                 gap_bg = _bg_fill_at(0.5 * (tp1[0] + tp2[0]), 0.5 * (tp1[1] + tp2[1]), items, bg_hex)
@@ -1368,7 +1627,6 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                         )
                     )
 
-            disp_low = disp.strip().lower()
             wide_end_bold = (
                 (disp_low == "wedgebegin" and e_id in bold_atoms_m)
                 or (disp_low == "wedgeend" and b_id in bold_atoms_m)
@@ -1396,11 +1654,14 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
             ecol = _resolve_color_hex(int(eln.get("color_idx", 3)), ctable)
             elw = float(eln.get("line_width", 1.5))
             if "wavy" in lt_e:
+                ew_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                ew_hw = _compute_wavy_half_waves(ew_len, target_hw=4.0)
                 items.append(
                     VWavy(
                         sx(p1[0]), sy(p1[1]), sx(p2[0]), sy(p2[1]),
-                        stroke=ecol, width=elw, amplitude=2.2,
-                        half_waves=max(4, int(round(math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / 3.8))),
+                        stroke=ecol, width=elw,
+                        amplitude=min(2.2, 0.55 * (ew_len / float(ew_hw))) if ew_len > 1e-4 else 2.2,
+                        half_waves=ew_hw,
                         z=30.0,
                     )
                 )
@@ -1409,80 +1670,9 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
 
         # 4f. Atom labels (Fragments, GenericNicknames, heteroatoms) & radical dots
         for aid, nd in mol.nodes.items():
-            nbr_xs = [float(mol.nodes[x]["x"]) for x in adj.get(aid, []) if x in mol.nodes]
-            if nd.get("node_type") == "Fragment" and nd.get("fragment_data"):
-                fd = nd["fragment_data"]
-                tl = fd["text_layout"]
-                frag_disp = _flip_superatom_for_left(fd["label"]) if tl.get("reversed_visual") else fd["label"]
-                spans = parse_atom_label(
-                    frag_disp,
-                    default_color_idx=int(nd.get("color_idx", 3)),
-                    default_size=label_size,
-                    label_font_id=int(style.get("label_font_id", 3)),
-                    symbol_font_id=symbol_font_id,
-                    style=style,
-                )
-                runs_l = _runs_from_spans(spans, ctable, label_font_name, symbol_font_id, symbol_font_name)
-                if runs_l:
-                    items.append(
-                        VText(
-                            x=sx(tl["x"]),
-                            y=sy(tl["y"]),
-                            lines=runs_l,
-                            align=str(tl.get("justification", "Left")).lower(),
-                            halo_fill=None,
-                            z=36.0,
-                        )
-                    )
-            elif (nd.get("custom_text") or nd.get("explicit_label")) and not nd.get("suppress_label"):
-                disp_lbl, just, tx, ty = resolve_atom_label_layout(nd, nbr_xs, bond_len=bond_len, label_size=label_size)
-                spans = parse_atom_label(
-                    disp_lbl,
-                    default_color_idx=int(nd.get("color_idx", 3)),
-                    default_size=label_size,
-                    label_font_id=int(style.get("label_font_id", 3)),
-                    symbol_font_id=symbol_font_id,
-                    style=style,
-                )
-                # Append charge if set explicitly on custom/explicit node
-                chg = int(nd.get("charge", 0) or 0)
-                if chg and not nd.get("suppress_inline_charge"):
-                    spans.append({
-                        "text": _charge_str(chg),
-                        "font": int(style.get("label_font_id", 3)),
-                        "size": label_size,
-                        "face": 64,
-                        "color_idx": int(nd.get("color_idx", 3)),
-                    })
-                runs_l = _runs_from_spans(spans, ctable, label_font_name, symbol_font_id, symbol_font_name)
-                if runs_l:
-                    items.append(
-                        VText(
-                            x=sx(tx),
-                            y=sy(ty),
-                            lines=runs_l,
-                            align=just.lower(),
-                            halo_fill=None,
-                            z=36.0,
-                        )
-                    )
-            elif not nd.get("suppress_label"):
-                nbr_pts_a = [(float(mol.nodes[x]["x"]), float(mol.nodes[x]["y"])) for x in adj.get(aid, []) if x in mol.nodes]
-                res_h = _heteroatom_display(
-                    nd, inc_bonds_map.get(aid, []), nbr_xs, ctable, label_font_name, label_size, nbr_pts=nbr_pts_a
-                )
-                if res_h is not None:
-                    runs_h, align_h, htx, hty = res_h
-                    items.append(
-                        VText(
-                            x=sx(htx),
-                            y=sy(hty),
-                            lines=runs_h,
-                            align=align_h,
-                            halo_fill=None,
-                            z=36.0,
-                        )
-                    )
+            vt_lbl = resolved_label_vtexts.get(aid)
+            if vt_lbl is not None:
+                items.append(vt_lbl)
 
             # Radical electron dot
             if int(nd.get("radical", 0) or 0) >= 1 and nd.get("node_type") != "Fragment":
@@ -1528,8 +1718,13 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
 
         # 4g. Shaded sugar/legend spheres + labels
         for sp in mol.spheres:
-            scol = _resolve_color_hex(sp.color_idx, ctable, "#F5D0D6")
-            tcol = _resolve_color_hex(sp.text_color_idx, ctable, "#000000")
+            scol = str(sp.fill_hex) if getattr(sp, "fill_hex", None) else _resolve_color_hex(sp.color_idx, ctable, "#F5E3E3")
+            tcol = str(sp.text_color_hex) if getattr(sp, "text_color_hex", None) else _resolve_color_hex(sp.text_color_idx, ctable, "#000000")
+            s_stroke: Optional[str] = None
+            if getattr(sp, "stroke_hex", None):
+                s_stroke = str(sp.stroke_hex)
+            elif getattr(sp, "stroke_color_idx", None) is not None:
+                s_stroke = _resolve_color_hex(int(sp.stroke_color_idx), ctable)
             items.append(
                 VOval(
                     cx=sx(sp.cx),
@@ -1537,28 +1732,57 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                     rx=sp.radius,
                     ry=sp.radius,
                     fill=scol,
-                    stroke="#334155",
-                    stroke_width=1.0,
+                    stroke=s_stroke,
+                    stroke_width=1.0 if s_stroke else 0.0,
                     gradient_sphere=True,
                     z=40.0,
                 )
             )
-            items.append(
-                VText(
-                    x=sx(sp.cx),
-                    y=sy(sp.cy + 0.34 * (label_size * 0.85)),
-                    lines=((VTextRun(sp.label, font_family=label_font_name, size=label_size * 0.85, color=tcol, bold=True),),),
-                    align="center",
-                    z=41.0,
+            if str(sp.label or "").strip():
+                sp_sz = (
+                    float(sp.label_size)
+                    if getattr(sp, "label_size", None) is not None
+                    else (round(0.554 * bond_len, 1) if is_sshaded_sphere(sp) else label_size * 0.85)
                 )
-            )
+                items.append(
+                    VText(
+                        x=sx(sp.cx),
+                        y=sy(sp.cy + 0.34 * sp_sz),
+                        lines=((VTextRun(sp.label, font_family=label_font_name, size=sp_sz, color=tcol, bold=True),),),
+                        align="center",
+                        z=41.0,
+                    )
+                )
 
         # 4h. Per-molecule graphics (e.g. symmetric anhydride parentheses) & captions (e.g. subscript "2")
         for gr in getattr(mol, "graphics", []):
             gkind = gr.get("kind", "")
             gcol = _resolve_color_hex(int(gr.get("color_idx", 3)), ctable)
             glw = float(gr.get("line_width", 1.2))
-            if gkind == "orbital_lobe":
+            if gkind in ("orbital_sphere", "sphere"):
+                cx_m, cy_m = gr["center"]
+                r_m = float(gr.get("radius", 0.60 * bond_len))
+                otype = str(gr.get("orbital_type", "sShaded") or "sShaded").lower()
+                is_sh = ("shaded" in otype) or (otype in ("s", "sshaded", "sfilled"))
+                is_fl = ("filled" in otype) or is_sh
+                s_stroke_m = gr.get("stroke_hex")
+                if not s_stroke_m and gr.get("stroke_color_idx") is not None:
+                    s_stroke_m = _resolve_color_hex(int(gr["stroke_color_idx"]), ctable)
+                s_stroke_m = str(s_stroke_m) if s_stroke_m else (None if is_fl else gcol)
+                items.append(
+                    VOval(
+                        cx=sx(cx_m),
+                        cy=sy(cy_m),
+                        rx=r_m,
+                        ry=r_m,
+                        fill=gcol if is_fl else None,
+                        stroke=s_stroke_m,
+                        stroke_width=float(gr.get("stroke_width", 1.0)) if s_stroke_m else 0.0,
+                        gradient_sphere=is_sh,
+                        z=40.0,
+                    )
+                )
+            elif gkind == "orbital_lobe":
                 cx_m, cy_m = gr["center"]
                 tx_om, ty_om = gr["tip"]
                 otype = str(gr.get("orbital_type", "pFilled")).lower()
@@ -1801,16 +2025,54 @@ def _render_cdxml_page_into(
     bg_hex: str,
     fonts: Dict[int, Tuple[str, bool]],
 ) -> Tuple[float, float]:
-    # First collect coordinates to normalize bounding box
+    # First collect coordinates to normalize bounding box (skipping hidden inner atoms of folded Fragment nodes)
     raw_xs: List[float] = []
     raw_ys: List[float] = []
-    for elem in page.iter():
-        if elem is page:
-            continue
+
+    def _iter_visible_bbox_elems(parent: ET.Element):
+        for ch in parent:
+            yield ch
+            if ch.tag == "n" and ch.attrib.get("NodeType") == "Fragment":
+                # Folded superatoms display only their <t> label, not their hidden inner <fragment> atoms
+                for sub_ch in ch:
+                    if sub_ch.tag != "fragment":
+                        yield sub_ch
+                        yield from _iter_visible_bbox_elems(sub_ch)
+            else:
+                yield from _iter_visible_bbox_elems(ch)
+
+    for elem in _iter_visible_bbox_elems(page):
         if "p" in elem.attrib:
             px, py = _parse_xy_str(elem.attrib["p"])
             raw_xs.append(px)
             raw_ys.append(py)
+            if elem.tag == "t":
+                t_just = elem.attrib.get("Justification", elem.attrib.get("LabelJustification", "Left")).lower()
+                line_ws: List[float] = [0.0]
+                max_sz_t = 0.0
+                for s_el in elem.findall(".//s"):
+                    stxt = s_el.text or ""
+                    ssz = float(s_el.attrib.get("size", label_size))
+                    sfc = int(s_el.attrib.get("face", "0"))
+                    max_sz_t = max(max_sz_t, ssz)
+                    eff_sz = ssz * (0.72 if ((sfc & 96) in (32, 64)) else 1.0)
+                    parts_t = stxt.split("\n")
+                    for idx_pt, part_t in enumerate(parts_t):
+                        if idx_pt > 0:
+                            line_ws.append(0.0)
+                        line_ws[-1] += len(part_t) * 0.58 * eff_sz
+                tw_t = max(line_ws) if line_ws else 0.0
+                if tw_t > 0.5:
+                    if t_just == "right":
+                        raw_xs.append(px - tw_t)
+                    elif t_just == "center":
+                        raw_xs.extend([px - 0.5 * tw_t, px + 0.5 * tw_t])
+                    else:
+                        raw_xs.append(px + tw_t)
+                if max_sz_t > 0.0:
+                    raw_ys.append(py - 0.80 * max_sz_t)
+                    if len(line_ws) > 1:
+                        raw_ys.append(py + (len(line_ws) - 1) * 1.24 * max_sz_t + 0.25 * max_sz_t)
         if "BoundingBox" in elem.attrib:
             bx0, by0, bx1, by1 = _parse_bbox_str(elem.attrib["BoundingBox"])
             raw_xs.extend([bx0, bx1])
@@ -1820,6 +2082,27 @@ def _render_cdxml_page_into(
                 px, py = _parse_xy_str(elem.attrib[k])
                 raw_xs.append(px)
                 raw_ys.append(py)
+        # Include full circular bounds (cx +- rx, cy +- ry) for Oval and s-type Orbital spheres
+        if "Center3D" in elem.attrib and "MajorAxisEnd3D" in elem.attrib:
+            is_sphere_elem = False
+            if elem.tag == "graphic":
+                gt_bb = elem.attrib.get("GraphicType", "")
+                ot_bb = elem.attrib.get("OrbitalType", "").lower()
+                is_sphere_elem = gt_bb == "Oval" or (gt_bb == "Orbital" and ot_bb in ("s", "sshaded", "sfilled"))
+            elif elem.tag == "orbital":
+                ot_bb = elem.attrib.get("OrbitalType", "").lower()
+                is_sphere_elem = ot_bb in ("s", "sshaded", "sfilled")
+            if is_sphere_elem:
+                cx_bb, cy_bb = _parse_xy_str(elem.attrib["Center3D"])
+                mx_bb, my_bb = _parse_xy_str(elem.attrib["MajorAxisEnd3D"])
+                rx_bb = math.hypot(mx_bb - cx_bb, my_bb - cy_bb)
+                if "MinorAxisEnd3D" in elem.attrib:
+                    nx_bb, ny_bb = _parse_xy_str(elem.attrib["MinorAxisEnd3D"])
+                    ry_bb = math.hypot(nx_bb - cx_bb, ny_bb - cy_bb) or rx_bb
+                else:
+                    ry_bb = rx_bb
+                raw_xs.extend([cx_bb - rx_bb, cx_bb + rx_bb])
+                raw_ys.extend([cy_bb - ry_bb, cy_bb + ry_bb])
 
     if raw_xs and raw_ys:
         min_x, max_x = min(raw_xs) - pad, max(raw_xs) + pad
@@ -1849,7 +2132,8 @@ def _render_cdxml_page_into(
             sz = float(s_el.attrib.get("size", label_size))
             col = _resolve_color_hex(int(s_el.attrib.get("color", fallback_col)), ctable)
             fc = int(s_el.attrib.get("face", "0"))
-            script = "super" if (fc & 64) else ("sub" if (fc & 32) else "normal")
+            is_formula = (fc & 96) == 96
+            script = "normal" if is_formula else ("super" if (fc & 64) else ("sub" if (fc & 32) else "normal"))
             parts = txt.split("\n")
             for idx_p, part in enumerate(parts):
                 if idx_p > 0:
@@ -1880,11 +2164,15 @@ def _render_cdxml_page_into(
                     global_cdxml_bond_z[bid] = float(b_el.attrib.get("Z", "1"))
 
     explicit_electron_pts: List[Tuple[float, float]] = []
+    explicit_circle_charge_pts: List[Tuple[float, float]] = []
     for pc in page_children:
         if pc.tag == "graphic" and pc.attrib.get("GraphicType") == "Symbol":
-            if "electron" in pc.attrib.get("SymbolType", "Electron").lower():
-                ex0, ey0, _, _ = _parse_bbox_str(pc.attrib.get("BoundingBox"))
+            st_pc = pc.attrib.get("SymbolType", "Electron").lower()
+            ex0, ey0, _, _ = _parse_bbox_str(pc.attrib.get("BoundingBox"))
+            if "electron" in st_pc:
                 explicit_electron_pts.append((sx(ex0), sy(ey0)))
+            elif "circleplus" in st_pc or "circleminus" in st_pc:
+                explicit_circle_charge_pts.append((sx(ex0), sy(ey0)))
     # Collect fragments for label-bond-halo support (including grouped elements!)
     for child in page_children:
         z_el = float(child.attrib.get("Z", "1"))
@@ -1916,7 +2204,17 @@ def _render_cdxml_page_into(
             elif gtype == "Line":
                 x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
                 if "wavy" in lt_g:
-                    items.append(VWavy(sx(x0), sy(y0), sx(x1), sy(y1), stroke=col_c, width=lw_g, z=20.0 + z_el * 1e-4))
+                    lw_len = math.hypot(x1 - x0, y1 - y0)
+                    lw_hw = _compute_wavy_half_waves(lw_len, target_hw=4.0)
+                    items.append(
+                        VWavy(
+                            sx(x0), sy(y0), sx(x1), sy(y1),
+                            stroke=col_c, width=lw_g,
+                            amplitude=min(2.2, 0.55 * (lw_len / float(lw_hw))) if lw_len > 1e-4 else 2.2,
+                            half_waves=lw_hw,
+                            z=20.0 + z_el * 1e-4,
+                        )
+                    )
                 else:
                     items.append(VLine(sx(x0), sy(y0), sx(x1), sy(y1), stroke=col_c, width=lw_g, dash=dash_g, z=20.0 + z_el * 1e-4))
             elif gtype == "Oval":
@@ -1933,23 +2231,38 @@ def _render_cdxml_page_into(
                     VOval(
                         sx(cx), sy(cy), rx_o, ry_o,
                         fill=col_c if is_fl else None,
-                        stroke="#334155" if is_sh else (col_c if not is_fl else None),
-                        stroke_width=1.0,
+                        stroke=None if is_fl else col_c,
+                        stroke_width=0.0 if is_fl else lw_g,
                         gradient_sphere=is_sh,
-                        z=40.0 if is_sh else (12.0 if is_fl else 22.0),
+                        z=(32.0 + min(3.5, z_el * 1e-4)) if is_sh else (12.0 if is_fl else 22.0),
                     )
                 )
             elif gtype == "Orbital":
                 cx, cy = _parse_xy_str(child.attrib.get("Center3D"))
                 tx_o, ty_o = _parse_xy_str(child.attrib.get("MajorAxisEnd3D"))
                 ot = child.attrib.get("OrbitalType", "").lower()
-                items.append(
-                    VOrbital(
-                        sx(cx), sy(cy), sx(tx_o), sy(ty_o),
-                        fill=col_c if "filled" in ot else None,
-                        stroke=col_c, stroke_width=lw_g, z=18.0,
+                if ot in ("s", "sshaded", "sfilled"):
+                    nx_o, ny_o = _parse_xy_str(child.attrib.get("MinorAxisEnd3D"))
+                    rx_o = math.hypot(tx_o - cx, ty_o - cy)
+                    ry_o = math.hypot(nx_o - cx, ny_o - cy) or rx_o
+                    items.append(
+                        VOval(
+                            sx(cx), sy(cy), rx_o, ry_o,
+                            fill=col_c,
+                            stroke=None,
+                            stroke_width=0.0,
+                            gradient_sphere=True,
+                            z=32.0 + min(3.5, z_el * 1e-4),
+                        )
                     )
-                )
+                else:
+                    items.append(
+                        VOrbital(
+                            sx(cx), sy(cy), sx(tx_o), sy(ty_o),
+                            fill=col_c if ("filled" in ot or "shaded" in ot) else None,
+                            stroke=col_c, stroke_width=lw_g, z=18.0,
+                        )
+                    )
             elif gtype == "Bracket":
                 x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
                 lip_pt = max(4.5, min(10.0, float(child.attrib.get("LipSize", "60")) / 9.0))
@@ -1972,6 +2285,34 @@ def _render_cdxml_page_into(
                 if "electron" in stype_c.lower():
                     explicit_electron_pts.append((sx(x0), sy(y0)))
                 _emit_symbol_items(items, sx(x0), sy(y0), stype_c, abs(x1 - x0) or 10.0, col_c, z=42.0)
+
+        elif child.tag == "orbital":
+            cx, cy = _parse_xy_str(child.attrib.get("Center3D"))
+            tx_o, ty_o = _parse_xy_str(child.attrib.get("MajorAxisEnd3D"))
+            ot = child.attrib.get("OrbitalType", "").lower()
+            lw_o = float(child.attrib.get("LineWidth", line_width))
+            if ot in ("s", "sshaded", "sfilled"):
+                nx_o, ny_o = _parse_xy_str(child.attrib.get("MinorAxisEnd3D"))
+                rx_o = math.hypot(tx_o - cx, ty_o - cy)
+                ry_o = math.hypot(nx_o - cx, ny_o - cy) or rx_o
+                items.append(
+                    VOval(
+                        sx(cx), sy(cy), rx_o, ry_o,
+                        fill=col_c,
+                        stroke=None,
+                        stroke_width=0.0,
+                        gradient_sphere=True,
+                        z=32.0 + min(3.5, z_el * 1e-4),
+                    )
+                )
+            else:
+                items.append(
+                    VOrbital(
+                        sx(cx), sy(cy), sx(tx_o), sy(ty_o),
+                        fill=col_c if ("filled" in ot or "shaded" in ot) else None,
+                        stroke=col_c, stroke_width=lw_o, z=18.0,
+                    )
+                )
 
         elif child.tag == "arrow":
             tail_pt = _parse_xy_str(child.attrib.get("Tail3D"))
@@ -2099,12 +2440,55 @@ def _render_cdxml_page_into(
                         bold_atoms_f.add(bd["b"])
                         bold_atoms_f.add(bd["e"])
 
-            # Pre-compute labeled nodes inside fragment so bonds trim cleanly without white halo patches
+            # Pre-compute labeled nodes & glyph boxes inside fragment so bonds trim cleanly without white halo patches
             labeled_f: Set[str] = set()
             h_dir_f: Dict[str, int] = {}
+            label_boxes_f: Dict[str, Tuple[float, float, float, float]] = {}
+            resolved_f_vtexts: Dict[str, VText] = {}
             for nid, nd in fnodes.items():
+                if explicit_circle_charge_pts and int(nd.get("charge", 0) or 0) != 0:
+                    nx_sc, ny_sc = sx(nd["x"]), sy(nd["y"])
+                    if any(math.hypot(cx_c - nx_sc, cy_c - ny_sc) < 0.85 * bond_len for cx_c, cy_c in explicit_circle_charge_pts):
+                        nd["suppress_inline_charge"] = True
                 if nd["t_elem"] is not None:
                     labeled_f.add(nid)
+                    lines_n, just_n, ntx, nty = _parse_t(nd["t_elem"], fallback_col=nd["color_idx"])
+                    nb_ids_n = [x for x in adj_f.get(nid, []) if x in fnodes]
+                    left_geom_n = False
+                    if len(nb_ids_n) == 1:
+                        nb_n = fnodes[nb_ids_n[0]]
+                        dx_n = float(nd["x"]) - float(nb_n["x"])
+                        dy_n = float(nd["y"]) - float(nb_n["y"])
+                        len_n = math.hypot(dx_n, dy_n)
+                        if len_n > 1e-4 and dx_n < -0.35 * len_n:
+                            left_geom_n = True
+                    is_left_node = (nd.get("label_just") or just_n).lower() == "right" or left_geom_n
+                    if (
+                        nd["node_type"] in ("Fragment", "GenericNickname", "Nickname")
+                        and is_left_node
+                        and len(lines_n) == 1
+                        and len(lines_n[0]) == 1
+                    ):
+                        r0 = lines_n[0][0]
+                        flipped_txt = _flip_superatom_for_left(r0.text, skip_if_reversed=True)
+                        if flipped_txt != r0.text:
+                            spans_fl = parse_atom_label(
+                                flipped_txt,
+                                default_color_idx=nd["color_idx"],
+                                default_size=r0.size,
+                                style={"label_font_id": 3, "symbol_font_id": 7, "color_indices": {}},
+                            )
+                            ctmp = {int(nd["color_idx"]): r0.color}
+                            lines_n = _runs_from_spans(spans_fl, ctmp, r0.font_family, 7, "Symbol")
+                            if left_geom_n and just_n != "right":
+                                just_n = "right"
+                                ntx = sx(float(nd["x"]) + 0.36 * r0.size)
+                    if lines_n:
+                        vt_n = VText(x=ntx, y=nty, lines=lines_n, align=just_n, halo_fill=None, z=36.0)
+                        resolved_f_vtexts[nid] = vt_n
+                        gbox_f = _estimate_vtext_glyph_box(lines_n, just_n, ntx, nty, label_size)
+                        if gbox_f is not None:
+                            label_boxes_f[nid] = gbox_f
                 else:
                     nbr_xs_f = [fnodes[x]["x"] for x in adj_f.get(nid, []) if x in fnodes]
                     nbr_pts_f = [(fnodes[x]["x"], fnodes[x]["y"]) for x in adj_f.get(nid, []) if x in fnodes]
@@ -2113,10 +2497,16 @@ def _render_cdxml_page_into(
                     )
                     if res_chk_f is not None:
                         labeled_f.add(nid)
-                        if len(res_chk_f[0][0]) >= 2:
-                            if res_chk_f[1] == "left":
+                        runs_hf, align_hf, htx_f, hty_f = res_chk_f
+                        vt_hf = VText(x=sx(htx_f), y=sy(hty_f), lines=runs_hf, align=align_hf, halo_fill=None, z=36.0)
+                        resolved_f_vtexts[nid] = vt_hf
+                        gbox_f = _estimate_vtext_glyph_box(runs_hf, align_hf, vt_hf.x, vt_hf.y, label_size)
+                        if gbox_f is not None:
+                            label_boxes_f[nid] = gbox_f
+                        if len(runs_hf[0]) >= 2:
+                            if align_hf == "left":
                                 h_dir_f[nid] = 1
-                            elif res_chk_f[1] == "right":
+                            elif align_hf == "right":
                                 h_dir_f[nid] = -1
 
             # Crossing bonds gap under-stroke
@@ -2126,7 +2516,7 @@ def _render_cdxml_page_into(
                     continue
                 p1 = (sx(fnodes[bd["b"]]["x"]), sy(fnodes[bd["b"]]["y"]))
                 p2 = (sx(fnodes[bd["e"]]["x"]), sy(fnodes[bd["e"]]["y"]))
-                z_b = 20.0 + bd["z"] * 0.05
+                z_b = 20.0 + min(9.5, bd["z"] * 1e-3)
                 dbl_h = _compute_double_side_hint(
                     bd["order"],
                     bd.get("double_position", ""),
@@ -2139,6 +2529,7 @@ def _render_cdxml_page_into(
                     bond_orders=bond_orders_f,
                 )
 
+                disp_f_low = str(bd["display"] or "").strip().lower()
                 tp1, tp2 = _trim_seg(
                     p1,
                     p2,
@@ -2147,6 +2538,10 @@ def _render_cdxml_page_into(
                     label_size,
                     start_h_dir=h_dir_f.get(bd["b"], 0),
                     end_h_dir=h_dir_f.get(bd["e"], 0),
+                    is_wavy=(disp_f_low == "wavy"),
+                    start_box=label_boxes_f.get(bd["b"]),
+                    end_box=label_boxes_f.get(bd["e"]),
+                    line_width=line_width,
                 )
                 # If this bond has higher Z than a crossing neighbor (intra-mol or cross-fragment), emit background halo underneath
                 for cb_id in bd["cb"]:
@@ -2167,12 +2562,11 @@ def _render_cdxml_page_into(
                                     stroke=gap_bg,
                                     width=max(line_width * 3.6, bold_width * 1.45),
                                     cap="butt",
-                                    z=z_b - 0.02,
+                                    z=z_b - 4e-4,
                                 )
                             )
                         break
 
-                disp_f_low = str(bd["display"] or "").strip().lower()
                 wide_end_bold_f = (
                     (disp_f_low == "wedgebegin" and bd["e"] in bold_atoms_f)
                     or (disp_f_low == "wedgeend" and bd["b"] in bold_atoms_f)
@@ -2188,34 +2582,9 @@ def _render_cdxml_page_into(
                 )
 
             for nid, nd in fnodes.items():
-                if nd["t_elem"] is not None:
-                    lines_n, just_n, ntx, nty = _parse_t(nd["t_elem"], fallback_col=nd["color_idx"])
-                    if (
-                        nd["node_type"] == "Fragment"
-                        and (nd.get("label_just") or just_n).lower() == "right"
-                        and len(lines_n) == 1
-                        and len(lines_n[0]) == 1
-                    ):
-                        r0 = lines_n[0][0]
-                        flipped_txt = _flip_superatom_for_left(r0.text)
-                        if flipped_txt != r0.text:
-                            spans_fl = parse_atom_label(
-                                flipped_txt,
-                                default_color_idx=nd["color_idx"],
-                                default_size=r0.size,
-                                style={"label_font_id": 3, "symbol_font_id": 7, "color_indices": {}},
-                            )
-                            ctmp = {int(nd["color_idx"]): r0.color}
-                            lines_n = _runs_from_spans(spans_fl, ctmp, r0.font_family, 7, "Symbol")
-                    if lines_n:
-                        items.append(VText(x=ntx, y=nty, lines=lines_n, align=just_n, halo_fill=None, z=36.0))
-                else:
-                    nbr_xs = [fnodes[x]["x"] for x in adj_f.get(nid, []) if x in fnodes]
-                    nbr_pts_fd = [(fnodes[x]["x"], fnodes[x]["y"]) for x in adj_f.get(nid, []) if x in fnodes]
-                    res_h = _heteroatom_display(nd, inc_f.get(nid, []), nbr_xs, ctable, "Arial", label_size, nbr_pts=nbr_pts_fd)
-                    if res_h is not None:
-                        runs_h, align_h, htx, hty = res_h
-                        items.append(VText(x=sx(htx), y=sy(hty), lines=runs_h, align=align_h, halo_fill=None, z=36.0))
+                vt_fn = resolved_f_vtexts.get(nid)
+                if vt_fn is not None:
+                    items.append(vt_fn)
                 rad_n = int(nd.get("radical", 0) or 0)
                 if rad_n >= 1 and nd["node_type"] != "Fragment":
                     nx_s, ny_s = sx(nd["x"]), sy(nd["y"])

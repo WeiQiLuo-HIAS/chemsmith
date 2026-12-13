@@ -28,21 +28,88 @@ def _xflip_coords(coords: Dict[str, Tuple[float, float]]) -> Dict[str, Tuple[flo
 
 
 _CHAIR_4C1_COORDS: Dict[str, Tuple[float, float]] = {
-    "C4": (-1.2145, -0.4688),
-    "C3": (-0.7145, +0.4688),
-    "C2": (+0.2530, +0.2153),
-    "C1": (+1.2145, +0.4688),
-    "O5": (+0.7145, -0.4688),
-    "C5": (-0.2530, -0.2153),
+    # Lab-stretched 4C1 chair (W = 2.4290 BL, H = 0.9850 BL, C4-C3 = O5-C1 = 1.1046 BL,
+    # C4-C5 = C1-C2 = 0.9944 BL, C5-O5 = C2-C3 = 1.0002 BL).
+    "C4": (-1.2145, -0.4925),
+    "C3": (-0.7145, +0.4925),
+    "C2": (+0.2530, +0.2390),
+    "C1": (+1.2145, +0.4925),
+    "O5": (+0.7145, -0.4925),
+    "C5": (-0.2530, -0.2390),
 }
 
 _CHAIR_1C4_COORDS: Dict[str, Tuple[float, float]] = {
-    "C4": (-1.2145, +0.4688),
-    "C3": (-0.2530, +0.2153),
-    "C2": (+0.7145, +0.4688),
-    "C1": (+1.2145, -0.4688),
-    "O5": (+0.2530, -0.2153),
-    "C5": (-0.7145, -0.4688),
+    # Exact stereochemical 1C4 chair flip (W = 2.4290 BL, H = 0.9850 BL, sidewalls = 1.1046 BL).
+    "C4": (-1.2145, +0.4925),
+    "C3": (-0.2530, +0.2390),
+    "C2": (+0.7145, +0.4925),
+    "C1": (+1.2145, -0.4925),
+    "O5": (+0.2530, -0.2390),
+    "C5": (-0.7145, -0.4925),
+}
+
+_OXO_CHAIR_4C1_COORDS: Dict[str, Tuple[float, float]] = dict(_CHAIR_4C1_COORDS)
+_OXO_CHAIR_1C4_COORDS: Dict[str, Tuple[float, float]] = dict(_CHAIR_1C4_COORDS)
+
+_OXO_4E_ENVELOPE_COORDS: Dict[str, Tuple[float, float]] = {
+    # Family 1b: Literature 4E envelope pyranosyl oxocarbenium.
+    # C5-O5=C1-C2-C3 coplanar 5-atom perspective base (C3-C2 horizontal Bold), C4 puckered cleanly UP-LEFT.
+    # W = 2.3800 BL, H = 0.9900 BL, all 6 edges in [0.878, 1.092] BL.
+    "C4": (-1.1800, -0.4900),
+    "C5": (-0.2600, -0.2800),
+    "O5": (+0.6700, -0.3600),
+    "C1": (+1.2000, +0.3400),
+    "C2": (+0.2500, +0.5000),
+    "C3": (-0.7200, +0.5000),
+}
+
+_OXO_4H3_SIDEON_COORDS: Dict[str, Tuple[float, float]] = {
+    # Family 3: Literature stereoelectronic side-on 4H3 half-chair.
+    # C2-C1=O5-C5 crisp horizontal band (y = 0, centered C1=O5 double bond, circled + directly above O5);
+    # C4 puckered UP above band and C3 puckered DOWN below band; rear C3-C4 crosses behind C1=O5.
+    # W = 2.6000 BL, H = 1.0200 BL, all 6 edges in [0.865, 1.163] BL.
+    "C2": (-1.3000, +0.0000),
+    "C1": (-0.4350, +0.0000),
+    "O5": (+0.4350, +0.0000),
+    "C5": (+1.3000, +0.0000),
+    "C4": (+0.2550, -0.5100),
+    "C3": (-0.2550, +0.5100),
+}
+
+_OXO_3H4_SIDEON_COORDS: Dict[str, Tuple[float, float]] = {
+    # Family 3: Exact vertical-pucker mirror stereoelectronic side-on 3H4 half-chair.
+    # C2-C1=O5-C5 horizontal band, C3 puckered UP above band and C4 puckered DOWN below band.
+    "C2": (-1.3000, +0.0000),
+    "C1": (-0.4350, +0.0000),
+    "O5": (+0.4350, +0.0000),
+    "C5": (+1.3000, +0.0000),
+    "C3": (-0.2550, -0.5100),
+    "C4": (+0.2550, +0.5100),
+}
+
+_OXO_B25_BOAT_COORDS: Dict[str, Tuple[float, float]] = {
+    # Family 4: Literature B2,5 boat pyranosyl oxocarbenium.
+    # C4-C3 flat horizontal Bold floor (1.050 BL), C5 raised UP-LEFT stern, C2 raised UP-RIGHT prow,
+    # O5=C1 horizontal upper bridge (0.950 BL, O5 left-center with circled + above-left, inner double bond below).
+    # W = 2.7000 BL, H = 0.7400 BL, all 6 edges in [0.855, 1.054] BL.
+    "C4": (-0.6450, +0.3800),
+    "C3": (+0.4050, +0.3800),
+    "C2": (+1.3800, -0.0200),
+    "C1": (+0.5950, -0.3600),
+    "O5": (-0.3550, -0.3600),
+    "C5": (-1.3200, -0.1600),
+}
+
+_GENERIC_HAWORTH_ROLES = ("T_LEFT", "O", "C1", "C2", "B_LEFT")
+
+_GENERIC_HAWORTH_COORDS: Dict[str, Tuple[float, float]] = {
+    # Family 5: Generic 5/6-ring truncated Haworth glycosyl frame (left wavy vertical cut T_LEFT..B_LEFT,
+    # rear horizontal T_LEFT-O = 0.95 BL, symmetric right chevron O-C1 & C2-C1 = 0.86 BL, bottom Bold B_LEFT-C2 = 0.95 BL).
+    "T_LEFT": (-0.8000, -0.4200),
+    "O": (+0.1500, -0.4200),
+    "C1": (+0.8500, +0.0800),
+    "C2": (+0.1500, +0.5800),
+    "B_LEFT": (-0.8000, +0.5800),
 }
 
 _HALF_CHAIR_4H5_COORDS: Dict[str, Tuple[float, float]] = {
@@ -162,6 +229,7 @@ CHAIR_4C1_XFLIP = RingTemplate(
     role_order=_PYR_ROLES,
     coords=_xflip_coords(_CHAIR_4C1_COORDS),
     bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C4", "C5"), ("O5", "C1")),
     notes="180-deg X-rotated 4C1 chair view (O5 bottom-right)",
 )
 CHAIR_1C4_XFLIP = RingTemplate(
@@ -170,7 +238,103 @@ CHAIR_1C4_XFLIP = RingTemplate(
     role_order=_PYR_ROLES,
     coords=_xflip_coords(_CHAIR_1C4_COORDS),
     bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C4", "C5"), ("O5", "C1")),
     notes="180-deg X-rotated 1C4 chair view",
+)
+
+PYRANOSE_OXO_CHAIR_4C1 = RingTemplate(
+    name="pyranose_oxo_chair_4C1",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_OXO_CHAIR_4C1_COORDS,
+    bold_edges=(("C2", "C3"),),
+    wedge_edges=(("C3", "C4"), ("C1", "C2")),
+    notes="Family 1: Chair-direct 4C1 pyranosyl oxocarbenium (0-deg substituent distortion, inner O5=C1)",
+)
+PYRANOSE_OXO_CHAIR_1C4 = RingTemplate(
+    name="pyranose_oxo_chair_1C4",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_OXO_CHAIR_1C4_COORDS,
+    bold_edges=(("C2", "C3"),),
+    wedge_edges=(("C3", "C4"), ("C1", "C2")),
+    notes="Family 1: Chair-direct 1C4 pyranosyl oxocarbenium (L-series mirror, inner O5=C1)",
+)
+PYRANOSE_OXO_CHAIR_4C1_XFLIP = RingTemplate(
+    name="pyranose_oxo_chair_4C1_xflip",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_xflip_coords(_OXO_CHAIR_4C1_COORDS),
+    bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C4", "C5"),),
+    notes="180-deg X-rotated Chair-direct 4C1 pyranosyl oxocarbenium",
+)
+PYRANOSE_OXO_CHAIR_1C4_XFLIP = RingTemplate(
+    name="pyranose_oxo_chair_1C4_xflip",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_xflip_coords(_OXO_CHAIR_1C4_COORDS),
+    bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C4", "C5"),),
+    notes="180-deg X-rotated Chair-direct 1C4 pyranosyl oxocarbenium",
+)
+
+PYRANOSE_OXO_4E_ENVELOPE = RingTemplate(
+    name="pyranose_oxo_4E_envelope",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_OXO_4E_ENVELOPE_COORDS,
+    bold_edges=(("C2", "C3"),),
+    wedge_edges=(("C3", "C4"), ("C1", "C2")),
+    notes="Family 1b: 4E envelope pyranosyl oxocarbenium (C5-O5=C1-C2-C3 coplanar base, C4 puckered UP-LEFT)",
+)
+
+PYRANOSE_OXO_4H3_SIDEON = RingTemplate(
+    name="pyranose_oxo_4H3_sideon",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_OXO_4H3_SIDEON_COORDS,
+    bold_edges=(),
+    wedge_edges=(("C2", "C1"), ("C5", "O5")),
+    notes="Family 3: Stereoelectronic side-on 4H3 half-chair (horizontal C2-C1=O5-C5 band, C4 UP, C3 DOWN)",
+)
+PYRANOSE_OXO_3H4_SIDEON = RingTemplate(
+    name="pyranose_oxo_3H4_sideon",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_OXO_3H4_SIDEON_COORDS,
+    bold_edges=(),
+    wedge_edges=(("C2", "C1"), ("C5", "O5")),
+    notes="Family 3: Stereoelectronic side-on 3H4 half-chair (horizontal C2-C1=O5-C5 band, C3 UP, C4 DOWN)",
+)
+
+PYRANOSE_OXO_B25_BOAT = RingTemplate(
+    name="pyranose_oxo_B25_boat",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_OXO_B25_BOAT_COORDS,
+    bold_edges=(("C4", "C3"),),
+    wedge_edges=(("C5", "C4"), ("C2", "C3")),
+    notes="Family 4: B2,5 boat pyranosyl oxocarbenium (C4-C3 flat floor, C5/C2 prow-stern, O5=C1 horizontal upper bridge)",
+)
+
+GENERIC_HAWORTH_SUGAR = RingTemplate(
+    name="generic_haworth_sugar",
+    ring_size=5,
+    role_order=_GENERIC_HAWORTH_ROLES,
+    coords=_GENERIC_HAWORTH_COORDS,
+    bold_edges=(("B_LEFT", "C2"),),
+    wedge_edges=(("C2", "C1"),),
+    notes="Family 5: Generic 5/6-ring truncated Haworth glycosyl donor/product frame (left wavy truncation cut)",
+)
+GENERIC_HAWORTH_OXOCARBENIUM = RingTemplate(
+    name="generic_haworth_oxocarbenium",
+    ring_size=5,
+    role_order=_GENERIC_HAWORTH_ROLES,
+    coords=_GENERIC_HAWORTH_COORDS,
+    bold_edges=(("B_LEFT", "C2"),),
+    wedge_edges=(("C2", "C1"),),
+    notes="Family 5: Generic 5/6-ring truncated Haworth oxocarbenium frame (inner O+=C1 double bond, left wavy cut)",
 )
 
 HALF_CHAIR_4H5 = RingTemplate(
@@ -321,6 +485,11 @@ for _tpl in (
     CHAIR_1C4,
     CHAIR_4C1_XFLIP,
     CHAIR_1C4_XFLIP,
+    PYRANOSE_OXO_CHAIR_4C1,
+    PYRANOSE_OXO_CHAIR_1C4,
+    PYRANOSE_OXO_CHAIR_4C1_XFLIP,
+    PYRANOSE_OXO_CHAIR_1C4_XFLIP,
+    PYRANOSE_OXO_4E_ENVELOPE,
     HALF_CHAIR_4H5,
     HALF_CHAIR_5H4,
     HALF_CHAIR_4H5_XFLIP,
@@ -329,6 +498,11 @@ for _tpl in (
     OXO_HALF_CHAIR_3H4,
     OXO_HALF_CHAIR_4H3_XFLIP,
     OXO_HALF_CHAIR_3H4_XFLIP,
+    PYRANOSE_OXO_4H3_SIDEON,
+    PYRANOSE_OXO_3H4_SIDEON,
+    PYRANOSE_OXO_B25_BOAT,
+    GENERIC_HAWORTH_SUGAR,
+    GENERIC_HAWORTH_OXOCARBENIUM,
     FURANOSE_HAWORTH,
     FURANOSE_HAWORTH_LEFT,
     FURANOSE_OXO_E3,
@@ -348,12 +522,35 @@ def get_pyranose_template(
     oxocarbenium: bool = False,
 ) -> RingTemplate:
     """Resolve canonical 6-membered carbohydrate ring template cleanly from flags (5C2 uses 4C1-like chair)."""
-    conf = (conformer or "4C1").upper()
-    is_inv = conf in ("1C4", "2C5", "5H4", "3H4")
-    if oxocarbenium or conf in ("4H3", "3H4"):
+    conf = (conformer or "4C1").strip().upper().replace(",", "")
+    if conf in ("4E", "ENVELOPE_4E", "PYRANOSE_OXO_4E_ENVELOPE"):
+        return PYRANOSE_OXO_4E_ENVELOPE
+    if conf in ("4H3_SIDEON", "WOERPEL_4H3", "PYRANOSE_OXO_4H3_SIDEON"):
+        return PYRANOSE_OXO_4H3_SIDEON
+    if conf in ("3H4_SIDEON", "WOERPEL_3H4", "PYRANOSE_OXO_3H4_SIDEON"):
+        return PYRANOSE_OXO_3H4_SIDEON
+    if conf in ("B25", "BOAT_B25", "PYRANOSE_OXO_B25_BOAT", "BOAT"):
+        return PYRANOSE_OXO_B25_BOAT
+
+    is_inv = conf in (
+        "1C4", "2C5", "5H4", "3H4",
+        "3H4_GENERIC", "3H4_SCHEMATIC", "OXO_HALF_CHAIR_3H4",
+        "OXO_CHAIR_1C4", "PYRANOSE_OXO_CHAIR_1C4",
+    )
+    if conf in (
+        "4H3", "3H4", "4H3_GENERIC", "3H4_GENERIC", "4H3_SCHEMATIC", "3H4_SCHEMATIC",
+        "HALF_CHAIR_GENERIC", "OXO_HALF_CHAIR_4H3", "OXO_HALF_CHAIR_3H4",
+    ):
         if is_inv:
             return OXO_HALF_CHAIR_3H4_XFLIP if xflip else OXO_HALF_CHAIR_3H4
         return OXO_HALF_CHAIR_4H3_XFLIP if xflip else OXO_HALF_CHAIR_4H3
+    if oxocarbenium or conf in (
+        "OXO_CHAIR", "OXO_CHAIR_4C1", "OXO_CHAIR_1C4",
+        "PYRANOSE_OXO_CHAIR_4C1", "PYRANOSE_OXO_CHAIR_1C4",
+    ):
+        if is_inv:
+            return PYRANOSE_OXO_CHAIR_1C4_XFLIP if xflip else PYRANOSE_OXO_CHAIR_1C4
+        return PYRANOSE_OXO_CHAIR_4C1_XFLIP if xflip else PYRANOSE_OXO_CHAIR_4C1
     if glycal or conf in ("4H5", "5H4"):
         if is_inv:
             return HALF_CHAIR_5H4_XFLIP if xflip else HALF_CHAIR_5H4
@@ -386,6 +583,11 @@ CHAIR_4C1_REL = dict(CHAIR_4C1.coords)
 CHAIR_1C4_REL = dict(CHAIR_1C4.coords)
 CHAIR_4C1_XFLIP_REL = dict(CHAIR_4C1_XFLIP.coords)
 CHAIR_1C4_XFLIP_REL = dict(CHAIR_1C4_XFLIP.coords)
+PYRANOSE_OXO_CHAIR_4C1_REL = dict(PYRANOSE_OXO_CHAIR_4C1.coords)
+PYRANOSE_OXO_CHAIR_1C4_REL = dict(PYRANOSE_OXO_CHAIR_1C4.coords)
+PYRANOSE_OXO_CHAIR_4C1_XFLIP_REL = dict(PYRANOSE_OXO_CHAIR_4C1_XFLIP.coords)
+PYRANOSE_OXO_CHAIR_1C4_XFLIP_REL = dict(PYRANOSE_OXO_CHAIR_1C4_XFLIP.coords)
+PYRANOSE_OXO_4E_ENVELOPE_REL = dict(PYRANOSE_OXO_4E_ENVELOPE.coords)
 HALF_CHAIR_4H5_REL = dict(HALF_CHAIR_4H5.coords)
 HALF_CHAIR_5H4_REL = dict(HALF_CHAIR_5H4.coords)
 HALF_CHAIR_4H5_XFLIP_REL = dict(HALF_CHAIR_4H5_XFLIP.coords)
@@ -394,6 +596,11 @@ OXO_HALF_CHAIR_4H3_REL = dict(OXO_HALF_CHAIR_4H3.coords)
 OXO_HALF_CHAIR_3H4_REL = dict(OXO_HALF_CHAIR_3H4.coords)
 OXO_HALF_CHAIR_4H3_XFLIP_REL = dict(OXO_HALF_CHAIR_4H3_XFLIP.coords)
 OXO_HALF_CHAIR_3H4_XFLIP_REL = dict(OXO_HALF_CHAIR_3H4_XFLIP.coords)
+PYRANOSE_OXO_4H3_SIDEON_REL = dict(PYRANOSE_OXO_4H3_SIDEON.coords)
+PYRANOSE_OXO_3H4_SIDEON_REL = dict(PYRANOSE_OXO_3H4_SIDEON.coords)
+PYRANOSE_OXO_B25_BOAT_REL = dict(PYRANOSE_OXO_B25_BOAT.coords)
+GENERIC_HAWORTH_SUGAR_REL = dict(GENERIC_HAWORTH_SUGAR.coords)
+GENERIC_HAWORTH_OXOCARBENIUM_REL = dict(GENERIC_HAWORTH_OXOCARBENIUM.coords)
 HAWORTH_FURANOSE_REL = dict(FURANOSE_HAWORTH.coords)
 HAWORTH_FURANOSE_LEFT_REL = dict(FURANOSE_HAWORTH_LEFT.coords)
 FURANOSE_OXO_E3_REL = dict(FURANOSE_OXO_E3.coords)

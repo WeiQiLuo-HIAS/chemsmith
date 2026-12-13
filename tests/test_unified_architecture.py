@@ -51,7 +51,7 @@ class TestUnifiedArchitecture(unittest.TestCase):
         self.assertGreater(max(y for _, y in bot_pts), 21.2, "Bottom leftward HalfLeft barb must point DOWN (+y)")
 
     def test_cdxml_to_vector_doc_and_superatom_left_flip(self) -> None:
-        """CDXML keeps canonical OBn inside <t>, while clean-room SVG displays left-side BnO and Greek Unicode."""
+        """Left-attached chair OBn displays properly flipped as BnO in both CDXML <t> and SVG, with crisp Greek Unicode in SVG."""
         ir = compile_sugar_spec({
             "sugar": "alpha-D-Glcp",
             "subs": {"C1": "OMe", "C2": "OBn", "C3": "OBn", "C4": "OBn", "C6": "OBn"},
@@ -84,10 +84,18 @@ class TestUnifiedArchitecture(unittest.TestCase):
             self.assertGreater(Path(prev["png"]).stat().st_size, 500)
 
     def test_ring_template_registry_and_oxo_parity(self) -> None:
-        self.assertEqual(len(RING_TEMPLATES), 19)
+        self.assertEqual(len(RING_TEMPLATES), 29)
         for key in (
             "oxo_half_chair_4H3",
             "oxo_half_chair_3H4",
+            "pyranose_oxo_chair_4C1",
+            "pyranose_oxo_chair_1C4",
+            "pyranose_oxo_4E_envelope",
+            "pyranose_oxo_4H3_sideon",
+            "pyranose_oxo_3H4_sideon",
+            "pyranose_oxo_B25_boat",
+            "generic_haworth_sugar",
+            "generic_haworth_oxocarbenium",
             "furanose_oxo_E3",
             "furanose_oxo_E3_left",
             "furanose_oxo_3E",
@@ -280,7 +288,7 @@ class TestUnifiedArchitecture(unittest.TestCase):
         pkg_meta = json.loads((ROOT / "dsh-bundle" / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_match.group(1), chemsmith.__version__)
         self.assertEqual(pkg_meta["version"], chemsmith.__version__)
-        self.assertEqual(chemsmith.__version__, "0.4.1")
+        self.assertEqual(chemsmith.__version__, "0.4.2")
         changelog_txt = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"## [{chemsmith.__version__}]", changelog_txt)
 

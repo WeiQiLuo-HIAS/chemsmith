@@ -5,7 +5,7 @@ from __future__ import annotations
 from .pipeline import draw, draw_from_ir, preview_file, verify_file
 from .recipe import load_recipe, render_recipe
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 __all__ = [
     "__version__",

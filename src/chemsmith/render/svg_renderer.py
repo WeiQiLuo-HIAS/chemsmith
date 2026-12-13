@@ -111,9 +111,10 @@ def render_svg_text(vdoc: VectorDoc) -> str:
                 grad_count += 1
                 gid = f"sphere-grad-{grad_count}"
                 parts.append(
-                    f'<radialGradient id="{gid}" cx="35%" cy="32%" r="70%">'
-                    f'<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>'
-                    f'<stop offset="55%" stop-color="{escape(item.fill)}" stop-opacity="1"/>'
+                    f'<radialGradient id="{gid}" cx="50%" cy="50%" r="54%" fx="34%" fy="30%">'
+                    f'<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>'
+                    f'<stop offset="32%" stop-color="#FFFFFF" stop-opacity="0.52"/>'
+                    f'<stop offset="72%" stop-color="{escape(item.fill)}" stop-opacity="0.96"/>'
                     f'<stop offset="100%" stop-color="{escape(item.fill)}" stop-opacity="1"/>'
                     f"</radialGradient>"
                 )

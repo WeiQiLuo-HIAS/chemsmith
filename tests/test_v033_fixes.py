@@ -431,10 +431,10 @@ class TestV033Fixes(unittest.TestCase):
             self.assertIsNotNone(reg.get(req), f"Missing built-in abbreviation {req}")
 
         superatom_cases = {
-            "tcai": ("N=C(O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc1ccccc1)C(Cl)(Cl)Cl", {"CCl3", "OBn"}),
-            "ptfai": (r"FC(F)(F)/C(=N\c1ccccc1)O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc1ccccc1", {"CF3", "Ph", "OBn"}),
+            "tcai": ("N=C(O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc1ccccc1)C(Cl)(Cl)Cl", {"CCl3", "BnO"}),
+            "ptfai": (r"FC(F)(F)/C(=N\c1ccccc1)O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc1ccccc1", {"CF3", "Ph", "BnO"}),
             "n6_boc_adenine": ("CC(C)(C)OC(=O)Nc1ncnc2[nH]cnc12", {"NHBoc"}),
-            "glycosyl_diazo": ("CCOC(=O)C(=[N+]=[N-])[C@@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc1ccccc1", {"N2", "CO2Et", "OBn"}),
+            "glycosyl_diazo": ("CCOC(=O)C(=[N+]=[N-])[C@@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc1ccccc1", {"N2", "CO2Et", "BnO"}),
         }
         with tempfile.TemporaryDirectory() as tmp:
             for name, (smi, exp_lbls) in superatom_cases.items():

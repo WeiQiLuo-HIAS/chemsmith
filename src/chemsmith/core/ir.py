@@ -169,13 +169,97 @@ _INTENT_ALLOWED_KEYS = frozenset({
     "color",
     "abbreviate",
     "balls",
+    "substituent_spheres",
     "orientations",
+    "oxocarbenium_conformer",
+    "conformer",
     "layout_policy",
     "highlights",
     "annotations",
     "face_toward",
     "align_core",
     "scene",
+})
+
+_ALLOWED_OXOCARBENIUM_CONFORMERS = frozenset({
+    "auto",
+    "chair",
+    "4c1",
+    "1c4",
+    "chair_4c1",
+    "chair_1c4",
+    "4h3",
+    "3h4",
+    "4h3_generic",
+    "3h4_generic",
+    "4h3_sideon",
+    "3h4_sideon",
+    "b25",
+    "b2,5",
+    "4e",
+    "3e",
+    "e3",
+    "e4",
+    "envelope_330",
+    "bicyclic_330",
+})
+
+_ALLOWED_CONFORMERS = _ALLOWED_OXOCARBENIUM_CONFORMERS | frozenset({
+    "2c5",
+    "5c2",
+    "4h5",
+    "5h4",
+    "3t2",
+    "2t3",
+    "2,5b",
+    "25b",
+    "1s3",
+    "3s1",
+    "os2",
+    "2so",
+    "haworth",
+    "envelope",
+    "boat",
+    "half_chair",
+    "flat",
+    "flat_pentagon",
+})
+
+_GENERIC_HAWORTH_ALLOWED_KEYS = frozenset({
+    "variant",
+    "pg_label",
+    "anomeric_group",
+    "anomeric_bond",
+    "counterion",
+    "circled_charge",
+    "color",
+    "title",
+    "subtitle",
+})
+
+_GENERIC_HAWORTH_VARIANTS = frozenset({"donor", "product", "glycoside", "oxocarbenium", "oxo"})
+_GENERIC_HAWORTH_BONDS = frozenset({"", "wavy", "alpha", "beta", "plain", "wedge", "hash"})
+
+_SUBSTITUENT_SPHERE_ALLOWED_KEYS = frozenset({
+    "label",
+    "match_label",
+    "custom_label",
+    "atom",
+    "atom_id",
+    "node_idx",
+    "node_index",
+    "fill",
+    "color",
+    "radius_bl",
+    "text_color",
+    "label_size",
+    "bond_color",
+    "bond_style",
+    "bond_length_bl",
+    "orbital_type",
+    "sphere_style",
+    "stroke",
+    "mol",
 })
 
 _ABBREVIATE_ALLOWED_KEYS = frozenset({
@@ -248,7 +332,7 @@ _SCENE_ALLOWED_KEYS = frozenset({
     "tight_canvas", "canvas_pad_pt", "max_width_pt", "allow_halos",
     "wrap_after", "continuation_arrow", "failed", "cross",
     "scope_style", "top_reaction", "header_reaction", "show_divider", "divider_label",
-    "legend", "legend_box", "unsuccessful_items", "unsuccessful",
+    "legend", "legend_box", "substituent_legend", "unsuccessful_items", "unsuccessful",
     "unsuccessful_titles", "unsuccessful_subtitles", "show_bottom_rule",
     "cycle_style", "col_spans",
     "convergent_branch", "convergent_branches",
@@ -263,8 +347,9 @@ _SLIDE_FRAME_ALLOWED_KEYS = frozenset({
 })
 
 _SUBBLOCK_ALLOWED_KEYS = frozenset({
-    "mol_indices", "scene", "card", "balls", "highlights", "annotations", "face_toward", "orientations", "children",
+    "mol_indices", "scene", "card", "balls", "substituent_spheres", "highlights", "annotations", "face_toward", "orientations", "children",
     "style_role", "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
+    "oxocarbenium_conformer", "conformer",
 })
 
 _BRANCH_ALLOWED_KEYS = _SUBBLOCK_ALLOWED_KEYS | _ARROW_ALLOWED_KEYS | frozenset({"arrow"})
@@ -272,6 +357,7 @@ _BRANCH_ALLOWED_KEYS = _SUBBLOCK_ALLOWED_KEYS | _ARROW_ALLOWED_KEYS | frozenset(
 _ORIENTATION_ENTRY_ALLOWED_KEYS = frozenset({
     "view",
     "conformer",
+    "oxocarbenium_conformer",
     "anomeric_bond_style",
     "anomeric_h",
     "projection",
@@ -325,15 +411,25 @@ _TOP_RXN_ALLOWED_KEYS = frozenset({
 })
 
 _SCOPE_NESTED_ITEM_ALLOWED_KEYS = frozenset({
-    "smiles", "sugar_spec", "ir", "title", "subtitle", "yield",
+    "smiles", "sugar_spec", "ir", "generic_haworth", "title", "subtitle", "yield",
     "mol", "text", "size", "face", "color", "style_role",
+    "substituent_spheres", "oxocarbenium_conformer", "conformer",
     "intent", "display_intent", "panel_label", "label", "max_box_width_bl",
 })
 
 _LEGEND_ALLOWED_KEYS = frozenset({
-    "smiles", "ir", "sugar_spec", "label", "prefix", "cut_color",
-    "inline", "line_width", "items", "position",
+    "smiles", "ir", "sugar_spec", "mol", "donor", "motif", "label", "prefix", "cut_color",
+    "inline", "line_width", "border_width", "items", "position",
+    "fill", "sphere_fill", "sphere_color", "radius_bl", "text_color", "label_size",
+    "border_color", "frame_color", "corner_radius",
+    "bond_color", "bond_style", "cut_length_bl",
+    "symbol", "symbol_color", "attach_atom",
+    "orientations", "abbreviate", "intent",
+    "pad_x_bl", "pad_y_bl", "orbital_type", "sphere_style", "stroke", "style",
 })
+
+_SUBSTITUENT_LEGEND_SCENE_KEYS = _SCENE_ALLOWED_KEYS | _LEGEND_ALLOWED_KEYS
+_GENERIC_HAWORTH_SCENE_KEYS = _SCENE_ALLOWED_KEYS | _GENERIC_HAWORTH_ALLOWED_KEYS | frozenset({"generic_haworth"})
 
 _UNSUCCESSFUL_DICT_ALLOWED_KEYS = frozenset({
     "items", "titles", "subtitles", "per_row", "label", "title",
@@ -348,6 +444,84 @@ _CONVERGENT_BRANCH_ALLOWED_KEYS = frozenset({
 })
 
 
+def _validate_conformer_value(val: Any, *, path: str, oxocarbenium_only: bool = False) -> Optional[str]:
+    """Validate a conformer or oxocarbenium_conformer string value."""
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"Field '{path}' must be a string.")
+    s = val.strip()
+    if not s:
+        return None
+    allowed = _ALLOWED_OXOCARBENIUM_CONFORMERS if oxocarbenium_only else _ALLOWED_CONFORMERS
+    if s.lower() not in allowed:
+        raise ValueError(
+            f"Invalid conformer {val!r} in '{path}'. Allowed values include: "
+            f"auto, chair, 4C1, 1C4, 4H3, 3H4, 4H3_generic, 3H4_generic, 4H3_sideon, 3H4_sideon, B25, B2,5, 4E."
+        )
+    return s
+
+
+def validate_generic_haworth_spec(spec: Any, *, path: str = "generic_haworth") -> Dict[str, Any]:
+    """Validate and normalize a generic 5/6-ring truncated Haworth specification dict."""
+    if not isinstance(spec, dict):
+        raise ValueError(f"Field '{path}' must be a dict.")
+    reject_unknown_keys(spec, _GENERIC_HAWORTH_ALLOWED_KEYS, path)
+    out = dict(spec)
+    variant = str(out.get("variant") or "donor").strip().lower()
+    if variant not in _GENERIC_HAWORTH_VARIANTS:
+        raise ValueError(
+            f"Invalid variant {out.get('variant')!r} in '{path}.variant'; "
+            f"expected one of {sorted(_GENERIC_HAWORTH_VARIANTS)}."
+        )
+    out["variant"] = variant
+    if "anomeric_bond" in out and out["anomeric_bond"] is not None:
+        ab = str(out["anomeric_bond"]).strip().lower()
+        if ab not in _GENERIC_HAWORTH_BONDS:
+            raise ValueError(
+                f"Invalid anomeric_bond {out['anomeric_bond']!r} in '{path}.anomeric_bond'; "
+                f"expected one of {sorted(x for x in _GENERIC_HAWORTH_BONDS if x)}."
+            )
+        out["anomeric_bond"] = ab
+    if "circled_charge" in out and out["circled_charge"] is not None and not isinstance(out["circled_charge"], bool):
+        raise ValueError(f"Field '{path}.circled_charge' must be a bool.")
+    return out
+
+
+def ir_from_generic_haworth(spec: Dict[str, Any], prefix: str = "gh") -> ChemIR:
+    """Create a lightweight non-closed-shell ChemIR carrier for a generic truncated Haworth primitive."""
+    clean = validate_generic_haworth_spec(spec, path="generic_haworth")
+    is_oxo = clean["variant"] in ("oxocarbenium", "oxo")
+    atoms = [
+        AtomIR(f"{prefix}_top_l", "C"),
+        AtomIR(f"{prefix}_o5", "O", charge=1 if is_oxo else 0, explicit_h=0),
+        AtomIR(f"{prefix}_c1", "C"),
+        AtomIR(f"{prefix}_bot_r", "C"),
+        AtomIR(f"{prefix}_bot_l", "C"),
+        AtomIR(f"{prefix}_pg", "*", label=str(clean.get("pg_label") or "PG")),
+    ]
+    bonds = [
+        BondIR(f"{prefix}_b1", f"{prefix}_top_l", f"{prefix}_o5", order=1.0),
+        BondIR(f"{prefix}_b2", f"{prefix}_o5", f"{prefix}_c1", order=2.0 if is_oxo else 1.0),
+        BondIR(f"{prefix}_b3", f"{prefix}_bot_r", f"{prefix}_c1", order=1.0),
+        BondIR(f"{prefix}_b4", f"{prefix}_bot_l", f"{prefix}_bot_r", order=1.0),
+    ]
+    ir = ChemIR(
+        atoms=atoms,
+        bonds=bonds,
+        motifs=[
+            MotifTagIR(
+                plugin="generic_haworth",
+                atom_map={"O5": f"{prefix}_o5", "C1": f"{prefix}_c1"},
+                params=dict(clean),
+            )
+        ],
+        provenance={"source": "generic_haworth", "generic_haworth": dict(clean)},
+    )
+    verify_ir(ir)
+    return ir
+
+
 def _validate_nested_smiles_item(item: Any, path: str) -> None:
     if isinstance(item, str):
         if Chem.MolFromSmiles(item) is None:
@@ -360,6 +534,12 @@ def _validate_nested_smiles_item(item: Any, path: str) -> None:
         smi = str(item["smiles"])
         if Chem.MolFromSmiles(smi) is None:
             raise ValueError(f"Invalid SMILES in '{path}.smiles': {smi!r}")
+    if item.get("generic_haworth") is not None:
+        validate_generic_haworth_spec(item["generic_haworth"], path=f"{path}.generic_haworth")
+    if item.get("oxocarbenium_conformer") is not None:
+        _validate_conformer_value(item["oxocarbenium_conformer"], path=f"{path}.oxocarbenium_conformer", oxocarbenium_only=True)
+    if item.get("conformer") is not None:
+        _validate_conformer_value(item["conformer"], path=f"{path}.conformer", oxocarbenium_only=False)
 
 
 def _validate_convergent_branch(cb: Any, path: str) -> None:
@@ -412,6 +592,22 @@ def _validate_steps_list(steps: Any, path: str) -> None:
             _validate_convergent_branch(st["convergent_branch"], f"{path}[{idx}].convergent_branch")
 
 
+def _validate_substituent_spheres(raw: Any, *, path: str) -> List[Dict[str, Any]]:
+    """Validate and normalize substituent_spheres (dict or list of dicts) into a list of dicts."""
+    if raw is None:
+        return []
+    entries = [raw] if isinstance(raw, dict) else (list(raw) if isinstance(raw, list) else None)
+    if entries is None:
+        raise ValueError(f"Field '{path}' must be a dict or list of dicts.")
+    out: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entry '{path}[{idx}]' must be a dict.")
+        reject_unknown_keys(entry, _SUBSTITUENT_SPHERE_ALLOWED_KEYS, f"{path}[{idx}]")
+        out.append(dict(entry))
+    return out
+
+
 def _validate_scope_extras(sc: Dict[str, Any], path: str) -> None:
     for tr_key in ("top_reaction", "header_reaction"):
         tr = sc.get(tr_key)
@@ -430,7 +626,7 @@ def _validate_scope_extras(sc: Dict[str, Any], path: str) -> None:
                     for idx, it in enumerate(tr[list_k]):
                         _validate_nested_smiles_item(it, f"{path}.{tr_key}.{list_k}[{idx}]")
 
-    for leg_key in ("legend", "legend_box"):
+    for leg_key in ("legend", "legend_box", "substituent_legend"):
         leg = sc.get(leg_key)
         if leg is not None:
             if not isinstance(leg, dict):
@@ -509,7 +705,16 @@ def _validate_orientations(orientations: Any, *, path: str) -> Dict[str, Any]:
         if not isinstance(v, dict):
             raise ValueError(f"Entry '{path}.{k}' must be a dict.")
         reject_unknown_keys(v, _ORIENTATION_ENTRY_ALLOWED_KEYS, f"{path}.{k}")
-        clean[str(k)] = dict(v)
+        entry_c = dict(v)
+        if entry_c.get("conformer") is not None:
+            entry_c["conformer"] = _validate_conformer_value(
+                entry_c["conformer"], path=f"{path}.{k}.conformer", oxocarbenium_only=False
+            )
+        if entry_c.get("oxocarbenium_conformer") is not None:
+            entry_c["oxocarbenium_conformer"] = _validate_conformer_value(
+                entry_c["oxocarbenium_conformer"], path=f"{path}.{k}.oxocarbenium_conformer", oxocarbenium_only=True
+            )
+        clean[str(k)] = entry_c
     return clean
 
 
@@ -522,7 +727,7 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
     sc = dict(scene_spec)
     kind = str(sc.get("kind", "single")).lower()
 
-    if kind not in ("text_card", "condition_optimization") and "title" in sc:
+    if kind not in ("text_card", "condition_optimization", "substituent_legend") and "title" in sc:
         raw_t = sc.pop("title")
         if raw_t is not None and str(raw_t) and not sc.get("titles"):
             sc["titles"] = [str(raw_t)]
@@ -531,7 +736,24 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
         if raw_s is not None and str(raw_s) and not sc.get("subtitles"):
             sc["subtitles"] = [str(raw_s)]
 
-    reject_unknown_keys(sc, _SCENE_ALLOWED_KEYS, path)
+    if kind == "substituent_legend":
+        scene_allowed = _SUBSTITUENT_LEGEND_SCENE_KEYS
+    elif kind == "generic_haworth":
+        scene_allowed = _GENERIC_HAWORTH_SCENE_KEYS
+    else:
+        scene_allowed = _SCENE_ALLOWED_KEYS
+    reject_unknown_keys(sc, scene_allowed, path)
+    if kind == "generic_haworth":
+        gh_nested = sc.get("generic_haworth")
+        if gh_nested is not None:
+            sc["generic_haworth"] = validate_generic_haworth_spec(gh_nested, path=f"{path}.generic_haworth")
+        else:
+            gh_flat = {k: sc[k] for k in _GENERIC_HAWORTH_ALLOWED_KEYS if k in sc}
+            if gh_flat:
+                validate_generic_haworth_spec(gh_flat, path=path)
+    if kind == "substituent_legend" and sc.get("smiles"):
+        if Chem.MolFromSmiles(str(sc["smiles"])) is None:
+            raise ValueError(f"Invalid SMILES in '{path}.smiles': {sc['smiles']!r}")
 
     for bkey in ("center_last_row", "elliptical"):
         if bkey in sc and sc[bkey] is not None and not isinstance(sc[bkey], bool):
@@ -582,6 +804,10 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
     def _normalize_subblock_extras(b_dict: Dict[str, Any], b_path: str) -> None:
         if "orientations" in b_dict:
             b_dict["orientations"] = _validate_orientations(b_dict["orientations"], path=f"{b_path}.orientations")
+        if "substituent_spheres" in b_dict:
+            b_dict["substituent_spheres"] = _validate_substituent_spheres(
+                b_dict["substituent_spheres"], path=f"{b_path}.substituent_spheres"
+            )
         if b_dict.get("scene") is not None:
             b_dict["scene"] = normalize_and_validate_scene(b_dict["scene"], path=f"{b_path}.scene")
         for nested_ik in ("intent", "display_intent"):
@@ -606,11 +832,15 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
                         path=b_path,
                     )
                     for k_extra in (
-                        "mol_indices", "card", "balls", "highlights", "annotations", "face_toward", "orientations",
+                        "mol_indices", "card", "balls", "substituent_spheres", "highlights", "annotations", "face_toward", "orientations",
                         "style_role", "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
                     ):
                         if k_extra in blk:
                             blk_n[k_extra] = blk[k_extra]
+                    if "substituent_spheres" in blk_n:
+                        blk_n["substituent_spheres"] = _validate_substituent_spheres(
+                            blk_n["substituent_spheres"], path=f"{b_path}.substituent_spheres"
+                        )
                     if "orientations" in blk_n:
                         blk_n["orientations"] = _validate_orientations(blk_n["orientations"], path=f"{b_path}.orientations")
                     for nested_ik in ("intent", "display_intent"):
@@ -701,8 +931,20 @@ def normalize_and_validate_intent(data: Optional[Dict[str, Any]], *, path: str =
         if not isinstance(out["abbreviate"], dict):
             raise ValueError(f"Field '{path}.abbreviate' must be a dict.")
         reject_unknown_keys(out["abbreviate"], _ABBREVIATE_ALLOWED_KEYS, f"{path}.abbreviate")
+    if "substituent_spheres" in out:
+        out["substituent_spheres"] = _validate_substituent_spheres(
+            out["substituent_spheres"], path=f"{path}.substituent_spheres"
+        )
     if "orientations" in out:
         out["orientations"] = _validate_orientations(out["orientations"], path=f"{path}.orientations")
+    if "oxocarbenium_conformer" in out and out["oxocarbenium_conformer"] is not None:
+        out["oxocarbenium_conformer"] = _validate_conformer_value(
+            out["oxocarbenium_conformer"], path=f"{path}.oxocarbenium_conformer", oxocarbenium_only=True
+        )
+    if "conformer" in out and out["conformer"] is not None:
+        out["conformer"] = _validate_conformer_value(
+            out["conformer"], path=f"{path}.conformer", oxocarbenium_only=False
+        )
     if "scene" in out and out["scene"] is not None:
         out["scene"] = normalize_and_validate_scene(out["scene"], path=f"{path}.scene")
     if "style_pack" in out and out["style_pack"] is not None:
@@ -726,7 +968,10 @@ class DisplayIntent:
         default_factory=lambda: {"auto_fold": True, "expand": [], "force_abbreviate": {}}
     )
     balls: List[Dict[str, Any]] = field(default_factory=list)
+    substituent_spheres: List[Dict[str, Any]] = field(default_factory=list)
     orientations: Dict[str, Any] = field(default_factory=dict)
+    oxocarbenium_conformer: Optional[str] = None
+    conformer: Optional[str] = None
     layout_policy: Optional[str] = None
     highlights: List[Dict[str, Any]] = field(default_factory=list)
     annotations: List[Dict[str, Any]] = field(default_factory=list)
@@ -745,7 +990,10 @@ class DisplayIntent:
             color=clean.get("color"),
             abbreviate=dict(clean.get("abbreviate", {"auto_fold": True, "expand": [], "force_abbreviate": {}})),
             balls=list(clean.get("balls", [])),
+            substituent_spheres=list(clean.get("substituent_spheres", [])),
             orientations=dict(clean.get("orientations", {})),
+            oxocarbenium_conformer=clean.get("oxocarbenium_conformer"),
+            conformer=clean.get("conformer"),
             layout_policy=clean.get("layout_policy"),
             highlights=list(clean.get("highlights", [])),
             annotations=list(clean.get("annotations", [])),
@@ -974,6 +1222,14 @@ def ir_from_rdkit(mol: Chem.Mol, prefix: str = "a") -> ChemIR:
         aid = f"{prefix}{idx + 1}"
         idx_to_id[idx] = aid
         exp_h = atom.GetTotalNumHs() if atom.GetNoImplicit() else None
+        atom_lbl: Optional[str] = None
+        if atom.GetAtomicNum() == 0:
+            if atom.HasProp("atomLabel"):
+                atom_lbl = str(atom.GetProp("atomLabel")).strip() or None
+            elif atom.HasProp("dummyLabel"):
+                dl = str(atom.GetProp("dummyLabel")).strip()
+                if dl and dl != "*":
+                    atom_lbl = dl
         atoms.append(
             AtomIR(
                 id=aid,
@@ -982,6 +1238,7 @@ def ir_from_rdkit(mol: Chem.Mol, prefix: str = "a") -> ChemIR:
                 radical=atom.GetNumRadicalElectrons(),
                 isotope=atom.GetIsotope() or None,
                 explicit_h=exp_h,
+                label=atom_lbl,
             )
         )
 

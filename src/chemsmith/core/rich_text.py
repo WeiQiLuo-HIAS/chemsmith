@@ -158,8 +158,13 @@ def _auto_chem_subscripts(
                         or seg[:d_s].endswith("pin")
                     ):
                         continue
-                # Must be followed by end, upper, ')', 'pin', or '*'
-                if after_d and not (after_d[0].isupper() or after_d[0] in (")", "*", "·", "\u00b7") or after_d.startswith("pin")):
+                # Must be followed by end, upper, ')', 'pin', or '*' (or '(' right after ')', e.g. '(EtO)2(O)P')
+                if after_d and not (
+                    after_d[0].isupper()
+                    or after_d[0] in (")", "*", "·", "\u00b7")
+                    or (after_d[0] == "(" and seg[d_s - 1] == ")")
+                    or after_d.startswith("pin")
+                ):
                     continue
                 script_ranges.append((seg_off + d_s, seg_off + d_e, 32))
 
@@ -388,6 +393,282 @@ def estimate_spans_bbox(
     return (x, top, x + w, bottom)
 
 
+_LEFT_CHEM_LABEL_FLIPS: Dict[str, str] = {
+    # Halogens / fluoroalkyl / substituted methylenes
+    "CF3": "F3C",
+    "CCl3": "Cl3C",
+    "CBr3": "Br3C",
+    "CI3": "I3C",
+    "CHF2": "F2HC",
+    "CF2H": "F2HC",
+    "CH2F": "FH2C",
+    "CH2CF3": "F3CCH2",
+    "CH2Cl": "ClH2C",
+    "CH2Br": "BrH2C",
+    "CH2I": "IH2C",
+    "CH2OH": "HOH2C",
+    "CH2OBn": "BnOH2C",
+    "CH2OAc": "AcOH2C",
+    "CH2OBz": "BzOH2C",
+    "CH2OMe": "MeOH2C",
+    "CH2OTBS": "TBSOH2C",
+    "CH2OTBDPS": "TBDPSOH2C",
+    "CF2CF3": "F3CF2C",
+    "C2F5": "F5C2",
+    # Gold / organometallic / phosphine / silicon / tin / boron
+    "AuPPh3": "Ph3PAu",
+    "AuCl": "ClAu",
+    "AuBr": "BrAu",
+    "AuNTf2": "Tf2NAu",
+    "AuOTf": "TfOAu",
+    "PPh3": "Ph3P",
+    "PCy3": "Cy3P",
+    "PMe3": "Me3P",
+    "PEt3": "Et3P",
+    "PBu3": "Bu3P",
+    "PtBu3": "tBu3P",
+    "P(O)(OEt)2": "(EtO)2(O)P",
+    "P(O)(OMe)2": "(MeO)2(O)P",
+    "P(O)Ph2": "Ph2(O)P",
+    "PO(OEt)2": "(EtO)2OP",
+    "PO(OMe)2": "(MeO)2OP",
+    "PH2": "H2P",
+    "SiMe3": "Me3Si",
+    "SiEt3": "Et3Si",
+    "SiPh3": "Ph3Si",
+    "SiiPr3": "iPr3Si",
+    "SiMe2tBu": "tBuMe2Si",
+    "SnBu3": "Bu3Sn",
+    "SnMe3": "Me3Sn",
+    "SnPh3": "Ph3Sn",
+    "B(OH)2": "(HO)2B",
+    "BF3K": "F3BK",
+    "BF3-": "F3B-",
+    # Oxygen / alkoxy / ester / silyl ether / sulfonate
+    "OH": "HO",
+    "OMe": "MeO",
+    "OEt": "EtO",
+    "OPr": "PrO",
+    "OnPr": "nPrO",
+    "OiPr": "iPrO",
+    "OBu": "BuO",
+    "OtBu": "tBuO",
+    "OBn": "BnO",
+    "OAc": "AcO",
+    "OBz": "BzO",
+    "OPiv": "PivO",
+    "OLev": "LevO",
+    "OTf": "TfO",
+    "OTs": "TsO",
+    "OMs": "MsO",
+    "ONs": "NsO",
+    "OTMS": "TMSO",
+    "OTES": "TESO",
+    "OTBS": "TBSO",
+    "OTBDMS": "TBDMSO",
+    "OTBDPS": "TBDPSO",
+    "OTIPS": "TIPSO",
+    "OPMB": "PMBO",
+    "OMOM": "MOMO",
+    "ONap": "NapO",
+    "OMp": "MpO",
+    "OAllyl": "AllylO",
+    "OAll": "AllO",
+    "OABz": "ABzO",
+    "OPh": "PhO",
+    "OAr": "ArO",
+    "OR": "RO",
+    "OR'": "R'O",
+    "OPG": "PGO",
+    "OCF3": "F3CO",
+    "OCCl3": "Cl3CO",
+    # Sulfur / sulfonyl
+    "SH": "HS",
+    "SMe": "MeS",
+    "SEt": "EtS",
+    "SPr": "PrS",
+    "SiPr": "iPrS",
+    "StBu": "tBuS",
+    "SPh": "PhS",
+    "STol": "TolS",
+    "SBn": "BnS",
+    "SAr": "ArS",
+    "SR": "RS",
+    "SCF3": "F3CS",
+    "SF5": "F5S",
+    "SO2Ph": "PhO2S",
+    "SO2Me": "MeO2S",
+    "SO2Tol": "TolO2S",
+    "SO2CF3": "F3CO2S",
+    "SO2Ar": "ArO2S",
+    "SO2R": "RO2S",
+    "SO3H": "HO3S",
+    "SO3Na": "NaO3S",
+    # Nitrogen / nitro / cyano / amide / carbamate
+    "NO2": "O2N",
+    "NO": "ON",
+    "CN": "NC",
+    "NH2": "H2N",
+    "NMe2": "Me2N",
+    "NEt2": "Et2N",
+    "NiPr2": "iPr2N",
+    "NBn2": "Bn2N",
+    "NPh2": "Ph2N",
+    "N(Me)2": "(Me)2N",
+    "N(Et)2": "(Et)2N",
+    "NHMe": "MeHN",
+    "NHEt": "EtHN",
+    "NHPh": "PhHN",
+    "NHBn": "BnHN",
+    "NHAc": "AcHN",
+    "NHBoc": "BocHN",
+    "NHCbz": "CbzHN",
+    "NHFmoc": "FmocHN",
+    "NHTs": "TsHN",
+    "NHNs": "NsHN",
+    "NHMs": "MsHN",
+    "NHTroc": "TrocHN",
+    "NHBz": "BzHN",
+    "NHTFA": "TFAHN",
+    "NHAlloc": "AllocHN",
+    "NPhth": "PhthN",
+    "NHR": "RHN",
+    "NHPG": "PGHN",
+    # Carbonyl / carboxyl / hydrocarbon stubs
+    "CO2H": "HO2C",
+    "COOH": "HOOC",
+    "CO2Me": "MeO2C",
+    "CO2Et": "EtO2C",
+    "CO2Bn": "BnO2C",
+    "CO2tBu": "tBuO2C",
+    "CO2Ph": "PhO2C",
+    "CO2R": "RO2C",
+    "CO2-": "-O2C",
+    "CO2Na": "NaO2C",
+    "CO2K": "KO2C",
+    "CHO": "OHC",
+    "COMe": "MeOC",
+    "COEt": "EtOC",
+    "COPh": "PhOC",
+    "COR": "ROC",
+    "CONH2": "H2NOC",
+    "CONMe2": "Me2NOC",
+    "CONHR": "RHNOC",
+    "CH3": "H3C",
+    "CH2": "H2C",
+    "CH": "HC",
+    "CD3": "D3C",
+    "CD2": "D2C",
+}
+
+_PRESERVE_LTR_CHEM_LABELS = {
+    "UDP", "GDP", "CMP", "ATP", "ADP", "AMP", "NAD", "NADH", "CoA",
+    "Dipp", "Mes", "All", "Allyl", "Bpin", "N3", "N2", "NC",
+    "Me", "Et", "Pr", "iPr", "nPr", "Bu", "tBu", "sBu", "iBu",
+    "Ph", "Bn", "Ar", "Cy", "Tol", "Ts", "Ms", "Ns", "Tf",
+    "Ac", "Bz", "Piv", "Lev", "Boc", "Cbz", "Fmoc", "Troc", "Alloc",
+    "PMB", "MOM", "Nap", "Mp", "TMS", "TES", "TBS", "TBDMS", "TBDPS", "TIPS",
+    "Phth", "PG", "LG", "Nu", "R", "X", "M", "L", "Z", "E", "G", "D", "T",
+    "Man", "Glc", "Gal", "Fuc", "Rha", "Xyl", "Rib", "Ara", "Sia", "Neu5Ac", "Kdo",
+    "GlcNAc", "GalNAc", "ManNAc",
+}
+
+_TWO_LETTER_ELEMENTS = {
+    "He", "Li", "Be", "Ne", "Na", "Mg", "Al", "Si", "Cl", "Ar",
+    "Ca", "Sc", "Ti", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+    "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Zr", "Nb",
+    "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn", "Sb",
+    "Te", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Pm", "Sm",
+    "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf",
+    "Ta", "Re", "Os", "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi",
+    "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th", "Pa", "Np", "Pu",
+    "Og",
+}
+
+_PHOSPHINE_SUB_RE = re.compile(
+    r"^P(\([^()]+\)\d*|(?:Me|Et|Pr|iPr|nPr|Bu|tBu|Cy|Ph|Ar|Tol|Bn|R)\d+)$"
+)
+
+
+def _looks_like_sub_tail(rest: str) -> bool:
+    if not rest or rest[0].isdigit():
+        return False
+    if rest[0].isupper() or rest[0] == "(":
+        return True
+    return len(rest) >= 2 and rest[0] in ("t", "i", "n", "s", "o", "m", "p") and rest[1].isupper()
+
+
+def flip_left_chem_label(label: str) -> str:
+    """Flip chemical substituent / organometallic formula for left-attached display (CF3->F3C, AuPPh3->Ph3PAu, OBn->BnO)."""
+    s = str(label or "").strip()
+    if not s or len(s) < 2:
+        return label
+    if s in _PRESERVE_LTR_CHEM_LABELS or s in _TWO_LETTER_ELEMENTS:
+        return s
+    if s in _LEFT_CHEM_LABEL_FLIPS:
+        return _LEFT_CHEM_LABEL_FLIPS[s]
+    # Generic placeholder tokens like R1, R', X2 stay untouched
+    if re.match(r"^[RXLZMYEDG](?:\d+|['\u2032]+)$", s):
+        return s
+
+    # Au + ligand (e.g. AuPPh3 -> Ph3PAu, AuP(tBu)3 -> (tBu)3PAu, AuL -> LAu)
+    if s.startswith("Au") and len(s) >= 3 and not s.endswith("Au"):
+        lig = s[2:]
+        if _looks_like_sub_tail(lig):
+            flipped_lig = flip_left_chem_label(lig)
+            return flipped_lig + "Au"
+
+    # Phosphine P + ligands (e.g. P(tBu)3 -> (tBu)3P, PAr3 -> Ar3P, PR3 -> R3P)
+    m_p = _PHOSPHINE_SUB_RE.match(s)
+    if m_p:
+        return m_p.group(1) + "P"
+
+    # SO2 + substituent (e.g. SO2Ar -> ArO2S)
+    if s.startswith("SO2") and len(s) >= 4 and not s.endswith("S"):
+        rest = s[3:]
+        if _looks_like_sub_tail(rest):
+            return _LEFT_CHEM_LABEL_FLIPS.get(rest, rest) + "O2S"
+
+    # CO2 + substituent (e.g. CO2iPr -> iPrO2C)
+    if s.startswith("CO2") and len(s) >= 4 and not s.endswith("C"):
+        rest = s[3:]
+        if _looks_like_sub_tail(rest):
+            return _LEFT_CHEM_LABEL_FLIPS.get(rest, rest) + "O2C"
+
+    # Si / Sn + substituents (e.g. SiR3 -> R3Si, SnR3 -> R3Sn)
+    for m_pre in ("Si", "Sn"):
+        if s.startswith(m_pre) and len(s) >= 3 and not s.endswith(m_pre):
+            rest = s[2:]
+            if _looks_like_sub_tail(rest):
+                return rest + m_pre
+
+    # NH + substituent (e.g. NHR -> RHN, NHPG -> PGHN, NHCO2Me -> ...)
+    if s.startswith("NH") and len(s) >= 3 and not s.endswith(("N", "HN")):
+        rest = s[2:]
+        if _looks_like_sub_tail(rest):
+            return _LEFT_CHEM_LABEL_FLIPS.get(rest, rest) + "HN"
+
+    # O + substituent (e.g. OR -> RO, OAr -> ArO, OPG -> PGO, OCF3 -> F3CO, OR1 -> R1O)
+    if s[0] == "O" and not s.startswith(("Os", "Og")) and not s.endswith("O"):
+        rest = s[1:]
+        if _looks_like_sub_tail(rest):
+            return _LEFT_CHEM_LABEL_FLIPS.get(rest, rest) + "O"
+
+    # S + substituent (e.g. SR -> RS, SAr -> ArS, SCF3 -> F3CS)
+    if s[0] == "S" and not s.startswith(("Sc", "Se", "Si", "Sm", "Sn", "Sr", "Sb", "Sg")) and not s.endswith("S"):
+        rest = s[1:]
+        if _looks_like_sub_tail(rest):
+            return _LEFT_CHEM_LABEL_FLIPS.get(rest, rest) + "S"
+
+    # CH2 + substituent (e.g. CH2OTIPS -> TIPSOH2C)
+    if s.startswith("CH2") and len(s) >= 4 and not s.endswith(("C", "CH2")):
+        rest = s[3:]
+        if _looks_like_sub_tail(rest):
+            return flip_left_chem_label(rest) + "H2C"
+
+    return s
+
+
 def flip_prefix_oxygen_label(label: str) -> str:
     """Flip oxygen-first substituent labels for left-side display (OPG->PGO, OR->RO, OR'->R'O)."""
     if not label or len(label) < 2:
@@ -451,9 +732,9 @@ def resolve_atom_label_layout(
     x = float(node["x"])
     y = float(node["y"])
     dx_bond = (x - (sum(nbr_xs) / len(nbr_xs))) if nbr_xs else 0.0
-    if dx_bond < -0.5:
+    if dx_bond < -0.35:
         return (
-            flip_prefix_oxygen_label(shown_lbl),
+            flip_left_chem_label(shown_lbl),
             "Right",
             x + 0.36 * label_size,
             y + 0.39 * label_size,

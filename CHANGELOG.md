@@ -4,6 +4,34 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-13
+
+### Added
+- **Native ChemDraw `sShaded` Substituent Spheres & Rounded `substituent_legend` Frames (`layout/models.py`, `layout/scene_primitives.py`, `layout/scene_layout.py`, `io/cdxml_writer.py`, `canvas/vector_doc.py`, `render/svg_renderer.py`, `render/png_renderer.py`)**:
+  - Added first-class `substituent_spheres` rendering borderless native ChemDraw `GraphicType="Orbital" OvalType="Circle Shaded" OrbitalType="sShaded"` spheres (default `#F5E3E3` soft rose, `r = 0.60 BL`, strict `Z`-order `bond < sphere < bold label`, optional bold colored glycosidic link such as `#6A6199`), with dynamic custom `#RRGGBB` colortable registration and smooth radial-gradient SVG/PNG parity.
+  - Added automatic compact `C5–C6–OR` up-right rotamer flipping (`-28°` over `O5`) when a `4C1` pyranose chair carries a `C4`-equatorial substituent sphere.
+  - Added `substituent_legend` (usable both as a standalone `scene.kind: "substituent_legend"` and attached to `scope_grid` / `grid` scenes via `scene.substituent_legend`), drawing a rounded frame (`#C7ABB9`, `CornerRadius="600"`) with `[sShaded Sphere] ≡ [Full Donor Motif + Bold Colored Stub + Perpendicular Wavy Scission Cut]`.
+- **Six Literature Oxocarbenium Conformer Families & `generic_haworth` Primitive (`scaffolds/templates.py`, `scaffolds/pyranose_chair.py`, `layout/scene_primitives.py`, `core/ir.py`, `recipe.py`)**:
+  - Expanded `RING_TEMPLATES` from `19` to `29` registered templates, covering all 6 literature oxocarbenium conformer families selectable via `oxocarbenium_conformer`:
+    1. `chair` (`chair_4C1` / `chair_1C4`, now default on substituted pyranosyl oxocarbeniums such as `D-Glcp⁺` and `L-Rhap⁺`),
+    2. `4E` envelope (`pyranose_oxo_4E_envelope`),
+    3. `4H3_generic` / `3H4_generic` (default on bare/schematic pyranosyl oxocarbeniums),
+    4. `4H3_sideon` / `3H4_sideon` stereoelectronic side-on half-chairs (`C2–C1=O5⁺–C5` horizontal front band, rear `C3–C4` behind),
+    5. `B25` (`B2,5`) boat (including clean `4,6-O`-benzylidene trans/cis-fused acetals), and
+    6. `generic_haworth` truncated 5/6-ring donor/product and oxocarbenium frames (`generic_haworth` recipe/item/scene primitive with left wavy scission line, `PGO` crossing stem, optional circled `⊕`, and counterion) alongside `[3.3.0]` / `³E` / `E₃` furanosyl oxocarbeniums.
+- **Universal Left-Side Chemical Formula Reversal & Gate 2 Guard (`core/rich_text.py`, `io/cdxml_writer.py`, `gates/geometry_gate.py`)**:
+  - Added `flip_left_chem_label()` (`CF3→F3C`, `AuPPh3→Ph3PAu`, `NO2→O2N`, `CO2Me→MeO2C`, `PPh3→Ph3P`, `OBn→BnO`, `CH2CF3→F3CCH2`, `NHBoc→BocHN`, etc.) applied cleanly inside CDXML `<t>` and SVG/PNG with proper formula subscripts (`N₂` with `face="32"`).
+  - Added Gate 2 error `wrong_side_group_label` to catch unflipped right-facing substituent labels placed on left-attached terminal bonds.
+
+### Changed
+- **Stretched `⁴C₁`/`¹C₄` Chairs, Compact `[3.3.0]` `³E`, `D-Manp` `C2-ax` & `MNBA` Clearance (`scaffolds/templates.py`, `scaffolds/pyranose_chair.py`, `scaffolds/furanose_haworth.py`, `layout/mol_assembler.py`)**:
+  - Refined `chair_4C1` and `chair_1C4` proportions to `H = 0.9850 BL`, giving `C4–OH` and `C3–OH` crisp un-compressed `1.00 BL` bonds.
+  - Compacted `[3.3.0]` `³E` `5,6-O`-isopropylidene proportions (`height <= 3.20 BL` above `C4`, `0` crossings), extended `D-Manp` `4C1` `C2` axial-UP clearance to `1.44 BL`, and extended collapsed symmetric-anhydride (`MNBA`) `C(=O)–O` bridge length to `1.20 BL` for crisp right-parenthesis clearance.
+- **Wavy Bond Heteroatom Trimming, Catalytic Cycle Symmetry & Disaccharide Bond Uniformity (`canvas/vector_doc.py`, `layout/scene_primitives.py`, `layout/mol_assembler.py`)**:
+  - Added glyph-aware wavy bond endpoint trimming (`1.5–2.5 pt` ink gap on `C1 ~~~ OAd`, `C1 ~~~ OABz`, etc.) with exact integer half-wave fitting.
+  - Added a left-right vertical height symmetry pass (`|dy| <= 1.0 pt`) for paired opposite-side external `in_mol`/`out_mol` molecules in `catalytic_cycle`.
+  - Prioritized uniform `[1.00, 1.05] BL` glycosidic `C–O` bond lengths on disaccharides (e.g. lactose `1.00 / 1.00 BL`) with moving-scaffold `C6`-rotamer search while preserving full flexibility on branched 3+ sugar oligosaccharides.
+
 ## [0.4.1] - 2026-12-13
 
 ### Changed

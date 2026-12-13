@@ -25,6 +25,14 @@ from .templates import (
     OXO_HALF_CHAIR_3H4_XFLIP_REL,
     OXO_HALF_CHAIR_4H3_REL,
     OXO_HALF_CHAIR_4H3_XFLIP_REL,
+    PYRANOSE_OXO_3H4_SIDEON_REL,
+    PYRANOSE_OXO_4E_ENVELOPE_REL,
+    PYRANOSE_OXO_4H3_SIDEON_REL,
+    PYRANOSE_OXO_B25_BOAT_REL,
+    PYRANOSE_OXO_CHAIR_1C4_REL,
+    PYRANOSE_OXO_CHAIR_1C4_XFLIP_REL,
+    PYRANOSE_OXO_CHAIR_4C1_REL,
+    PYRANOSE_OXO_CHAIR_4C1_XFLIP_REL,
     get_pyranose_template,
 )
 
@@ -283,6 +291,12 @@ def derive_chair_exo_priors(
         elif oxocarbenium and is_1c4 and role == "C3":
             # In 3H4, C3 axial-UP crosses rear C5-O5 and rises cleanly above O5+
             ax_len = 1.38
+        elif (not is_1c4) and role == "C2" and is_cross_ax:
+            # In 4C1 (e.g. D-Manp), C2 axial-UP crosses C5-O5 and needs crisp vertical clearance above ring O5
+            ax_len = 1.44
+        elif is_1c4 and role == "C3" and is_cross_ax:
+            # Symmetric 1C4 mirror: C3 axial-UP crosses C5-O5 and clears O5/C5 cleanly
+            ax_len = 1.44
         else:
             ax_len = 1.27 if is_cross_ax else 1.00
 
@@ -299,6 +313,102 @@ def derive_chair_exo_priors(
     return out
 
 
+def _specialized_oxo_lobes(
+    oxo_kind: str,
+    is_xflip: bool = False,
+) -> Dict[str, Dict[str, Tuple[Tuple[float, ...], float, bool]]]:
+    """Canonical analytical substituent priors for 4E envelope, 4H3/3H4 side-on half-chairs, and B2,5 boat."""
+    sgn = -1.0 if is_xflip else 1.0
+    if oxo_kind == "4E":
+        return {
+            "C1": {"up": ((sgn * -15.0,), 1.00, False), "down": ((sgn * 90.0,), 1.00, True)},
+            "C2": {"up": ((sgn * -94.0,), 1.65, True), "down": ((sgn * 115.0, sgn * 118.0, sgn * 112.0), 1.00, False)},
+            "C3": {"up": ((sgn * -158.0,), 1.00, False), "down": ((sgn * 90.0,), 1.00, True)},
+            "C4": {"up": ((sgn * -90.0,), 1.00, True), "down": ((sgn * 165.0,), 1.00, False)},
+            "C5": {"up": ((sgn * -118.0, sgn * -75.0), 1.00, False), "down": ((sgn * 90.0,), 1.27, True)},
+        }
+    if oxo_kind == "4H3_sideon":
+        return {
+            "C1": {"up": ((-90.0,), 1.00, True), "down": ((+90.0,), 1.00, True)},
+            "C2": {"up": ((-90.0,), 1.00, True), "down": ((+165.0,), 1.00, False)},
+            "C3": {"up": ((+158.0,), 1.00, False), "down": ((+90.0,), 1.00, True)},
+            "C4": {"up": ((-90.0,), 1.00, True), "down": ((-22.0,), 1.00, False)},
+            "C5": {"up": ((-8.0,), 1.00, False), "down": ((+90.0,), 1.00, True)},
+        }
+    if oxo_kind == "3H4_sideon":
+        return {
+            "C1": {"up": ((-90.0,), 1.00, True), "down": ((+90.0,), 1.00, True)},
+            "C2": {"up": ((-165.0,), 1.00, False), "down": ((+90.0,), 1.00, True)},
+            "C3": {"up": ((-90.0,), 1.00, True), "down": ((-158.0,), 1.00, False)},
+            "C4": {"up": ((+22.0,), 1.00, False), "down": ((+90.0,), 1.00, True)},
+            "C5": {"up": ((-90.0,), 1.00, True), "down": ((+8.0,), 1.00, False)},
+        }
+    # B25 boat (C4-C3 flat floor, C5 stern UP-LEFT, C2 prow UP-RIGHT, O5=C1 upper bridge)
+    return {
+        "C1": {"up": ((-50.0,), 1.00, False), "down": ((+60.0,), 1.00, False)},
+        "C2": {"up": ((-45.0,), 1.00, False), "down": ((+35.0,), 1.00, False)},
+        "C3": {"up": ((-84.0,), 1.26, True), "down": ((+55.0,), 1.00, False)},
+        "C4": {"up": ((-96.0,), 1.22, True), "down": ((+142.0,), 1.00, False)},
+        "C5": {"up": ((-145.0,), 1.00, False), "down": ((+140.0,), 1.00, False)},
+    }
+
+
+def _is_bare_or_schematic_oxo(ir: ChemIR, amap: Dict[str, str], ring_ids: Set[str]) -> bool:
+    """Return True when an oxocarbenium ring has <= 1 concrete substituent on C2..C5 (e.g. bare ring or single (PO)n)."""
+    c2_5_exos: List[str] = []
+    for role in ("C2", "C3", "C4", "C5"):
+        cid = amap[role]
+        c2_5_exos.extend(nb for nb in ir.neighbor_ids(cid) if nb not in ring_ids)
+    if len(c2_5_exos) <= 1:
+        return True
+    non_generic = 0
+    for nb in c2_5_exos:
+        try:
+            air = ir.atom_by_id(nb)
+        except KeyError:
+            continue
+        if air.element not in ("*", "R", "X"):
+            non_generic += 1
+        else:
+            lbl = (air.label or "").strip()
+            if "(" not in lbl and ")" not in lbl:
+                non_generic += 1
+    return non_generic <= 1
+
+
+def _resolve_oxo_mode(raw_conf: Optional[str], is_1c4: bool, is_bare: bool) -> Tuple[str, bool]:
+    """Resolve explicit or default oxocarbenium conformer family -> (oxo_mode, eff_is_1c4)."""
+    rc = str(raw_conf or "").strip().lower().replace(",", "")
+    if rc in ("", "auto"):
+        if is_bare:
+            return ("3H4_generic" if is_1c4 else "4H3_generic"), is_1c4
+        return ("chair_1C4" if is_1c4 else "chair_4C1"), is_1c4
+    if rc in ("chair", "oxo_chair"):
+        return ("chair_1C4" if is_1c4 else "chair_4C1"), is_1c4
+    if rc in ("4c1", "chair_4c1", "oxo_chair_4c1", "pyranose_oxo_chair_4c1"):
+        return "chair_4C1", False
+    if rc in ("1c4", "2c5", "chair_1c4", "oxo_chair_1c4", "pyranose_oxo_chair_1c4"):
+        return "chair_1C4", True
+    if rc in ("4e", "envelope_4e", "pyranose_oxo_4e_envelope"):
+        return "4E", False
+    if rc in ("4h3_sideon", "woerpel_4h3", "pyranose_oxo_4h3_sideon"):
+        return "4H3_sideon", False
+    if rc in ("3h4_sideon", "woerpel_3h4", "pyranose_oxo_3h4_sideon"):
+        return "3H4_sideon", True
+    if rc in ("b25", "boat_b25", "pyranose_oxo_b25_boat", "boat"):
+        return "B25", False
+    if rc in ("3h4", "3h4_generic", "3h4_schematic", "oxo_half_chair_3h4", "pyranose_oxo_3h4"):
+        return "3H4_generic", True
+    if rc in ("4h3", "4h3_generic", "4h3_schematic", "oxo_half_chair_4h3", "pyranose_oxo_4h3"):
+        return "4H3_generic", False
+    if rc in ("half_chair_generic", "half_chair"):
+        return ("3H4_generic" if is_1c4 else "4H3_generic"), is_1c4
+    # Fallback for any unrecognized tag
+    if is_bare:
+        return ("3H4_generic" if is_1c4 else "4H3_generic"), is_1c4
+    return ("chair_1C4" if is_1c4 else "chair_4C1"), is_1c4
+
+
 def chair_exo_lobes(
     conformer: str = "4C1",
     view: str = "default",
@@ -306,11 +416,33 @@ def chair_exo_lobes(
     glycal: bool = False,
     oxocarbenium: bool = False,
 ) -> Dict[str, Dict[str, Tuple[Tuple[float, ...], float, bool]]]:
-    conf_u = (conformer or "4C1").upper()
-    is_1c4 = conf_u in ("1C4", "2C5", "5H4", "3H4")
+    conf_u = (conformer or "4C1").strip().upper().replace(",", "")
     is_xflip = view == "x_flip"
+    if conf_u in ("4E", "ENVELOPE_4E", "PYRANOSE_OXO_4E_ENVELOPE"):
+        return _specialized_oxo_lobes("4E", is_xflip=is_xflip)
+    if conf_u in ("4H3_SIDEON", "WOERPEL_4H3", "PYRANOSE_OXO_4H3_SIDEON"):
+        return _specialized_oxo_lobes("4H3_sideon", is_xflip=False)
+    if conf_u in ("3H4_SIDEON", "WOERPEL_3H4", "PYRANOSE_OXO_3H4_SIDEON"):
+        return _specialized_oxo_lobes("3H4_sideon", is_xflip=False)
+    if conf_u in ("B25", "BOAT_B25", "PYRANOSE_OXO_B25_BOAT", "BOAT"):
+        return _specialized_oxo_lobes("B25", is_xflip=False)
+    if conf_u in (
+        "OXO_CHAIR_4C1", "PYRANOSE_OXO_CHAIR_4C1", "CHAIR_4C1",
+        "OXO_CHAIR_1C4", "PYRANOSE_OXO_CHAIR_1C4", "CHAIR_1C4",
+    ):
+        is_inv_c = "1C4" in conf_u
+        verts_c = (CHAIR_1C4_XFLIP_REL if is_inv_c else CHAIR_4C1_XFLIP_REL) if is_xflip else (CHAIR_1C4_REL if is_inv_c else CHAIR_4C1_REL)
+        return derive_chair_exo_priors(verts_c, is_xflip=is_xflip, oxocarbenium=False, glycal=False, is_1c4=is_inv_c)
+
+    is_1c4 = conf_u in ("1C4", "2C5", "5H4", "3H4", "3H4_GENERIC", "3H4_SCHEMATIC", "OXO_HALF_CHAIR_3H4")
     is_glycal = glycal or conf_u in ("4H5", "5H4")
-    is_oxo = (not is_glycal) and (oxocarbenium or conf_u in ("4H3", "3H4"))
+    is_oxo = (not is_glycal) and (
+        oxocarbenium
+        or conf_u in (
+            "4H3", "3H4", "4H3_GENERIC", "3H4_GENERIC", "4H3_SCHEMATIC", "3H4_SCHEMATIC",
+            "HALF_CHAIR_GENERIC", "OXO_HALF_CHAIR_4H3", "OXO_HALF_CHAIR_3H4",
+        )
+    )
     if is_glycal:
         if is_xflip:
             verts = HALF_CHAIR_5H4_XFLIP_REL if is_1c4 else HALF_CHAIR_4H5_XFLIP_REL
@@ -931,14 +1063,27 @@ class PyranoseChairPlugin:
         options: Optional[Dict[str, Any]] = None,
     ) -> LockedSubgraph:
         options = options or {}
-        raw_conf = options.get("conformer")
+        intent_opt = options.get("intent")
+        raw_conf = (
+            options.get("oxocarbenium_conformer")
+            or options.get("conformer")
+            or (
+                (getattr(intent_opt, "oxocarbenium_conformer", None) or getattr(intent_opt, "conformer", None))
+                if intent_opt is not None
+                else None
+            )
+        )
         conformer = str(match.params.get("conformer", "4C1") if (not raw_conf or str(raw_conf).lower() == "auto") else raw_conf)
         if conformer.lower() == "auto":
             exo_probe = self._resolve_exo_up_map(ir, match)
             c6_probe = match.atom_map.get("C6")
             conformer = ("4C1" if exo_probe[c6_probe] else "1C4") if (c6_probe and c6_probe in exo_probe) else "4C1"
         view = str(options.get("view", match.params.get("view", "default")))
-        is_1c4 = conformer in ("1C4", "2C5", "5H4", "3H4")
+        is_1c4 = conformer.upper().replace(",", "") in (
+            "1C4", "2C5", "5H4", "3H4",
+            "3H4_GENERIC", "3H4_SCHEMATIC", "3H4_SIDEON", "WOERPEL_3H4",
+            "OXO_CHAIR_1C4", "PYRANOSE_OXO_CHAIR_1C4", "PYRANOSE_OXO_3H4_SIDEON",
+        )
         is_xflip = view == "x_flip"
 
         amap = match.atom_map
@@ -972,27 +1117,61 @@ class PyranoseChairPlugin:
         is_oxocarbenium = (not is_endo_glycal) and (
             bool(match.params.get("oxocarbenium")) or (b_ord_map.get((c1, o5), 1.0) >= 2.0)
         )
-        effective_conformer = (
-            ("5H4" if is_1c4 else "4H5")
-            if is_endo_glycal
-            else (("3H4" if is_1c4 else "4H3") if is_oxocarbenium else conformer)
-        )
+
+        oxo_mode = ""
+        if is_oxocarbenium:
+            is_bare_oxo = _is_bare_or_schematic_oxo(ir, amap, ring_ids)
+            oxo_mode, is_1c4 = _resolve_oxo_mode(raw_conf, is_1c4, is_bare_oxo)
+            if oxo_mode in ("4H3_sideon", "3H4_sideon", "B25"):
+                is_xflip = False
 
         if is_endo_glycal:
+            effective_conformer = "5H4" if is_1c4 else "4H5"
             if is_xflip:
                 rel_verts = HALF_CHAIR_5H4_XFLIP_REL if is_1c4 else HALF_CHAIR_4H5_XFLIP_REL
             else:
                 rel_verts = HALF_CHAIR_5H4_REL if is_1c4 else HALF_CHAIR_4H5_REL
+            lobes_table = chair_exo_lobes(effective_conformer, view, glycal=True, oxocarbenium=False)
         elif is_oxocarbenium:
-            if is_xflip:
-                rel_verts = OXO_HALF_CHAIR_3H4_XFLIP_REL if is_1c4 else OXO_HALF_CHAIR_4H3_XFLIP_REL
+            if oxo_mode == "chair_4C1":
+                effective_conformer = "4C1"
+                rel_verts = PYRANOSE_OXO_CHAIR_4C1_XFLIP_REL if is_xflip else PYRANOSE_OXO_CHAIR_4C1_REL
+                lobes_table = chair_exo_lobes("4C1", view, glycal=False, oxocarbenium=False)
+            elif oxo_mode == "chair_1C4":
+                effective_conformer = "1C4"
+                rel_verts = PYRANOSE_OXO_CHAIR_1C4_XFLIP_REL if is_xflip else PYRANOSE_OXO_CHAIR_1C4_REL
+                lobes_table = chair_exo_lobes("1C4", view, glycal=False, oxocarbenium=False)
+            elif oxo_mode == "4E":
+                effective_conformer = "4E"
+                rel_verts = {k: (x, -y) for k, (x, y) in PYRANOSE_OXO_4E_ENVELOPE_REL.items()} if is_xflip else PYRANOSE_OXO_4E_ENVELOPE_REL
+                lobes_table = chair_exo_lobes("4E", view, glycal=False, oxocarbenium=False)
+            elif oxo_mode == "4H3_sideon":
+                effective_conformer = "4H3_sideon"
+                rel_verts = PYRANOSE_OXO_4H3_SIDEON_REL
+                lobes_table = chair_exo_lobes("4H3_sideon", "default", glycal=False, oxocarbenium=False)
+            elif oxo_mode == "3H4_sideon":
+                effective_conformer = "3H4_sideon"
+                rel_verts = PYRANOSE_OXO_3H4_SIDEON_REL
+                lobes_table = chair_exo_lobes("3H4_sideon", "default", glycal=False, oxocarbenium=False)
+            elif oxo_mode == "B25":
+                effective_conformer = "B25"
+                rel_verts = PYRANOSE_OXO_B25_BOAT_REL
+                lobes_table = chair_exo_lobes("B25", "default", glycal=False, oxocarbenium=False)
             else:
-                rel_verts = OXO_HALF_CHAIR_3H4_REL if is_1c4 else OXO_HALF_CHAIR_4H3_REL
+                effective_conformer = "3H4" if is_1c4 else "4H3"
+                if is_xflip:
+                    rel_verts = OXO_HALF_CHAIR_3H4_XFLIP_REL if is_1c4 else OXO_HALF_CHAIR_4H3_XFLIP_REL
+                else:
+                    rel_verts = OXO_HALF_CHAIR_3H4_REL if is_1c4 else OXO_HALF_CHAIR_4H3_REL
+                lobes_table = chair_exo_lobes(effective_conformer, view, glycal=False, oxocarbenium=True)
         elif is_xflip:
+            effective_conformer = conformer
             rel_verts = CHAIR_1C4_XFLIP_REL if is_1c4 else CHAIR_4C1_XFLIP_REL
+            lobes_table = chair_exo_lobes(effective_conformer, view, glycal=False, oxocarbenium=False)
         else:
+            effective_conformer = conformer
             rel_verts = CHAIR_1C4_REL if is_1c4 else CHAIR_4C1_REL
-        lobes_table = chair_exo_lobes(effective_conformer, view, glycal=is_endo_glycal, oxocarbenium=is_oxocarbenium)
+            lobes_table = chair_exo_lobes(effective_conformer, view, glycal=False, oxocarbenium=False)
 
         coords: Dict[str, Tuple[float, float]] = {}
         for role in ("O5", "C1", "C2", "C3", "C4", "C5"):
@@ -1000,9 +1179,36 @@ class PyranoseChairPlugin:
             coords[amap[role]] = (rx * bond_len, ry * bond_len)
 
         ring_pts_xy = [coords[amap[r]] for r in ("O5", "C1", "C2", "C3", "C4", "C5")]
-        if is_xflip:
-            # 3D X-axis flip: C5-O5 is Bold front (z=+10), C3-C2 is rear
+        extra_crossing_pairs: List[Tuple[Tuple[str, str], Tuple[str, str]]] = []
+        if is_oxocarbenium and oxo_mode in ("4H3_sideon", "3H4_sideon"):
+            # Family 3: Stereoelectronic side-on horizontal half-chair:
+            # C2->C1 WedgeBegin, centered horizontal C1=O5 in front (z=+10), C5->O5 WedgeBegin,
+            # rear C3-C4 crossing cleanly behind C1=O5 (z=-5).
             bond_styles: Dict[Tuple[str, str], Dict[str, Any]] = {
+                (c2, c1): {"display": "WedgeBegin", "b": c2, "e": c1},
+                (c1, o5): {"display": "", "b": c1, "e": o5, "double_position": "Center"},
+                (c5, o5): {"display": "WedgeBegin", "b": c5, "e": o5},
+                (c2, c3): {"display": "", "b": c2, "e": c3},
+                (c3, c4): {"display": "", "b": c3, "e": c4},
+                (c4, c5): {"display": "", "b": c4, "e": c5},
+            }
+            z_overrides: Dict[Tuple[str, str], int] = {(c1, o5): 10, (c3, c4): -5}
+            extra_crossing_pairs.append(((c1, o5), (c3, c4)))
+        elif is_oxocarbenium and oxo_mode == "B25":
+            # Family 4: B2,5 boat: C4-C3 flat horizontal front floor Bold (z=+10),
+            # C5->C4 WedgeBegin, C2->C3 WedgeBegin, O5=C1 horizontal upper bridge with inner double bond below.
+            bond_styles = {
+                (c4, c3): {"display": "Bold", "b": c4, "e": c3},
+                (c5, c4): {"display": "WedgeBegin", "b": c5, "e": c4},
+                (c2, c3): {"display": "WedgeBegin", "b": c2, "e": c3},
+                (o5, c1): {"display": "", "b": o5, "e": c1, "double_position": _ring_double_pos(coords[o5], coords[c1], ring_pts_xy)},
+                (c5, o5): {"display": "", "b": c5, "e": o5},
+                (c1, c2): {"display": "", "b": c1, "e": c2},
+            }
+            z_overrides = {(c4, c3): 10}
+        elif is_xflip:
+            # 3D X-axis flip: C5-O5 is Bold front (z=+10), C3-C2 is rear
+            bond_styles = {
                 (c4, c5): {"display": "WedgeBegin", "b": c4, "e": c5},
                 (c5, o5): {"display": "Bold", "b": c5, "e": o5},
                 (o5, c1): (
@@ -1018,7 +1224,7 @@ class PyranoseChairPlugin:
                 (c2, c3): {"display": "", "b": c2, "e": c3},
                 (c3, c4): {"display": "", "b": c3, "e": c4},
             }
-            z_overrides: Dict[Tuple[str, str], int] = {(c5, o5): 10}
+            z_overrides = {(c5, o5): 10}
         elif is_endo_glycal:
             # 4H5/5H4 endo-glycal C1=C2: planar sp2 C1=C2 -> plain line with desktop-ChemDraw-exact inner double bond
             bond_styles = {
@@ -1031,7 +1237,7 @@ class PyranoseChairPlugin:
             }
             z_overrides = {(c3, c2): 10}
         elif is_oxocarbenium:
-            # Authentic 60-deg-sidewall 4H3 / 3H4 oxocarbenium half-chair bond styles:
+            # Chair-direct (4C1/1C4), 4E envelope, and 60-deg-sidewall 4H3/3H4 oxocarbenium bond styles:
             # C4->C3 WedgeBegin, C3-C2 Bold, C2->C1 WedgeEnd (flush Bold miter), O5=C1 desktop-ChemDraw-exact inner double bond.
             bond_styles = {
                 (c4, c3): {"display": "WedgeBegin", "b": c4, "e": c3},
@@ -1057,10 +1263,51 @@ class PyranoseChairPlugin:
         exo_up_map = self._resolve_exo_up_map(ir, match)
         anom_style = str(options.get("anomeric_bond_style", "auto")).lower()
         exocyclic_sites: List[ExocyclicSite] = []
-        extra_crossing_pairs: List[Tuple[Tuple[str, str], Tuple[str, str]]] = []
         internal_ids: Set[str] = set(ring_ids)
         protected_tail_ids: Set[str] = set()
         c6_rotamer_atoms: List[Tuple[str, str]] = []  # (c6_id, c6_sub_id)
+
+        # Smart compact C5-C6-OR up-right flip over O5 when a 4C1 chair carries a sphere / bulky
+        # substituent at C4-eq (e.g. 4-O-Man-sphere-2,3,6-tri-O-Bn-alpha-D-Glcp-OMe) without C2 axial-UP clash.
+        effective_c6_rot_opt = options.get("c6_rotamer")
+        use_compact_c6_up_right = False
+        if (
+            (not is_1c4)
+            and (not is_xflip)
+            and (not is_endo_glycal)
+            and (not is_oxocarbenium)
+            and str(effective_c6_rot_opt or "").lower() != "left"
+            and "C6" in amap
+            and ir.atom_by_id(amap["C6"]).element == "C"
+        ):
+            c6_id_chk = amap["C6"]
+            c6_ex_chk = [x for x in ir.neighbor_ids(c6_id_chk) if x != c5]
+            c2_has_ax_up = any(exo_up_map.get(x, False) for x in ir.neighbor_ids(c2) if x not in ring_ids)
+            c4_ex_chk = [x for x in ir.neighbor_ids(c4) if x not in ring_ids]
+            has_46_ring_chk = any(
+                bool((set(ir.neighbor_ids(o4c)) & set(ir.neighbor_ids(o6c))) - ring_ids - {c6_id_chk})
+                for o4c in c4_ex_chk
+                for o6c in c6_ex_chk
+            )
+            if len(c6_ex_chk) == 1 and (not c2_has_ax_up) and (not has_46_ring_chk):
+                def _is_ball_ph(aid_b: str) -> bool:
+                    try:
+                        ab = ir.atom_by_id(aid_b)
+                    except KeyError:
+                        return False
+                    return ab.role == "ball_placeholder" or aid_b.startswith("__ball_ph_")
+
+                c4_eq_has_ball = False
+                for nb4 in c4_ex_chk:
+                    if exo_up_map.get(nb4, False):
+                        continue
+                    if _is_ball_ph(nb4) or any(_is_ball_ph(x2) for x2 in ir.neighbor_ids(nb4) if x2 != c4):
+                        c4_eq_has_ball = True
+                        break
+                has_c4_eq = any(not exo_up_map.get(nb4, False) for nb4 in c4_ex_chk)
+                if c4_eq_has_ball or (has_c4_eq and bool(options.get("_c4_eq_has_sphere"))):
+                    use_compact_c6_up_right = True
+                    effective_c6_rot_opt = "right"
 
         ring_order = (o5, c1, c2, c3, c4, c5)
         sp2_ring_atoms: Set[str] = set()
@@ -1154,17 +1401,22 @@ class PyranoseChairPlugin:
                 if nb in spiro_placed:
                     continue
                 if cid in sp2_ring_atoms or b_ord_map.get((cid, nb), 1.0) >= 2.0:
-                    # Planar sp2 substituent along outward bisector
+                    # Planar sp2 substituent along outward bisector (handle collinear horizontal C2-C1=O5 in side-on conformers)
                     v1 = (p_prev_xy[0] - cxy[0], p_prev_xy[1] - cxy[1])
                     v2 = (p_next_xy[0] - cxy[0], p_next_xy[1] - cxy[1])
                     n1 = math.hypot(*v1) or 1.0
                     n2 = math.hypot(*v2) or 1.0
                     bx = -(v1[0] / n1 + v2[0] / n2)
                     by = -(v1[1] / n1 + v2[1] / n2)
-                    bln = math.hypot(bx, by) or 1.0
-                    uv = (bx / bln, by / bln)
+                    bln = math.hypot(bx, by)
+                    if bln < 1e-4:
+                        uv = (0.0, -1.0) if oxo_mode == "4H3_sideon" else (0.0, 1.0)
+                    else:
+                        uv = (bx / bln, by / bln)
                     sxy = (cxy[0] + uv[0] * bond_len, cxy[1] + uv[1] * bond_len)
                     coords[nb] = sxy
+                    if oxo_mode in ("4H3_sideon", "3H4_sideon", "B25"):
+                        protected_tail_ids.add(nb)
                     exocyclic_sites.append(
                         ExocyclicSite(
                             core_atom_id=cid,
@@ -1259,7 +1511,25 @@ class PyranoseChairPlugin:
                 z_boost = 0
 
                 # Universal 3D crossing-bond depth ordering (invariant to sugar identity)
-                if is_ax and not is_xflip:
+                if oxo_mode in ("4H3_sideon", "3H4_sideon"):
+                    # Side-on horizontal half-chairs project all C2..C5 substituents outward with zero extra crossings
+                    pass
+                elif oxo_mode == "B25":
+                    if role == "C3" and is_up:
+                        cross_key = (o5, c1)
+                        z_boost = 5
+                        extra_crossing_pairs.append(((cid, nb), (o5, c1)))
+                        z_overrides[(cid, nb)] = 5
+                        z_overrides[(o5, c1)] = -5
+                        protected_tail_ids.add(nb)
+                    elif role == "C4" and is_up:
+                        cross_key = (c5, o5)
+                        z_boost = 5
+                        extra_crossing_pairs.append(((cid, nb), (c5, o5)))
+                        z_overrides[(cid, nb)] = 5
+                        z_overrides[(c5, o5)] = -5
+                        protected_tail_ids.add(nb)
+                elif is_ax and not is_xflip:
                     if (not is_1c4) and role == "C2" and is_up:
                         cross_key = (o5, c5)
                         z_boost = 5
@@ -1298,6 +1568,10 @@ class PyranoseChairPlugin:
                         z_overrides[(cid, nb)] = -5
                         z_overrides[(c5, o5)] = 10
 
+                if use_compact_c6_up_right and role == "C5" and amap.get("C6") == nb:
+                    ang_deg = -112.0
+                    len_bl = 0.86
+
                 uv = _unit_vec(ang_deg)
                 sxy = (cxy[0] + uv[0] * len_bl * bond_len, cxy[1] + uv[1] * len_bl * bond_len)
                 coords[nb] = sxy
@@ -1325,15 +1599,32 @@ class PyranoseChairPlugin:
                     if len(c6_nbs) == 1:
                         internal_ids.add(nb)
                         c6_sub = c6_nbs[0]
-                        c6_rot_opt = options.get("c6_rotamer")
-                        if c6_rot_opt == "right":
+                        c6_rot_opt = effective_c6_rot_opt
+                        skip_chair_c6_rot = False
+                        if oxo_mode == "4H3_sideon":
+                            init_ang = +52.0 if is_up else +30.0
+                            protected_tail_ids.add(c6_sub)
+                            skip_chair_c6_rot = True
+                        elif oxo_mode == "3H4_sideon":
+                            init_ang = -30.0 if is_up else +60.0
+                            protected_tail_ids.add(c6_sub)
+                            skip_chair_c6_rot = True
+                        elif oxo_mode == "B25":
+                            init_ang = 180.0
+                            protected_tail_ids.add(c6_sub)
+                            skip_chair_c6_rot = True
+                        elif use_compact_c6_up_right:
+                            init_ang = -28.0
+                            protected_tail_ids.add(c6_sub)
+                        elif c6_rot_opt == "right":
                             init_ang = (+30.0 if is_xflip else -30.0) if not is_1c4 else (-120.0 if is_xflip else +120.0)
                         else:
                             init_ang = 180.0
                         u6 = _unit_vec(init_ang)
                         sub6_xy = (sxy[0] + u6[0] * bond_len, sxy[1] + u6[1] * bond_len)
                         coords[c6_sub] = sub6_xy
-                        c6_rotamer_atoms.append((nb, c6_sub))
+                        if not skip_chair_c6_rot:
+                            c6_rotamer_atoms.append((nb, c6_sub))
                         exocyclic_sites.pop()
                         exocyclic_sites.append(
                             ExocyclicSite(
@@ -1626,10 +1917,12 @@ class PyranoseChairPlugin:
             for prev_id, prev_xy in coords.items():
                 if prev_id not in ring_ids and prev_id not in (oa, ob, ck, amap.get("C6")) and prev_id not in rot_c6_subs:
                     avoid_pts.append(prev_xy)
-            up_a_vecs = [_unit_vec(a) for a in chair_exo_lobes(conformer, "default", glycal=is_endo_glycal, oxocarbenium=is_oxocarbenium)[role_a]["up"][0]]
-            dn_a_vecs = [_unit_vec(a) for a in chair_exo_lobes(conformer, "default", glycal=is_endo_glycal, oxocarbenium=is_oxocarbenium)[role_a]["down"][0]]
-            up_b_vecs = [_unit_vec(a) for a in chair_exo_lobes(conformer, "default", glycal=is_endo_glycal, oxocarbenium=is_oxocarbenium)[role_b]["up"][0]]
-            dn_b_vecs = [_unit_vec(a) for a in chair_exo_lobes(conformer, "default", glycal=is_endo_glycal, oxocarbenium=is_oxocarbenium)[role_b]["down"][0]]
+            _ac_oxo_flag = is_oxocarbenium and (oxo_mode in ("4H3_generic", "3H4_generic"))
+            _ac_lobes_def = chair_exo_lobes(effective_conformer, "default", glycal=is_endo_glycal, oxocarbenium=_ac_oxo_flag)
+            up_a_vecs = [_unit_vec(a) for a in _ac_lobes_def[role_a]["up"][0]]
+            dn_a_vecs = [_unit_vec(a) for a in _ac_lobes_def[role_a]["down"][0]]
+            up_b_vecs = [_unit_vec(a) for a in _ac_lobes_def[role_b]["up"][0]]
+            dn_b_vecs = [_unit_vec(a) for a in _ac_lobes_def[role_b]["down"][0]]
             is_ax_a = lobes_table[role_a]["up" if exo_up_map.get(oa, False) else "down"][2]
             is_ax_b = lobes_table[role_b]["up" if exo_up_map.get(ob, False) else "down"][2]
 
@@ -1885,7 +2178,24 @@ class PyranoseChairPlugin:
             if b46_hit is not None:
                 o4_id, o6_id, ck46 = b46_hit
                 is_trans_46 = exo_up_map.get(c6_id, True) != exo_up_map.get(o4_id, False)
-                if is_trans_46:
+                if is_oxocarbenium and oxo_mode == "B25" and is_trans_46:
+                    # Clean left-fused trans-chair 4,6-O-acetal / 4,6-O-benzylidene on B2,5 boat
+                    coords[c6_id] = (coords[c5][0] - 0.940 * bond_len, coords[c5][1] - 0.280 * bond_len)
+                    coords[o6_id] = (coords[c6_id][0] - 0.920 * bond_len, coords[c6_id][1] + 0.240 * bond_len)
+                    coords[ck46] = (coords[o6_id][0] + 0.620 * bond_len, coords[o6_id][1] + 0.620 * bond_len)
+                    coords[o4_id] = (coords[c4][0] - 0.955 * bond_len, coords[c4][1] + 0.240 * bond_len)
+                    v_eq_out = (-0.960 * bond_len, +0.240 * bond_len)
+                elif is_oxocarbenium and oxo_mode == "B25" and (not is_trans_46):
+                    # Clean cis-fused 4,6-O-acetal on B2,5 boat (e.g. D-Galp+/D-Talp+ B2,5), clearing O5+
+                    coords[c6_id] = (coords[c5][0] - 0.880 * bond_len, coords[c5][1] - 0.480 * bond_len)
+                    coords[o4_id] = (coords[c4][0] - 0.560 * bond_len, coords[c4][1] - 0.880 * bond_len)
+                    coords[o6_id] = (coords[c6_id][0] - 0.160 * bond_len, coords[c6_id][1] - 0.980 * bond_len)
+                    coords[ck46] = (coords[o4_id][0] - 0.240 * bond_len, coords[o4_id][1] - 0.960 * bond_len)
+                    v_eq_out = (-0.940 * bond_len, -0.340 * bond_len)
+                    extra_crossing_pairs.append(((c4, o4_id), (c5, o5)))
+                    z_overrides[(c4, o4_id)] = 5
+                    z_overrides[(c5, o5)] = -5
+                elif is_trans_46:
                     # Exact vector-parallel chair-chair trans-decalin fusion
                     v1 = (coords[c4][0] - coords[c3][0], coords[c4][1] - coords[c3][1])
                     v2 = (coords[c3][0] - coords[c2][0], coords[c3][1] - coords[c2][1])
@@ -1989,6 +2299,16 @@ class PyranoseChairPlugin:
                 )
                 extra_display_h[h_id] = {"parent": c1, "display": ""}
 
+        meta_out: Dict[str, Any] = {
+            "conformer": effective_conformer,
+            "view": view,
+            "c6_rotamer_opt": effective_c6_rot_opt,
+            "c6_rotamer_atoms": c6_rotamer_atoms,
+            "protected_tail_ids": protected_tail_ids,
+        }
+        if is_oxocarbenium:
+            meta_out["oxocarbenium_conformer"] = oxo_mode
+
         return LockedSubgraph(
             match=match,
             coords=coords,
@@ -1998,13 +2318,7 @@ class PyranoseChairPlugin:
             z_overrides=z_overrides,
             internal_atom_ids=internal_ids,
             extra_display_h=extra_display_h,
-            meta={
-                "conformer": effective_conformer,
-                "view": view,
-                "c6_rotamer_opt": options.get("c6_rotamer"),
-                "c6_rotamer_atoms": c6_rotamer_atoms,
-                "protected_tail_ids": protected_tail_ids,
-            },
+            meta=meta_out,
         )
 
     def lift_3d(
@@ -2013,7 +2327,7 @@ class PyranoseChairPlugin:
         bonds: List[Dict[str, Any]],
         candidate_ring: List[str],
     ) -> Optional[Dict[str, Dict[str, Any]]]:
-        """Lift a parsed 6-membered chair ring (standard or 3D X-flipped) back to exact 3D local stars."""
+        """Lift a parsed 6-membered chair, glycal, or oxocarbenium ring (all 6 families) back to exact 3D local stars."""
         if len(candidate_ring) != 6:
             return None
         bmap: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -2027,6 +2341,15 @@ class PyranoseChairPlugin:
                 adj.setdefault(u, []).append(v)
                 adj.setdefault(v, []).append(u)
 
+        o_nodes = [nid for nid in candidate_ring if nodes[nid].get("element") == 8]
+        if len(o_nodes) != 1:
+            return None
+        o5 = o_nodes[0]
+        nbs_o = adj[o5]
+        if len(nbs_o) != 2:
+            return None
+        pts_raw = {nid: (nodes[nid]["x"], nodes[nid]["y"]) for nid in candidate_ring}
+
         bold_pair = None
         for i in range(6):
             u, v = candidate_ring[i], candidate_ring[(i + 1) % 6]
@@ -2034,48 +2357,65 @@ class PyranoseChairPlugin:
             if disp == "bold":
                 bold_pair = (u, v)
                 break
+
+        is_xflip = False
+        is_sideon_oxo = False
+        is_b25_oxo = False
+
         if bold_pair is None:
-            return None
-
-        o_nodes = [nid for nid in candidate_ring if nodes[nid].get("element") == 8]
-        if len(o_nodes) != 1:
-            return None
-        o5 = o_nodes[0]
-        nbs_o = adj[o5]
-        pts_raw = {nid: (nodes[nid]["x"], nodes[nid]["y"]) for nid in candidate_ring}
-
-        # Distinguish standard view (C3-C2 is Bold) vs 3D X-flipped view (C5-O5 is Bold) vs endo-glycal (C1=C2)
-        is_xflip = o5 in bold_pair
-        if is_xflip:
-            c5 = bold_pair[1] if bold_pair[0] == o5 else bold_pair[0]
-            c1 = [x for x in nbs_o if x != c5][0]
+            # Check for side-on horizontal oxocarbenium half-chair (4H3_sideon / 3H4_sideon):
+            # no Bold bond, intra-ring O5=C1 double bond, and no exocyclic wedges on C2..C5.
+            c1_dbl = [x for x in nbs_o if float(bmap.get((o5, x), {}).get("order", 1.0)) >= 2.0]
+            if len(c1_dbl) != 1:
+                return None
+            c1 = c1_dbl[0]
             order = [o5, c1]
             while len(order) < 6:
                 cur = order[-1]
                 nxt = [x for x in adj[cur] if x != order[-2]][0]
                 order.append(nxt)
-            if (bmap.get((order[0], order[5]), {}).get("display") or "").lower() != "bold":
-                return None
-            # Reflecting across X-axis (y -> -y) maps an X-flipped chair back onto canonical CLOCKWISE order!
-            pts2d = {nid: (pts_raw[nid][0], -pts_raw[nid][1]) for nid in order}
-        else:
-            order = [o5, nbs_o[0]]
-            while len(order) < 6:
-                cur = order[-1]
-                nxt = [x for x in adj[cur] if x != order[-2]][0]
-                order.append(nxt)
             pts2d = {nid: pts_raw[nid] for nid in order}
-            signed_area2 = sum(
-                pts2d[order[i]][0] * pts2d[order[(i + 1) % 6]][1]
-                - pts2d[order[(i + 1) % 6]][0] * pts2d[order[i]][1]
-                for i in range(6)
-            )
-            if signed_area2 < 0:
-                order = [o5] + list(reversed(order[1:]))
-            if (bmap.get((order[2], order[3]), {}).get("display") or "").lower() != "bold":
-                return None
+            is_sideon_oxo = True
+        else:
+            # Distinguish standard view (C3-C2 Bold), B2,5 boat (C3-C4 Bold + O5=C1 double), and 3D X-flipped view (C5-O5 Bold)
+            is_xflip = o5 in bold_pair
+            if is_xflip:
+                c5 = bold_pair[1] if bold_pair[0] == o5 else bold_pair[0]
+                c1 = [x for x in nbs_o if x != c5][0]
+                order = [o5, c1]
+                while len(order) < 6:
+                    cur = order[-1]
+                    nxt = [x for x in adj[cur] if x != order[-2]][0]
+                    order.append(nxt)
+                if (bmap.get((order[0], order[5]), {}).get("display") or "").lower() != "bold":
+                    return None
+                # Reflecting across X-axis (y -> -y) maps an X-flipped chair back onto canonical CLOCKWISE order!
+                pts2d = {nid: (pts_raw[nid][0], -pts_raw[nid][1]) for nid in order}
+            else:
+                order = [o5, nbs_o[0]]
+                while len(order) < 6:
+                    cur = order[-1]
+                    nxt = [x for x in adj[cur] if x != order[-2]][0]
+                    order.append(nxt)
+                pts2d = {nid: pts_raw[nid] for nid in order}
+                signed_area2 = sum(
+                    pts2d[order[i]][0] * pts2d[order[(i + 1) % 6]][1]
+                    - pts2d[order[(i + 1) % 6]][0] * pts2d[order[i]][1]
+                    for i in range(6)
+                )
+                if signed_area2 < 0:
+                    order = [o5] + list(reversed(order[1:]))
+                if (bmap.get((order[2], order[3]), {}).get("display") or "").lower() == "bold":
+                    pass
+                elif (
+                    (bmap.get((order[3], order[4]), {}).get("display") or "").lower() == "bold"
+                    and float(bmap.get((order[0], order[1]), {}).get("order", 1.0)) >= 2.0
+                ):
+                    is_b25_oxo = True
+                else:
+                    return None
 
-        is_endo_glycal = float(bmap.get((order[1], order[2]), {}).get("order", 1.0)) >= 2.0
+        is_endo_glycal = (not is_sideon_oxo) and (not is_b25_oxo) and float(bmap.get((order[1], order[2]), {}).get("order", 1.0)) >= 2.0
         is_oxocarbenium = (not is_endo_glycal) and float(bmap.get((order[0], order[1]), {}).get("order", 1.0)) >= 2.0
         sp2_order_indices: Set[int] = set()
         for k_e in range(6):
@@ -2108,20 +2448,59 @@ class PyranoseChairPlugin:
             )
             return rot, err
 
-        tpl_d = (
-            HALF_CHAIR_4H5_REL
-            if is_endo_glycal
-            else (OXO_HALF_CHAIR_4H3_REL if is_oxocarbenium else CHAIR_4C1_REL)
-        )
-        tpl_l = (
-            HALF_CHAIR_5H4_REL
-            if is_endo_glycal
-            else (OXO_HALF_CHAIR_3H4_REL if is_oxocarbenium else CHAIR_1C4_REL)
-        )
-        rot_4c1, err_4c1 = _kabsch_fit(tpl_d)
-        rot_1c4, err_1c4 = _kabsch_fit(tpl_l)
-        is_1c4 = err_1c4 < err_4c1
-        best_rot = rot_1c4 if is_1c4 else rot_4c1
+        if is_sideon_oxo:
+            rot_4h3s, err_4h3s = _kabsch_fit(PYRANOSE_OXO_4H3_SIDEON_REL)
+            rot_3h4s, err_3h4s = _kabsch_fit(PYRANOSE_OXO_3H4_SIDEON_REL)
+            if min(err_4h3s, err_3h4s) > 0.45:
+                return None
+            if err_3h4s < err_4h3s:
+                best_rot = rot_3h4s
+                lobes_ref = chair_exo_lobes("3H4_sideon", "default")
+            else:
+                best_rot = rot_4h3s
+                lobes_ref = chair_exo_lobes("4H3_sideon", "default")
+            is_1c4 = False
+        elif is_b25_oxo:
+            best_rot, err_b25 = _kabsch_fit(PYRANOSE_OXO_B25_BOAT_REL)
+            if err_b25 > 0.55:
+                return None
+            lobes_ref = chair_exo_lobes("B25", "default")
+            is_1c4 = False
+        elif is_oxocarbenium:
+            oxo_cands = (
+                ("4C1", PYRANOSE_OXO_CHAIR_4C1_REL, False, False),
+                ("1C4", PYRANOSE_OXO_CHAIR_1C4_REL, True, False),
+                ("4E", PYRANOSE_OXO_4E_ENVELOPE_REL, False, False),
+                ("4H3", OXO_HALF_CHAIR_4H3_REL, False, True),
+                ("3H4", OXO_HALF_CHAIR_3H4_REL, True, True),
+            )
+            best_err = 1e9
+            best_rot = 0.0
+            best_conf_name = "4C1"
+            is_1c4 = False
+            best_oxo_flag = False
+            for cname, ctpl, c_is_1c4, c_oxo_flag in oxo_cands:
+                c_rot, c_err = _kabsch_fit(ctpl)
+                if c_err < best_err:
+                    best_err = c_err
+                    best_rot = c_rot
+                    best_conf_name = cname
+                    is_1c4 = c_is_1c4
+                    best_oxo_flag = c_oxo_flag
+            lobes_ref = chair_exo_lobes(best_conf_name, "default", glycal=False, oxocarbenium=best_oxo_flag)
+        else:
+            tpl_d = HALF_CHAIR_4H5_REL if is_endo_glycal else CHAIR_4C1_REL
+            tpl_l = HALF_CHAIR_5H4_REL if is_endo_glycal else CHAIR_1C4_REL
+            rot_4c1, err_4c1 = _kabsch_fit(tpl_d)
+            rot_1c4, err_1c4 = _kabsch_fit(tpl_l)
+            is_1c4 = err_1c4 < err_4c1
+            best_rot = rot_1c4 if is_1c4 else rot_4c1
+            lobes_ref = chair_exo_lobes(
+                ("5H4" if is_1c4 else "4H5") if is_endo_glycal else ("1C4" if is_1c4 else "4C1"),
+                "default",
+                glycal=is_endo_glycal,
+                oxocarbenium=False,
+            )
         ct, st = math.cos(best_rot), math.sin(best_rot)
 
         def to_canon(xy: Tuple[float, float]) -> Tuple[float, float]:
@@ -2145,14 +2524,6 @@ class PyranoseChairPlugin:
             y3 = (-1.0 if k % 2 == 0 else 1.0) * h * sign_conf
             coords3d[nid] = (R * math.cos(th), y3, R * math.sin(th))
 
-        lobes_ref = chair_exo_lobes(
-            ("5H4" if is_1c4 else "4H5")
-            if is_endo_glycal
-            else (("3H4" if is_1c4 else "4H3") if is_oxocarbenium else ("1C4" if is_1c4 else "4C1")),
-            "default",
-            glycal=is_endo_glycal,
-            oxocarbenium=is_oxocarbenium,
-        )
         stars: Dict[str, Dict[str, Any]] = {}
 
         ring_adj_all: Dict[str, List[str]] = {nid: [] for nid in order}

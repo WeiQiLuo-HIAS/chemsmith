@@ -14,17 +14,16 @@ from ..core.rich_text import (
     parse_rich_text,
     resolve_atom_label_layout,
 )
-from .models import AssembledMolecule
+from .models import (
+    AssembledMolecule,
+    SphereGraphic,
+    _normalize_hex_color,
+    _resolve_color_idx,
+)
 
 
 def _resolve_col(color_spec: Any, style: Dict[str, Any], default: int = 3) -> int:
-    if isinstance(color_spec, int):
-        return color_spec
-    if isinstance(color_spec, str):
-        cidx = style.get("color_indices", {}).get(color_spec)
-        if cidx is not None:
-            return int(cidx)
-    return default
+    return _resolve_color_idx(color_spec, style, default=default)
 
 
 def translate_scene(scene: Any, dx: float, dy: float) -> None:
@@ -109,8 +108,9 @@ def scene_bbox(scene: Any, style: Dict[str, Any], pad: float = 0.0) -> Tuple[flo
         ys.extend([dv["p1"][1], dv["p2"][1]])
     for gr in getattr(scene, "graphics", []):
         if "center" in gr:
-            xs.append(gr["center"][0])
-            ys.append(gr["center"][1])
+            r_g = float(gr.get("radius", 0.0) or 0.0)
+            xs.extend([gr["center"][0] - r_g, gr["center"][0] + r_g])
+            ys.extend([gr["center"][1] - r_g, gr["center"][1] + r_g])
         if "tip" in gr:
             xs.append(gr["tip"][0])
             ys.append(gr["tip"][1])
@@ -753,6 +753,302 @@ def _preattach_markush_pg(
             mol.affiliated_assemblies.append(mpg_asm)
 
 
+def _format_counterion_markup(text: str) -> str:
+    """Format counterion labels (e.g. 'X-', '-OTf', 'BF4-') with crisp superscript charges."""
+    s = str(text or "").strip()
+    if not s or "^" in s:
+        return s
+    if s.startswith("-") and len(s) >= 2:
+        return f"^{{-}}{s[1:]}"
+    if s.startswith("+") and len(s) >= 2:
+        return f"^{{+}}{s[1:]}"
+    if s.endswith("-") and len(s) >= 2:
+        return f"{s[:-1]}^{{-}}"
+    if s.endswith("+") and len(s) >= 2:
+        return f"{s[:-1]}^{{+}}"
+    return s
+
+
+def build_generic_haworth_molecule(
+    spec: Optional[Dict[str, Any]] = None,
+    *,
+    style: Optional[Dict[str, Any]] = None,
+    color_idx: Optional[int] = None,
+    tag: str = "0",
+) -> AssembledMolecule:
+    """Build a native CDXML generic 5/6-ring truncated Haworth sugar (donor/product or oxocarbenium).
+
+    Features:
+      - Left vertical wavy scission line spanning slightly past top horizontal and bottom Bold bonds
+      - Optional crossing protecting-group stem (default 'PGO', set None/'' for bare ring) with
+        bidirectional CrossingBonds white halo
+      - Flush mitered bottom Bold + up-right WedgeEnd front perspective plane
+      - Variant 'donor'/'product'/'glycoside': O-C1 single bond + right-side anomeric group
+        (default 'OABz' for donor, \"OR'\" for product; wavy/alpha/beta/plain/wedge/hash)
+      - Variant 'oxocarbenium'/'oxo': interior O+=C1 double bond (DoublePosition='Left'),
+        formal '+' (or circled '+' when circled_charge=True) upper-right of O, and optional counterion.
+    """
+    sp = dict(spec or {})
+    st = style or {}
+    bl = float(st.get("bond_length", 25.2))
+    label_size = float(st.get("label_size", 14.0))
+    line_width = float(st.get("line_width", 1.59))
+    col = int(color_idx) if color_idx is not None else _resolve_col(sp.get("color", "fg"), st, default=3)
+
+    variant = str(sp.get("variant") or "donor").strip().lower()
+    is_oxo = variant in ("oxocarbenium", "oxo")
+    pg_raw = sp["pg_label"] if "pg_label" in sp else "PGO"
+    pg_label = str(pg_raw).strip() if pg_raw is not None else ""
+
+    if is_oxo:
+        anom_group = ""
+    elif "anomeric_group" in sp:
+        ag_raw = sp["anomeric_group"]
+        anom_group = str(ag_raw).strip() if ag_raw is not None else ""
+    else:
+        anom_group = "OABz" if variant == "donor" else "OR'"
+    anom_bond = str(sp.get("anomeric_bond") or "wavy").strip().lower()
+    counterion_raw = sp.get("counterion")
+    counterion = str(counterion_raw).strip() if counterion_raw is not None else ""
+    circled_charge = bool(sp.get("circled_charge", False))
+
+    pfx = f"gh_{tag}"
+    top_l_id = f"{pfx}_top_l"
+    o5_id = f"{pfx}_o5"
+    c1_id = f"{pfx}_c1"
+    bot_r_id = f"{pfx}_bot_r"
+    bot_l_id = f"{pfx}_bot_l"
+
+    # Normalized truncated Haworth frame in BL units (all ring edges strictly in [0.87, 1.14] BL)
+    top_l_xy = (-0.96 * bl, -0.40 * bl)
+    o5_xy = (+0.18 * bl, -0.40 * bl)
+    c1_xy = (+0.88 * bl, +0.12 * bl)
+    bot_r_xy = (+0.18 * bl, +0.64 * bl)
+    bot_l_xy = (-0.96 * bl, +0.64 * bl)
+
+    nodes: Dict[str, Dict[str, Any]] = {
+        top_l_id: {
+            "id": top_l_id, "element": 6, "charge": 0, "radical": 0, "isotope": 0,
+            "x": top_l_xy[0], "y": top_l_xy[1], "node_type": "Element",
+            "suppress_label": True, "num_h": 0, "color_idx": col,
+        },
+        o5_id: {
+            "id": o5_id, "element": 8, "charge": 0, "radical": 0, "isotope": 0,
+            "x": o5_xy[0], "y": o5_xy[1], "node_type": "Element",
+            "num_h": 0, "color_idx": col,
+        },
+        c1_id: {
+            "id": c1_id, "element": 6, "charge": 0, "radical": 0, "isotope": 0,
+            "x": c1_xy[0], "y": c1_xy[1], "node_type": "Element",
+            "num_h": 0, "color_idx": col,
+        },
+        bot_r_id: {
+            "id": bot_r_id, "element": 6, "charge": 0, "radical": 0, "isotope": 0,
+            "x": bot_r_xy[0], "y": bot_r_xy[1], "node_type": "Element",
+            "num_h": 0, "color_idx": col,
+        },
+        bot_l_id: {
+            "id": bot_l_id, "element": 6, "charge": 0, "radical": 0, "isotope": 0,
+            "x": bot_l_xy[0], "y": bot_l_xy[1], "node_type": "Element",
+            "suppress_label": True, "num_h": 0, "color_idx": col,
+        },
+    }
+
+    top_bond: Dict[str, Any] = {
+        "id": f"{pfx}_b_top",
+        "b": top_l_id,
+        "e": o5_id,
+        "order": 1.0,
+        "kind": "covalent",
+        "display": "",
+        "color_idx": col,
+        "z_boost": 0,
+    }
+    o5_c1_bond: Dict[str, Any] = {
+        "id": f"{pfx}_b_o5c1",
+        "b": o5_id,
+        "e": c1_id,
+        "order": 2.0 if is_oxo else 1.0,
+        "kind": "covalent",
+        "display": "",
+        "double_position": "Left" if is_oxo else "",
+        "color_idx": col,
+        "z_boost": 0,
+    }
+    bot_bold_bond: Dict[str, Any] = {
+        "id": f"{pfx}_b_bot",
+        "b": bot_l_id,
+        "e": bot_r_id,
+        "order": 1.0,
+        "kind": "covalent",
+        "display": "Bold",
+        "color_idx": col,
+        "z_boost": 2,
+    }
+    bot_wedge_bond: Dict[str, Any] = {
+        "id": f"{pfx}_b_wedge",
+        "b": bot_r_id,
+        "e": c1_id,
+        "order": 1.0,
+        "kind": "covalent",
+        "display": "WedgeEnd",
+        "color_idx": col,
+        "z_boost": 2,
+    }
+    bonds: List[Dict[str, Any]] = [top_bond, o5_c1_bond, bot_bold_bond, bot_wedge_bond]
+
+    extra_lines: List[Dict[str, Any]] = [
+        {
+            "p1": (-0.96 * bl, -0.56 * bl),
+            "p2": (-0.96 * bl, +0.80 * bl),
+            "line_type": "Wavy",
+            "color_idx": col,
+            "line_width": line_width,
+        }
+    ]
+    graphics: List[Dict[str, Any]] = []
+    captions: List[Dict[str, Any]] = []
+
+    ir_atoms: List[AtomIR] = [
+        AtomIR(top_l_id, "C"),
+        AtomIR(o5_id, "O", charge=1 if is_oxo else 0, explicit_h=0),
+        AtomIR(c1_id, "C"),
+        AtomIR(bot_r_id, "C"),
+        AtomIR(bot_l_id, "C"),
+    ]
+    ir_bonds: List[BondIR] = [
+        BondIR(f"{pfx}_b_top", top_l_id, o5_id, order=1.0),
+        BondIR(f"{pfx}_b_o5c1", o5_id, c1_id, order=2.0 if is_oxo else 1.0),
+        BondIR(f"{pfx}_b_bot", bot_l_id, bot_r_id, order=1.0),
+        BondIR(f"{pfx}_b_wedge", bot_r_id, c1_id, order=1.0),
+    ]
+
+    if pg_label:
+        pg_top_id = f"{pfx}_pg_top"
+        pg_bot_id = f"{pfx}_pg_bot"
+        nodes[pg_top_id] = {
+            "id": pg_top_id, "element": 0, "charge": 0, "radical": 0, "isotope": 0,
+            "x": -0.44 * bl, "y": -1.26 * bl,
+            "node_type": "GenericNickname",
+            "custom_text": pg_label,
+            "label_justification": "Center",
+            "color_idx": col,
+        }
+        nodes[pg_bot_id] = {
+            "id": pg_bot_id, "element": 6, "charge": 0, "radical": 0, "isotope": 0,
+            "x": -0.44 * bl, "y": +0.10 * bl,
+            "node_type": "Element",
+            "suppress_label": True, "num_h": 0,
+            "color_idx": col,
+        }
+        top_key = tuple(sorted((top_l_id, o5_id)))
+        pg_key = tuple(sorted((pg_top_id, pg_bot_id)))
+        top_bond["crosses_keys"] = [pg_key]
+        bonds.append({
+            "id": f"{pfx}_b_pg",
+            "b": pg_top_id,
+            "e": pg_bot_id,
+            "order": 1.0,
+            "kind": "covalent",
+            "display": "",
+            "color_idx": col,
+            "z_boost": 10,
+            "crosses_keys": [top_key],
+        })
+        ir_atoms.extend([AtomIR(pg_top_id, "*", label=pg_label), AtomIR(pg_bot_id, "C")])
+        ir_bonds.append(BondIR(f"{pfx}_b_pg", pg_top_id, pg_bot_id, order=1.0))
+
+    if (not is_oxo) and anom_group:
+        lg_id = f"{pfx}_lg"
+        if anom_bond == "alpha":
+            lg_xy = (c1_xy[0], c1_xy[1] + 0.96 * bl)
+            lg_disp = ""
+        elif anom_bond == "beta":
+            lg_xy = (c1_xy[0], c1_xy[1] - 0.96 * bl)
+            lg_disp = ""
+        elif anom_bond == "wedge":
+            lg_xy = (c1_xy[0] + 0.90 * bl, c1_xy[1] - 0.42 * bl)
+            lg_disp = "WedgeBegin"
+        elif anom_bond == "hash":
+            lg_xy = (c1_xy[0] + 0.90 * bl, c1_xy[1] + 0.42 * bl)
+            lg_disp = "WedgedHashBegin"
+        elif anom_bond in ("plain", ""):
+            lg_xy = (c1_xy[0] + 1.02 * bl, c1_xy[1])
+            lg_disp = ""
+        else:
+            lg_xy = (c1_xy[0] + 1.04 * bl, c1_xy[1])
+            lg_disp = "Wavy"
+        nodes[lg_id] = {
+            "id": lg_id, "element": 0, "charge": 0, "radical": 0, "isotope": 0,
+            "x": lg_xy[0], "y": lg_xy[1],
+            "node_type": "GenericNickname",
+            "custom_text": anom_group,
+            "label_display": "Left",
+            "label_justification": "Left",
+            "color_idx": col,
+        }
+        bonds.append({
+            "id": f"{pfx}_b_lg",
+            "b": c1_id,
+            "e": lg_id,
+            "order": 1.0,
+            "kind": "covalent",
+            "display": lg_disp,
+            "color_idx": col,
+            "z_boost": 1,
+        })
+        ir_atoms.append(AtomIR(lg_id, "*", label=anom_group))
+        ir_bonds.append(BondIR(f"{pfx}_b_lg", c1_id, lg_id, order=1.0))
+
+    if is_oxo:
+        if circled_charge:
+            dx_cc, dy_cc = 0.48 * bl, -0.44 * bl
+            rad_cc = 10.5
+            graphics.append({
+                "kind": "symbol",
+                "symbol_type": "CirclePlus",
+                "center": (o5_xy[0] + dx_cc, o5_xy[1] + dy_cc),
+                "radius": rad_cc,
+                "color_idx": col,
+            })
+            nodes[o5_id]["_circled_charges"] = [(dx_cc, dy_cc, rad_cc)]
+        else:
+            captions.append({
+                "text": "+",
+                "x": o5_xy[0] + 0.48 * bl,
+                "y": o5_xy[1] - 0.34 * bl,
+                "justification": "Center",
+                "color_idx": col,
+                "face": 1,
+                "size": label_size,
+            })
+        if counterion:
+            captions.append({
+                "text": _format_counterion_markup(counterion),
+                "x": c1_xy[0] + 0.62 * bl,
+                "y": c1_xy[1] + 0.35 * label_size,
+                "justification": "Left",
+                "color_idx": col,
+                "face": 0,
+                "size": label_size,
+            })
+
+    ir_stub = ChemIR(
+        atoms=ir_atoms,
+        bonds=ir_bonds,
+        provenance={"source": "generic_haworth", "generic_haworth": sp},
+    )
+    return AssembledMolecule(
+        ir=ir_stub,
+        nodes=nodes,
+        bonds=bonds,
+        extra_lines=extra_lines,
+        graphics=graphics,
+        captions=captions,
+        skip_identity_gate=True,
+    )
+
+
 def _resolve_anchor_point(
     ref: Any,
     asms: List[Any],
@@ -867,16 +1163,23 @@ def _mol_visual_bbox(mol: Any, pad: float, label_size: float) -> Tuple[float, fl
         el = int(nd.get("element", 6))
         shown_lbl = nd.get("custom_text") or nd.get("explicit_label")
         if shown_lbl:
-            disp_lbl, just, tx, _ = resolve_atom_label_layout(
-                nd, nbrs_x.get(nid, []), bond_len=25.2, label_size=label_size
-            )
-            tw = estimate_spans_width_height(parse_atom_label(disp_lbl, default_size=label_size), default_size=label_size)[0]
-            if just == "Right":
-                bx0 = min(bx0, tx - tw)
-                bx1 = max(bx1, tx)
+            explicit_just_vb = str(nd.get("label_justification") or "").strip().lower()
+            if explicit_just_vb == "center":
+                disp_lbl = str(shown_lbl)
+                tw = estimate_spans_width_height(parse_atom_label(disp_lbl, default_size=label_size), default_size=label_size)[0]
+                bx0 = min(bx0, x - 0.5 * tw)
+                bx1 = max(bx1, x + 0.5 * tw)
             else:
-                bx0 = min(bx0, tx)
-                bx1 = max(bx1, tx + tw)
+                disp_lbl, just, tx, _ = resolve_atom_label_layout(
+                    nd, nbrs_x.get(nid, []), bond_len=25.2, label_size=label_size
+                )
+                tw = estimate_spans_width_height(parse_atom_label(disp_lbl, default_size=label_size), default_size=label_size)[0]
+                if just == "Right":
+                    bx0 = min(bx0, tx - tw)
+                    bx1 = max(bx1, tx)
+                else:
+                    bx0 = min(bx0, tx)
+                    bx1 = max(bx1, tx + tw)
             by0 = min(by0, y - 0.62 * label_size)
             by1 = max(by1, y + 0.55 * label_size)
         elif el not in (0, 6):
@@ -899,6 +1202,22 @@ def _mol_visual_bbox(mol: Any, pad: float, label_size: float) -> Tuple[float, fl
                 bx1 = max(bx1, x + atom_hw)
             by0 = min(by0, y - 0.62 * label_size)
             by1 = max(by1, y + 0.55 * label_size)
+
+    for sp in getattr(mol, "spheres", ()):
+        bx0 = min(bx0, sp.cx - sp.radius)
+        bx1 = max(bx1, sp.cx + sp.radius)
+        by0 = min(by0, sp.cy - sp.radius)
+        by1 = max(by1, sp.cy + sp.radius)
+        if sp.label:
+            sp_sz = float(sp.label_size) if sp.label_size is not None else label_size
+            sp_w, sp_h = estimate_spans_width_height(
+                parse_rich_text(sp.label, default_size=sp_sz, default_face=1),
+                default_size=sp_sz,
+            )
+            bx0 = min(bx0, sp.cx - 0.5 * sp_w)
+            bx1 = max(bx1, sp.cx + 0.5 * sp_w)
+            by0 = min(by0, sp.cy - 0.5 * sp_h)
+            by1 = max(by1, sp.cy + 0.5 * sp_h)
 
     for child in getattr(mol, "affiliated_assemblies", ()):
         cx0, cy0, cx1, cy1 = _mol_visual_bbox(child, 0.0, label_size)
@@ -2803,7 +3122,7 @@ def _ray_dist_to_rel_box(
 def _boundary_anchor_candidates(
     vis_box: Tuple[float, float, float, float],
     target_pt: Tuple[float, float],
-    clearances: Tuple[float, ...] = (10.5, 12.0, 9.2, 13.2),
+    clearances: Tuple[float, ...] = (12.0, 13.5, 10.5, 15.0),
 ) -> List[Tuple[Tuple[float, float], Tuple[float, float], float]]:
     """Return candidate (anchor_pt, closest_box_pt, clearance) points around vis_box facing target_pt."""
     x0, y0, x1, y1 = vis_box
@@ -2847,19 +3166,31 @@ def _refit_unpaired_io_arc(
     io_col: int,
     branch_lw: float,
     other_rects: List[Tuple[float, float, float, float]],
+    *,
+    relaxed: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Fit an exact tangent circular branch arc anchored 8-14 pt from vis_box edge into/out of the main cycle."""
-    fracs = (
-        (0.24, 0.34, 0.42, 0.50, 0.58, 0.66, 0.74, 0.82)
-        if io_kind == "in"
-        else (0.18, 0.26, 0.34, 0.42, 0.50, 0.58, 0.66, 0.76)
-    )
+    """Fit an exact tangent circular branch arc anchored 10-16 pt from vis_box edge into/out of the main cycle."""
+    if relaxed:
+        fracs = (0.14, 0.22, 0.30, 0.38, 0.46, 0.54, 0.62, 0.70, 0.78, 0.86)
+    else:
+        fracs = (
+            (0.24, 0.34, 0.42, 0.50, 0.58, 0.66, 0.74, 0.82)
+            if io_kind == "in"
+            else (0.18, 0.26, 0.34, 0.42, 0.50, 0.58, 0.66, 0.76)
+        )
     bx_cx = 0.5 * (vis_box[0] + vis_box[2])
     bx_cy = 0.5 * (vis_box[1] + vis_box[3])
     best_valid: Optional[Dict[str, Any]] = None
     best_valid_score: Optional[float] = None
     best_fb: Optional[Dict[str, Any]] = None
     best_fb_key: Optional[Tuple[float, float]] = None
+
+    min_phi = 10.0 if relaxed else 14.0
+    max_phi = 148.0 if relaxed else 128.0
+    min_self_clr = 4.8 if relaxed else 6.5
+    min_other_clr = 4.5 if relaxed else 6.5
+    in_aim_min = -0.58 if relaxed else -0.30
+    out_aim_min = 0.05 if relaxed else 0.28
 
     for frac_m in fracs:
         t_m = s_deg + frac_m * (e_deg - s_deg)
@@ -2869,25 +3200,25 @@ def _refit_unpaired_io_arc(
             if (p_anc[0] / max(rx, 1.0)) ** 2 + (p_anc[1] / max(ry, 1.0)) ** 2 < 1.0 - 1e-3:
                 continue
             d_box = _pt_to_rect_signed_dist(p_anc[0], p_anc[1], vis_box)
-            if not (8.0 <= d_box <= 14.2):
+            if not (9.8 <= d_box <= 16.0):
                 continue
             rx_v = p_anc[0] - m_pt[0]
             ry_v = p_anc[1] - m_pt[1]
             u = rx_v * t_hat[0] + ry_v * t_hat[1]
             v = rx_v * n_hat[0] + ry_v * n_hat[1]
-            if v <= 5.0:
+            if v <= (3.0 if relaxed else 5.0):
                 continue
-            if io_kind == "in" and u >= -3.0:
+            if io_kind == "in" and u >= -2.5:
                 continue
-            if io_kind == "out" and u <= 3.0:
+            if io_kind == "out" and u <= 2.5:
                 continue
             r = (u * u + v * v) / (2.0 * v)
-            if r < 10.0 or r > 18.0 * bond_len:
+            if r < 10.0 or r > (24.0 if relaxed else 18.0) * bond_len:
                 continue
             phi_rad = math.atan2(abs(u), r - v)
             phi_deg = math.degrees(phi_rad)
             arc_len = r * phi_rad
-            if not (14.0 <= phi_deg <= 128.0) or arc_len < 16.0:
+            if not (min_phi <= phi_deg <= max_phi) or arc_len < 15.0:
                 continue
 
             c_b = (m_pt[0] + r * n_hat[0], m_pt[1] + r * n_hat[1])
@@ -2903,7 +3234,7 @@ def _refit_unpaired_io_arc(
                 ox, oy = p_anc[0] - bx_cx, p_anc[1] - bx_cy
                 oln = math.hypot(ox, oy) or 1.0
                 aim_dot = (leave_dir[0] * ox + leave_dir[1] * oy) / oln
-                if aim_dot < -0.30:
+                if aim_dot < in_aim_min:
                     continue
                 apex_p = (
                     m_pt[0] + r * (1.0 - math.cos(hm)) * n_hat[0] - r * math.sin(hm) * t_hat[0],
@@ -2920,7 +3251,7 @@ def _refit_unpaired_io_arc(
                 tbx, tby = q_box[0] - p_anc[0], q_box[1] - p_anc[1]
                 tbl = math.hypot(tbx, tby) or 1.0
                 aim_dot = (end_dir[0] * tbx + end_dir[1] * tby) / tbl
-                if aim_dot < 0.28:
+                if aim_dot < out_aim_min:
                     continue
                 apex_p = (
                     m_pt[0] + r * (1.0 - math.cos(hm)) * n_hat[0] + r * math.sin(hm) * t_hat[0],
@@ -2946,10 +3277,10 @@ def _refit_unpaired_io_arc(
                 if d_other < -1.0:
                     break
 
-            target_frac = 0.52 if io_kind == "in" else 0.46
+            target_frac = 0.50 if io_kind == "in" else 0.48
             score = (
-                0.35 * abs(phi_deg - 52.0)
-                + 1.4 * abs(cl - 11.0)
+                0.35 * abs(phi_deg - 50.0)
+                + 1.6 * abs(d_box - 12.5)
                 + 18.0 * abs(frac_m - target_frac)
                 + 0.08 * arc_len
                 - 10.0 * aim_dot
@@ -2964,13 +3295,14 @@ def _refit_unpaired_io_arc(
                 "n_hat": n_hat,
                 "end_dir": end_dir,
                 "merge_pt": m_pt,
+                "d_box": d_box,
             }
-            if d_self >= 6.5 and d_other >= 6.5:
+            if d_self >= min_self_clr and d_other >= min_other_clr:
                 if best_valid_score is None or score < best_valid_score:
                     best_valid_score = score
                     best_valid = payload
             elif best_valid is None:
-                margin = min(d_self - 6.5, d_other - 6.5)
+                margin = min(d_self - min_self_clr, d_other - min_other_clr)
                 fb_key = (margin, -score)
                 if best_fb_key is None or fb_key > best_fb_key:
                     best_fb_key = fb_key
@@ -2989,11 +3321,11 @@ def _place_snug_io_mol(
     node_rects: List[Tuple[float, float, float, float]],
     arrow_polys: List[Tuple[List[Tuple[Tuple[float, float], Tuple[float, float]]], Tuple[float, float, float, float]]],
     *,
-    req_node_clr: float = 13.0,
-    req_arrow_clr: float = 8.5,
+    req_node_clr: float = 12.5,
+    req_arrow_clr: float = 8.0,
     avoid_tan_sgn: float = 0.0,
 ) -> Tuple[float, float]:
-    """Place an entering/leaving molecule snugly beside its branch arrow end (10-14 pt target gap)."""
+    """Place an entering/leaving molecule compactly beside its branch arrow end (10-16 pt target gap, no outward drift)."""
     def _norm(vx: float, vy: float) -> Tuple[float, float]:
         ln = math.hypot(vx, vy)
         return (vx / ln, vy / ln) if ln > 1e-6 else (1.0, 0.0)
@@ -3005,19 +3337,19 @@ def _place_snug_io_mol(
 
     dirs: List[Tuple[Tuple[float, float], float]] = [
         (end_dir, 0.0),
-        (_norm(0.65 * end_dir[0] + 0.35 * n_hat[0], 0.65 * end_dir[1] + 0.35 * n_hat[1]), 2.0),
-        (_norm(0.35 * end_dir[0] + 0.65 * n_hat[0], 0.35 * end_dir[1] + 0.65 * n_hat[1]), 3.5),
-        (n_hat, 5.0),
-        (_rot(end_dir, 18.0), 5.0),
-        (_rot(end_dir, -18.0), 5.0),
-        (_rot(n_hat, 22.0), 7.5),
-        (_rot(n_hat, -22.0), 7.5),
-        (_rot(n_hat, 42.0), 11.0),
-        (_rot(n_hat, -42.0), 11.0),
+        (_norm(0.65 * end_dir[0] + 0.35 * n_hat[0], 0.65 * end_dir[1] + 0.35 * n_hat[1]), 1.8),
+        (_norm(0.35 * end_dir[0] + 0.65 * n_hat[0], 0.35 * end_dir[1] + 0.65 * n_hat[1]), 3.0),
+        (n_hat, 4.2),
+        (_rot(end_dir, 16.0), 4.2),
+        (_rot(end_dir, -16.0), 4.2),
+        (_rot(n_hat, 22.0), 6.0),
+        (_rot(n_hat, -22.0), 6.0),
+        (_rot(n_hat, 40.0), 8.5),
+        (_rot(n_hat, -40.0), 8.5),
     ]
-    mol_span = max(rel_vis[2] - rel_vis[0], rel_vis[3] - rel_vis[1], 40.0)
-    gaps = (10.5, 12.5, 15.0, 19.0, 25.0, 33.0, 44.0, 58.0, 76.0)
-    lat_fracs = (0.0, 0.20, -0.20, 0.42, -0.42, 0.68, -0.68)
+    mol_span = max(rel_vis[2] - rel_vis[0], rel_vis[3] - rel_vis[1], 36.0)
+    gaps = (10.5, 12.0, 13.5, 15.0, 16.5, 20.0, 26.0, 34.0, 44.0)
+    lat_fracs = (0.0, 0.14, -0.14, 0.28, -0.28, 0.46, -0.46)
 
     best_valid_score: Optional[float] = None
     best_valid: Optional[Tuple[float, float]] = None
@@ -3037,7 +3369,7 @@ def _place_snug_io_mol(
                 rb_vis = (rel_vis[0] + cx, rel_vis[1] + cy, rel_vis[2] + cx, rel_vis[3] + cy)
 
                 tip_gap = _pt_to_rect_signed_dist(ext_pt[0], ext_pt[1], rb_vis)
-                if tip_gap < 7.5 and best_valid is not None:
+                if tip_gap < 8.5 and best_valid is not None:
                     continue
 
                 d_node = min((_rect_signed_dist(rb_full, nr) for nr in node_rects), default=1e9)
@@ -3057,20 +3389,20 @@ def _place_snug_io_mol(
                     if d_arr < -2.0:
                         break
 
-                # Measure alignment of molecule center relative to outward arrow direction and snugness to ext_pt
-                # If this step also carries a step label on the opposite tangential side, avoid encroaching into it
+                # Penalize outward floating drift strongly so external molecules stay snugly within 10-16 pt
+                drift_pen = 14.0 * max(0.0, tip_gap - 16.0) + 6.0 * max(0.0, 10.0 - tip_gap)
                 tan_pen = 0.0
                 if avoid_tan_sgn != 0.0:
                     proj_t = (cx - ext_pt[0]) * t_hat[0] + (cy - ext_pt[1]) * t_hat[1]
                     if proj_t * avoid_tan_sgn > 0.0:
-                        tan_pen = 0.90 * abs(proj_t)
-                score = 1.6 * abs(tip_gap - 13.0) + 0.45 * gap + 0.25 * abs(lat) + d_bias + tan_pen
-                if d_node >= req_node_clr and d_arr >= req_arrow_clr and tip_gap >= 7.5:
+                        tan_pen = 0.55 * abs(proj_t)
+                score = 2.0 * abs(tip_gap - 12.5) + drift_pen + 0.45 * gap + 0.30 * abs(lat) + d_bias + tan_pen
+                if d_node >= req_node_clr and d_arr >= req_arrow_clr and tip_gap >= 8.5:
                     if best_valid_score is None or score < best_valid_score:
                         best_valid_score = score
                         best_valid = (cx, cy)
                 elif best_valid is None:
-                    margin = min(d_node - req_node_clr, d_arr - req_arrow_clr, tip_gap - 7.5)
+                    margin = min(d_node - req_node_clr, d_arr - req_arrow_clr, tip_gap - 8.5)
                     fb_key = (margin, -score)
                     if best_fb_key is None or fb_key > best_fb_key:
                         best_fb_key = fb_key
@@ -3614,7 +3946,7 @@ def layout_catalytic_cycle(
             both_mols = (in_sp.get("mol") is not None) and (out_sp.get("mol") is not None)
             any_mol = (in_sp.get("mol") is not None) or (out_sp.get("mol") is not None)
             off_raw = in_sp.get("offset_bl") or out_sp.get("offset_bl")
-            base_rg = float(off_raw) * bond_len if off_raw else ((2.75 if both_mols else (2.40 if any_mol else 2.15)) * bond_len)
+            base_rg = float(off_raw) * bond_len if off_raw else ((2.35 if both_mols else (2.15 if any_mol else 2.05)) * bond_len)
 
             best_tuple = None
             best_clr = -1e9
@@ -3692,7 +4024,7 @@ def layout_catalytic_cycle(
         for in_sp in ins[n_pairs:]:
             io_col = _resolve_col(in_sp.get("color", "fg"), style, default=3)
             has_m = in_sp.get("mol") is not None
-            base_rb = float(in_sp.get("offset_bl") or (2.05 if has_m else 1.70)) * bond_len
+            base_rb = float(in_sp.get("offset_bl") or (1.68 if has_m else 1.65)) * bond_len
             best_tuple = None
             best_clr = -1e9
             in_tries = (
@@ -3756,7 +4088,7 @@ def layout_catalytic_cycle(
         for out_sp in outs[n_pairs:]:
             io_col = _resolve_col(out_sp.get("color", "fg"), style, default=3)
             has_m = out_sp.get("mol") is not None
-            base_rb = float(out_sp.get("offset_bl") or (2.00 if has_m else 1.70)) * bond_len
+            base_rb = float(out_sp.get("offset_bl") or (1.68 if has_m else 1.65)) * bond_len
             best_tuple = None
             best_clr = -1e9
             out_tries = (
@@ -3881,9 +4213,12 @@ def layout_catalytic_cycle(
                 max(nb_io[2], vb_io[2]),
                 max(nb_io[3], vb_io[3]),
             )
+            title_cap_idx: Optional[int] = None
+            title_box: Optional[Tuple[float, float, float, float]] = None
             if mi_io < len(titles) and titles[mi_io]:
                 ty_fin = occ_box[3] + 0.98 * label_size
                 tx_fin = 0.5 * (nb_io[0] + nb_io[2])
+                title_cap_idx = len(captions)
                 captions.append({
                     "text": str(titles[mi_io]),
                     "x": tx_fin,
@@ -3895,6 +4230,7 @@ def layout_catalytic_cycle(
                 })
                 sp_ti = parse_rich_text(str(titles[mi_io]), default_size=title_sz_io, default_face=1, style=style)
                 trb_f = _caption_effective_bbox(sp_ti, tx_fin, ty_fin, "Center", title_sz_io)
+                title_box = trb_f
                 occ_box = (
                     min(occ_box[0], trb_f[0]),
                     min(occ_box[1], trb_f[1]),
@@ -3905,11 +4241,145 @@ def layout_catalytic_cycle(
             occupied_mol_rects.append(occ_box)
             placed_io_records.append({
                 "im": im,
+                "mol_idx": mi_io,
                 "vis_box": vis_box_fin,
+                "occ_box": occ_box,
                 "occ_idx": occ_idx,
+                "title_cap_idx": title_cap_idx,
+                "title_box": title_box,
             })
 
-        # Boundary-anchor unpaired in_mol / out_mol branch arrows directly to their placed molecule visual bboxes
+        # Left-right vertical height symmetry pass for paired opposite-side upper/lower external molecules
+        if len(placed_io_records) >= 2:
+            def _shift_box(box: Tuple[float, float, float, float], dy_s: float) -> Tuple[float, float, float, float]:
+                return (box[0], box[1] + dy_s, box[2], box[3] + dy_s)
+
+            def _box_clears_arrows(box: Tuple[float, float, float, float], skip_aidxs: set, min_clr: float) -> bool:
+                for a_i, (segs_a, abox_a) in enumerate(pre_arrow_polys):
+                    if a_i in skip_aidxs:
+                        continue
+                    if _rect_signed_dist(box, abox_a) >= min_clr:
+                        continue
+                    for s1, s2 in segs_a:
+                        if _seg_to_rect_signed_dist(s1, s2, box) < min_clr:
+                            return False
+                return True
+
+            for half_sgn in (-1.0, +1.0):
+                left_recs: List[Dict[str, Any]] = []
+                right_recs: List[Dict[str, Any]] = []
+                for rec_s in placed_io_records:
+                    vb_s = rec_s["vis_box"]
+                    cx_s = 0.5 * (vb_s[0] + vb_s[2])
+                    cy_s = 0.5 * (vb_s[1] + vb_s[3])
+                    if cy_s * half_sgn <= 0.0:
+                        continue
+                    if cx_s < -10.0:
+                        left_recs.append(rec_s)
+                    elif cx_s > 10.0:
+                        right_recs.append(rec_s)
+                if not left_recs or not right_recs:
+                    continue
+                left_recs.sort(key=lambda r: abs(0.5 * (r["vis_box"][1] + r["vis_box"][3])))
+                right_recs.sort(key=lambda r: abs(0.5 * (r["vis_box"][1] + r["vis_box"][3])))
+                max_sym_span = max(95.0, 0.85 * ry)
+                for rec_l, rec_r in zip(left_recs, right_recs):
+                    vl, vr = rec_l["vis_box"], rec_r["vis_box"]
+                    cyl = 0.5 * (vl[1] + vl[3])
+                    cyr = 0.5 * (vr[1] + vr[3])
+                    if abs(cyl - cyr) <= 0.5 or abs(cyl - cyr) > max_sym_span:
+                        continue
+                    mid_y = 0.5 * (cyl + cyr)
+                    y_cands = (
+                        mid_y,
+                        mid_y - 6.0,
+                        mid_y + 6.0,
+                        mid_y - 12.0,
+                        mid_y + 12.0,
+                        0.5 * (mid_y + cyl),
+                        0.5 * (mid_y + cyr),
+                        cyl,
+                        cyr,
+                    )
+                    skip_occ_pair = {rec_l["occ_idx"], rec_r["occ_idx"]}
+                    other_rects_pair = [r for r_i, r in enumerate(occupied_mol_rects) if r_i not in skip_occ_pair]
+                    skip_aidxs_pair = {int(rec_l["im"].get("arr_idx", -1)), int(rec_r["im"].get("arr_idx", -1))}
+                    chosen_dy: Optional[Tuple[float, float]] = None
+                    for y_tgt in y_cands:
+                        dy_l = y_tgt - cyl
+                        dy_r = y_tgt - cyr
+                        if abs(dy_l) > 65.0 or abs(dy_r) > 65.0:
+                            continue
+                        occ_l_n = _shift_box(rec_l["occ_box"], dy_l)
+                        occ_r_n = _shift_box(rec_r["occ_box"], dy_r)
+                        if _rect_signed_dist(occ_l_n, occ_r_n) < 14.0:
+                            continue
+                        if any(_rect_signed_dist(occ_l_n, nr) < 10.5 or _rect_signed_dist(occ_r_n, nr) < 10.5 for nr in other_rects_pair):
+                            continue
+                        if not _box_clears_arrows(occ_l_n, skip_aidxs_pair, 7.5):
+                            continue
+                        if not _box_clears_arrows(occ_r_n, skip_aidxs_pair, 7.5):
+                            continue
+                        vis_l_n = _shift_box(vl, dy_l)
+                        vis_r_n = _shift_box(vr, dy_r)
+                        arcs_ok = True
+                        for rec_side, vis_side, occ_other in ((rec_l, vis_l_n, occ_r_n), (rec_r, vis_r_n, occ_l_n)):
+                            im_side = rec_side["im"]
+                            if im_side.get("is_pair"):
+                                continue
+                            sk_side = int(im_side["step"])
+                            s_ds, e_ds, _, _ = arc_spans[sk_side]
+                            rf_chk = _refit_unpaired_io_arc(
+                                im_side["io_kind"],
+                                vis_side,
+                                s_ds,
+                                e_ds,
+                                rx,
+                                ry,
+                                cw_sgn,
+                                bond_len,
+                                im_side["io_col"],
+                                branch_lw,
+                                other_rects_pair + [occ_other],
+                                relaxed=False,
+                            )
+                            if rf_chk is None:
+                                rf_chk = _refit_unpaired_io_arc(
+                                    im_side["io_kind"],
+                                    vis_side,
+                                    s_ds,
+                                    e_ds,
+                                    rx,
+                                    ry,
+                                    cw_sgn,
+                                    bond_len,
+                                    im_side["io_col"],
+                                    branch_lw,
+                                    other_rects_pair + [occ_other],
+                                    relaxed=True,
+                                )
+                            if rf_chk is None:
+                                arcs_ok = False
+                                break
+                        if arcs_ok:
+                            chosen_dy = (dy_l, dy_r)
+                            break
+                    if chosen_dy is not None:
+                        dy_l_ok, dy_r_ok = chosen_dy
+                        for rec_side, dy_ok in ((rec_l, dy_l_ok), (rec_r, dy_r_ok)):
+                            if abs(dy_ok) <= 1e-6:
+                                continue
+                            asms[rec_side["mol_idx"]].translate(0.0, dy_ok)
+                            rec_side["vis_box"] = _shift_box(rec_side["vis_box"], dy_ok)
+                            rec_side["occ_box"] = _shift_box(rec_side["occ_box"], dy_ok)
+                            if rec_side.get("title_box") is not None:
+                                rec_side["title_box"] = _shift_box(rec_side["title_box"], dy_ok)
+                            occupied_mol_rects[rec_side["occ_idx"]] = rec_side["occ_box"]
+                            tc_idx = rec_side.get("title_cap_idx")
+                            if tc_idx is not None and 0 <= tc_idx < len(captions):
+                                captions[tc_idx]["y"] = float(captions[tc_idx]["y"]) + dy_ok
+
+        # Boundary-anchor unpaired in_mol / out_mol branch arrows directly to their placed molecule visual bboxes (10-16 pt gap)
         pair_groups: Dict[int, Dict[str, Dict[str, Any]]] = {}
         for rec in placed_io_records:
             im = rec["im"]
@@ -3922,6 +4392,8 @@ def layout_catalytic_cycle(
             sk_r = int(im["step"])
             s_d_r, e_d_r, _, _ = arc_spans[sk_r]
             other_rects_r = [r for r_i, r in enumerate(occupied_mol_rects) if r_i != rec["occ_idx"]]
+            if rec.get("title_box") is not None:
+                other_rects_r.append(rec["title_box"])
             refit = _refit_unpaired_io_arc(
                 im["io_kind"],
                 rec["vis_box"],
@@ -3934,35 +4406,85 @@ def layout_catalytic_cycle(
                 im["io_col"],
                 branch_lw,
                 other_rects_r,
+                relaxed=False,
             )
-            if refit is not None:
-                arrows[a_idx] = refit["arr"]
-                step_branch_meta[sk_r] = {
-                    "mode": im["io_kind"],
-                    "merge_pt": refit["merge_pt"],
-                    "n_hat": refit["n_hat"],
-                    "t_hat": refit["t_hat"],
+            if refit is None:
+                refit = _refit_unpaired_io_arc(
+                    im["io_kind"],
+                    rec["vis_box"],
+                    s_d_r,
+                    e_d_r,
+                    rx,
+                    ry,
+                    cw_sgn,
+                    bond_len,
+                    im["io_col"],
+                    branch_lw,
+                    other_rects_r,
+                    relaxed=True,
+                )
+            if refit is None:
+                # Safe compact fallback: curved branch directly from main arc midpoint to a 12.5 pt boundary anchor
+                t_fb = s_d_r + (0.50 if im["io_kind"] == "in" else 0.48) * (e_d_r - s_d_r)
+                m_fb, t_fb_hat, n_fb_hat = _ellipse_frame(t_fb, rx, ry, cw_sgn)
+                vb_fb = rec["vis_box"]
+                qx_fb = max(vb_fb[0], min(m_fb[0], vb_fb[2]))
+                qy_fb = max(vb_fb[1], min(m_fb[1], vb_fb[3]))
+                vx_fb, vy_fb = m_fb[0] - qx_fb, m_fb[1] - qy_fb
+                vl_fb = math.hypot(vx_fb, vy_fb) or 1.0
+                anc_fb = (qx_fb + 12.5 * vx_fb / vl_fb, qy_fb + 12.5 * vy_fb / vl_fb)
+                if im["io_kind"] == "in":
+                    arr_fb, apex_fb, _ = build_curved_arrow_spec(
+                        anc_fb, m_fb, curvature=0.18 * cw_sgn, color_idx=im["io_col"],
+                        head_type="", line_width=branch_lw, head_size=0,
+                    )
+                    p_t_fb, p_h_fb = anc_fb, m_fb
+                    ed_fb = (-vx_fb / vl_fb, -vy_fb / vl_fb)
+                else:
+                    arr_fb, apex_fb, _ = build_curved_arrow_spec(
+                        m_fb, anc_fb, curvature=-0.18 * cw_sgn, color_idx=im["io_col"],
+                        head_type="Full", line_width=branch_lw, head_size=880,
+                    )
+                    p_t_fb, p_h_fb = m_fb, anc_fb
+                    ed_fb = (-vx_fb / vl_fb, -vy_fb / vl_fb)
+                refit = {
+                    "arr": arr_fb,
+                    "p_tail": p_t_fb,
+                    "p_head": p_h_fb,
+                    "ext_pt": anc_fb,
+                    "apex_p": apex_fb,
+                    "t_hat": t_fb_hat,
+                    "n_hat": n_fb_hat,
+                    "end_dir": ed_fb,
+                    "merge_pt": m_fb,
                 }
-                for lbl_item in pending_io_labels:
-                    if lbl_item.get("arr_idx") == a_idx and lbl_item.get("io_kind") == im["io_kind"]:
-                        lbl_item["arr_io"] = refit["arr"]
-                        lbl_item["apex_io"] = refit["apex_p"]
-                        lbl_item["out_io"] = refit["n_hat"]
-                        lbl_item["p_tail"] = refit["p_tail"]
-                        lbl_item["p_head"] = refit["p_head"]
-                        lbl_item["ext_pt"] = refit["ext_pt"]
-                        lbl_item["end_dir"] = refit["end_dir"]
-                        lbl_item["n_hat"] = refit["n_hat"]
-                        lbl_item["t_hat"] = refit["t_hat"]
+            arrows[a_idx] = refit["arr"]
+            step_branch_meta[sk_r] = {
+                "mode": im["io_kind"],
+                "merge_pt": refit["merge_pt"],
+                "n_hat": refit["n_hat"],
+                "t_hat": refit["t_hat"],
+            }
+            for lbl_item in pending_io_labels:
+                if lbl_item.get("arr_idx") == a_idx and lbl_item.get("io_kind") == im["io_kind"]:
+                    lbl_item["arr_io"] = refit["arr"]
+                    lbl_item["apex_io"] = refit["apex_p"]
+                    lbl_item["out_io"] = refit["n_hat"]
+                    lbl_item["p_tail"] = refit["p_tail"]
+                    lbl_item["p_head"] = refit["p_head"]
+                    lbl_item["ext_pt"] = refit["ext_pt"]
+                    lbl_item["end_dir"] = refit["end_dir"]
+                    lbl_item["n_hat"] = refit["n_hat"]
+                    lbl_item["t_hat"] = refit["t_hat"]
 
-        # Refine paired kissing-arc endpoints so in_mol / out_mol endpoints also sit 8-14 pt from their visual bboxes
+        # Refine paired kissing-arc endpoints so in_mol / out_mol endpoints sit 10-16 pt from their visual bboxes
         for a_idx, grp in pair_groups.items():
             cur_arr = arrows[a_idx]
             rec_in = grp.get("in")
             rec_out = grp.get("out")
-            d_in_now = _pt_to_rect_signed_dist(cur_arr["tail"][0], cur_arr["tail"][1], rec_in["vis_box"]) if rec_in else 11.0
-            d_out_now = _pt_to_rect_signed_dist(cur_arr["head"][0], cur_arr["head"][1], rec_out["vis_box"]) if rec_out else 11.0
-            if (8.0 <= d_in_now <= 14.5) and (8.0 <= d_out_now <= 14.5):
+            d_in_now = _pt_to_rect_signed_dist(cur_arr["tail"][0], cur_arr["tail"][1], rec_in["vis_box"]) if rec_in else 12.5
+            d_out_now = _pt_to_rect_signed_dist(cur_arr["head"][0], cur_arr["head"][1], rec_out["vis_box"]) if rec_out else 12.5
+            if (10.0 <= d_in_now <= 16.0) and (10.0 <= d_out_now <= 16.0):
                 continue
             ref_rec = rec_in or rec_out
             assert ref_rec is not None
@@ -3979,13 +4501,13 @@ def layout_catalytic_cycle(
                 p_mid, t_hat_p, n_hat_p = _ellipse_frame(t_m, rx, ry, cw_sgn)
                 for k_gap in (3.0, 5.0, 8.0, 12.0):
                     k_pt = (p_mid[0] + k_gap * n_hat_p[0], p_mid[1] + k_gap * n_hat_p[1])
-                    for rg_bl in (1.6, 2.0, 2.5, 3.0, 3.6, 4.4):
+                    for rg_bl in (1.4, 1.8, 2.2, 2.7, 3.3, 4.0, 4.8):
                         rg = rg_bl * bond_len
                         c_g = (k_pt[0] + rg * n_hat_p[0], k_pt[1] + rg * n_hat_p[1])
 
                         def _best_alpha_for_box(vis_b: Tuple[float, float, float, float], sign_t: float) -> Tuple[float, Tuple[float, float], float]:
                             best_a, best_pt, best_err = 32.0, k_pt, 1e9
-                            for ad in range(18, 76, 3):
+                            for ad in range(16, 82, 3):
                                 ar = math.radians(ad)
                                 ca, sa = math.cos(ar), math.sin(ar)
                                 pt = (
@@ -3993,7 +4515,7 @@ def layout_catalytic_cycle(
                                     k_pt[1] + rg * (1.0 - ca) * n_hat_p[1] + sign_t * rg * sa * t_hat_p[1],
                                 )
                                 dg = _pt_to_rect_signed_dist(pt[0], pt[1], vis_b)
-                                err = abs(dg - 11.0) + (25.0 if dg < 8.0 else 0.0)
+                                err = abs(dg - 12.5) + (25.0 if dg < 9.5 else 0.0) + (12.0 if dg > 16.0 else 0.0)
                                 if err < best_err:
                                     best_err = err
                                     best_a, best_pt = float(ad), pt
@@ -4019,7 +4541,7 @@ def layout_catalytic_cycle(
                                 k_pt[1] + rg * (1.0 - math.cos(ar_o)) * n_hat_p[1] + rg * math.sin(ar_o) * t_hat_p[1],
                             )
                             err_out = 0.0
-                        if err_in + err_out > 6.5:
+                        if err_in + err_out > 8.0:
                             continue
                         arr_c = _make_circular_arc_spec(
                             s_pt_p, e_pt_p, c_g, rg, a_in + a_out,
@@ -4400,3 +4922,588 @@ def layout_catalytic_cycle(
             cap_rects.append(frb)
 
     return {"arrows": arrows, "captions": captions, "frames": frames, "dividers": dividers}
+
+
+def apply_substituent_spheres(
+    mol: AssembledMolecule,
+    specs: Any,
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+) -> None:
+    """Attach native ChemDraw sShaded orbital spheres onto matched terminal/placeholder atoms of a molecule."""
+    if not specs or not mol.nodes:
+        return
+    spec_list = [specs] if isinstance(specs, dict) else list(specs)
+    if not spec_list:
+        return
+
+    adj: Dict[str, List[str]] = {nid: [] for nid in mol.nodes}
+    inc_bonds: Dict[str, List[Dict[str, Any]]] = {nid: [] for nid in mol.nodes}
+    for bd in mol.bonds:
+        u, v = bd["b"], bd["e"]
+        if u in adj and v in adj:
+            adj[u].append(v)
+            adj[v].append(u)
+            inc_bonds[u].append(bd)
+            inc_bonds[v].append(bd)
+
+    ir_atom_labels: Dict[str, str] = {}
+    ir_atom_order: List[str] = []
+    if mol.ir is not None:
+        for a in getattr(mol.ir, "atoms", ()):
+            ir_atom_order.append(a.id)
+            if a.label:
+                ir_atom_labels[a.id] = str(a.label).strip()
+
+    used_nodes: set = {
+        nid for nid, nd in mol.nodes.items() if nd.get("sphere_attached")
+    }
+
+    def _node_label_candidates(nid: str, nd: Dict[str, Any]) -> List[str]:
+        cands: List[str] = []
+        for raw_v in (
+            nd.get("custom_text"),
+            nd.get("explicit_label"),
+            ir_atom_labels.get(nid),
+            (nd.get("fragment_data") or {}).get("label") if isinstance(nd.get("fragment_data"), dict) else None,
+        ):
+            if raw_v is not None:
+                s_v = str(raw_v).strip()
+                if s_v and s_v not in cands:
+                    cands.append(s_v)
+        return cands
+
+    def _is_wildcard_node(nid: str, nd: Dict[str, Any]) -> bool:
+        if nd.get("node_type") in ("Fragment",):
+            return False
+        if int(nd.get("element", 6) or 0) == 0:
+            return True
+        if nd.get("symbol") == "*":
+            return True
+        return False
+
+    def _match_target(sp_spec: Dict[str, Any]) -> Optional[str]:
+        # 1. Explicit atom ID / role
+        explicit_aid = sp_spec.get("atom_id") or sp_spec.get("atom")
+        if explicit_aid is not None and str(explicit_aid).strip():
+            found_id = _find_atom_id(mol, str(explicit_aid).strip())
+            if found_id and found_id in mol.nodes and found_id not in used_nodes:
+                return found_id
+            return None
+
+        # 2. Explicit 0-based atom/node index
+        nidx = sp_spec.get("node_idx", sp_spec.get("node_index"))
+        if nidx is not None:
+            idx_i = int(nidx)
+            if 0 <= idx_i < len(ir_atom_order):
+                cand_id = ir_atom_order[idx_i]
+                if cand_id in mol.nodes and cand_id not in used_nodes:
+                    return cand_id
+            node_keys = list(mol.nodes.keys())
+            if 0 <= idx_i < len(node_keys):
+                cand_id = node_keys[idx_i]
+                if cand_id not in used_nodes:
+                    return cand_id
+            return None
+
+        # 3. Match by match_label / custom_label / label on terminal (deg <= 1) nodes first
+        want_raw = sp_spec.get("match_label") or sp_spec.get("custom_label") or sp_spec.get("label") or ""
+        want = str(want_raw).strip()
+        want_low = want.lower()
+
+        terminal_ids = [nid for nid in mol.nodes if nid not in used_nodes and len(adj.get(nid, ())) <= 1]
+        if want and want != "*":
+            for nid in terminal_ids:
+                cands = _node_label_candidates(nid, mol.nodes[nid])
+                if want in cands:
+                    return nid
+            for nid in terminal_ids:
+                cands = _node_label_candidates(nid, mol.nodes[nid])
+                if any(c.lower() == want_low for c in cands):
+                    return nid
+
+        # 4. Wildcard / dummy terminal node fallback (e.g. [*] in SMILES or unlabeled GenericNickname)
+        for nid in terminal_ids:
+            nd = mol.nodes[nid]
+            if _is_wildcard_node(nid, nd):
+                cands = _node_label_candidates(nid, nd)
+                if not cands or any(c in ("*", "R") for c in cands) or want in ("", "*"):
+                    return nid
+        # Last resort: any unused terminal dummy node
+        for nid in terminal_ids:
+            if _is_wildcard_node(nid, mol.nodes[nid]):
+                return nid
+        return None
+
+    for sp_spec in spec_list:
+        if not isinstance(sp_spec, dict):
+            continue
+        target_id = _match_target(sp_spec)
+        if not target_id or target_id not in mol.nodes:
+            continue
+        used_nodes.add(target_id)
+        nd = mol.nodes[target_id]
+
+        inc = inc_bonds.get(target_id, [])
+        if len(inc) == 1:
+            bd = inc[0]
+            nbr_id = bd["e"] if bd["b"] == target_id else bd["b"]
+            if nbr_id in mol.nodes:
+                nbr_nd = mol.nodes[nbr_id]
+                dx = float(nd["x"]) - float(nbr_nd["x"])
+                dy = float(nd["y"]) - float(nbr_nd["y"])
+                cur_len = math.hypot(dx, dy)
+                cur_bl = (cur_len / bond_len) if bond_len > 1e-6 else 1.0
+                bl_spec = sp_spec.get("bond_length_bl")
+                if bl_spec is not None:
+                    tgt_bl = float(bl_spec)
+                elif cur_bl < 1.15:
+                    tgt_bl = 1.25
+                else:
+                    tgt_bl = cur_bl
+                if cur_len > 1e-6 and abs(tgt_bl - cur_bl) > 1e-3:
+                    nd["x"] = float(nbr_nd["x"]) + (dx / cur_len) * (tgt_bl * bond_len)
+                    nd["y"] = float(nbr_nd["y"]) + (dy / cur_len) * (tgt_bl * bond_len)
+
+            bcol_spec = sp_spec.get("bond_color")
+            if bcol_spec is not None:
+                bd["color_idx"] = _resolve_color_idx(bcol_spec, style, default=3)
+                b_hex = _normalize_hex_color(bcol_spec)
+                if b_hex:
+                    bd["color_hex"] = b_hex
+
+            bstyle_spec = sp_spec.get("bond_style")
+            if bstyle_spec is not None:
+                bs_low = str(bstyle_spec).strip().lower()
+                if bs_low == "bold":
+                    bd["display"] = "Bold"
+                elif bs_low == "plain":
+                    bd["display"] = ""
+                else:
+                    bd["display"] = str(bstyle_spec).strip()
+
+        # Mark terminal node as centered sphere anchor and suppress duplicate <n><t> text underneath the sphere
+        orig_lbl = (
+            nd.get("custom_text")
+            or nd.get("explicit_label")
+            or ir_atom_labels.get(target_id)
+            or ""
+        )
+        disp_lbl = str(sp_spec.get("label") or sp_spec.get("custom_label") or orig_lbl or "").strip()
+        if int(nd.get("element", 6) or 0) == 0:
+            nd["node_type"] = "GenericNickname"
+        nd["suppress_label"] = True
+        nd["label_display"] = "Center"
+        nd["sphere_attached"] = True
+
+        fill_spec = sp_spec.get("fill", sp_spec.get("color", "sphere_rose"))
+        fill_idx = _resolve_color_idx(fill_spec, style, default=_resolve_color_idx("sphere_rose", style, default=27))
+        fill_hex = _normalize_hex_color(fill_spec)
+
+        text_col_spec = sp_spec.get("text_color", "#000000")
+        text_idx = _resolve_color_idx(text_col_spec, style, default=3)
+        text_hex = _normalize_hex_color(text_col_spec)
+
+        stroke_spec = sp_spec.get("stroke")
+        stroke_idx = _resolve_color_idx(stroke_spec, style, default=3) if stroke_spec else None
+        stroke_hex = _normalize_hex_color(stroke_spec) if stroke_spec else None
+
+        radius = float(sp_spec.get("radius_bl", 0.60)) * bond_len
+        sp_lbl_sz = (
+            float(sp_spec["label_size"])
+            if sp_spec.get("label_size") is not None
+            else round(0.554 * bond_len, 1)
+        )
+        orb_type = str(sp_spec.get("orbital_type", "sShaded") or "sShaded")
+        sp_style = str(sp_spec.get("sphere_style", "sShaded") or "sShaded")
+
+        mol.spheres.append(
+            SphereGraphic(
+                label=disp_lbl,
+                cx=float(nd["x"]),
+                cy=float(nd["y"]),
+                radius=radius,
+                color_idx=fill_idx,
+                text_color_idx=text_idx,
+                attach_atom_id="",
+                orbital_type=orb_type,
+                sphere_style=sp_style,
+                label_size=sp_lbl_sz,
+                fill_hex=fill_hex,
+                text_color_hex=text_hex,
+                stroke_color_idx=stroke_idx,
+                stroke_hex=stroke_hex,
+            )
+        )
+
+
+def build_substituent_legend_box(
+    spec: Dict[str, Any],
+    *,
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+    scene_cls: Any,
+    donor_asm: Optional[AssembledMolecule] = None,
+    resolve_donor_fn: Optional[Callable[[Dict[str, Any]], AssembledMolecule]] = None,
+) -> Any:
+    """Build a rounded substituent legend box: [sShaded Sphere] === [Full Motif + Bold Colored Stub + Wavy Cut]."""
+    if donor_asm is None:
+        if resolve_donor_fn is None:
+            raise ValueError("build_substituent_legend_box requires either 'donor_asm' or 'resolve_donor_fn'.")
+        donor_asm = resolve_donor_fn(spec)
+
+    # Mark donor fragment as schematic motif so Gate 1 does not reject open-valence / cut-stub legend depictions
+    donor_asm.skip_identity_gate = True
+
+    bond_col_spec = spec.get("bond_color", "glycosidic_purple")
+    bond_col_idx = _resolve_color_idx(
+        bond_col_spec,
+        style,
+        default=_resolve_color_idx("glycosidic_purple", style, default=28),
+    )
+    bond_col_hex = _normalize_hex_color(bond_col_spec)
+
+    bstyle_raw = str(spec.get("bond_style", "Bold") or "Bold").strip()
+    bstyle_disp = "Bold" if bstyle_raw.lower() == "bold" else ("" if bstyle_raw.lower() == "plain" else bstyle_raw)
+
+    cut_col_spec = spec.get("cut_color", "#000000")
+    cut_col_idx = _resolve_color_idx(cut_col_spec, style, default=3)
+    cut_col_hex = _normalize_hex_color(cut_col_spec)
+    cut_len = float(spec.get("cut_length_bl", 0.88)) * bond_len
+
+    # Identify attachment stub (wildcard [*] node, explicit attach_atom, or anomeric C1 terminal leaving group)
+    adj_d: Dict[str, List[str]] = {nid: [] for nid in donor_asm.nodes}
+    inc_d: Dict[str, List[Dict[str, Any]]] = {nid: [] for nid in donor_asm.nodes}
+    for bd in donor_asm.bonds:
+        u, v = bd["b"], bd["e"]
+        if u in adj_d and v in adj_d:
+            adj_d[u].append(v)
+            adj_d[v].append(u)
+            inc_d[u].append(bd)
+            inc_d[v].append(bd)
+
+    stub_id: Optional[str] = None
+    root_id: Optional[str] = None
+    stub_bond: Optional[Dict[str, Any]] = None
+
+    # 1. Explicit attach_atom
+    att_spec = spec.get("attach_atom")
+    if att_spec:
+        att_id = _find_atom_id(donor_asm, str(att_spec))
+        if att_id and att_id in donor_asm.nodes:
+            if len(adj_d.get(att_id, ())) == 1:
+                stub_id = att_id
+                root_id = adj_d[att_id][0]
+                stub_bond = inc_d[att_id][0]
+            else:
+                # Look for a degree-1 terminal neighbor on att_id
+                term_nbs = [nb for nb in adj_d.get(att_id, ()) if len(adj_d.get(nb, ())) == 1]
+                if term_nbs:
+                    stub_id = term_nbs[0]
+                    root_id = att_id
+                    stub_bond = next((b for b in inc_d[att_id] if stub_id in (b["b"], b["e"])), None)
+
+    # 2. Wildcard [*] / dummy GenericNickname node
+    if stub_id is None:
+        for nid, nd in donor_asm.nodes.items():
+            is_wild = (
+                nd.get("symbol") == "*"
+                or (
+                    int(nd.get("element", 6) or 0) == 0
+                    and nd.get("node_type") not in ("Fragment", "Nickname")
+                    and not str(nd.get("custom_text") or "").strip("* ")
+                )
+            )
+            if is_wild and len(adj_d.get(nid, ())) >= 1:
+                stub_id = nid
+                root_id = adj_d[nid][0]
+                stub_bond = inc_d[nid][0]
+                break
+
+    # 3. Sugar anomeric C1 terminal heteroatom fallback (when caller supplies a closed sugar_spec without [*])
+    if stub_id is None:
+        c1_id = _find_atom_id(donor_asm, "C1")
+        if c1_id and c1_id in donor_asm.nodes:
+            for nb in adj_d.get(c1_id, ()):
+                nd_nb = donor_asm.nodes[nb]
+                if len(adj_d.get(nb, ())) == 1 and int(nd_nb.get("element", 6) or 0) in (0, 8, 9, 16, 17, 35, 53):
+                    stub_id = nb
+                    root_id = c1_id
+                    stub_bond = next((b for b in inc_d[c1_id] if nb in (b["b"], b["e"])), None)
+                    break
+
+    if stub_id is not None and root_id is not None and stub_bond is not None:
+        st_nd = donor_asm.nodes[stub_id]
+        rt_nd = donor_asm.nodes[root_id]
+        st_nd["node_type"] = "GenericNickname"
+        st_nd["element"] = 0
+        st_nd["suppress_label"] = True
+        st_nd["custom_text"] = None
+        st_nd["explicit_label"] = None
+
+        dx_s = float(st_nd["x"]) - float(rt_nd["x"])
+        dy_s = float(st_nd["y"]) - float(rt_nd["y"])
+        ln_s = math.hypot(dx_s, dy_s)
+        if ln_s > 1e-6:
+            cur_s_bl = ln_s / bond_len
+            if cur_s_bl < 0.85 or cur_s_bl > 1.12:
+                tgt_s = 0.96 * bond_len
+                st_nd["x"] = float(rt_nd["x"]) + (dx_s / ln_s) * tgt_s
+                st_nd["y"] = float(rt_nd["y"]) + (dy_s / ln_s) * tgt_s
+
+        stub_bond["color_idx"] = bond_col_idx
+        if bond_col_hex:
+            stub_bond["color_hex"] = bond_col_hex
+        if bstyle_disp:
+            stub_bond["display"] = bstyle_disp
+
+        # Attach perpendicular black Display="Wavy" scission cut bar (~0.88 BL) flush at stub tip
+        sx_t, sy_t = float(st_nd["x"]), float(st_nd["y"])
+        vx_w = sx_t - float(rt_nd["x"])
+        vy_w = sy_t - float(rt_nd["y"])
+        ln_w = math.hypot(vx_w, vy_w) or 1.0
+        # Offset cut center ~0.04 BL outward so the black wavy line cleanly caps the bold round endcap
+        sx_t = sx_t + (vx_w / ln_w) * (0.04 * bond_len)
+        sy_t = sy_t + (vy_w / ln_w) * (0.04 * bond_len)
+        px_w, py_w = -vy_w / ln_w, vx_w / ln_w
+        half_w = 0.5 * cut_len
+        w_a = f"__leg_wavy_a_{len(donor_asm.affiliated_assemblies)}"
+        w_b = f"__leg_wavy_b_{len(donor_asm.affiliated_assemblies)}"
+        wavy_ir = ChemIR(
+            atoms=[AtomIR(w_a, "C"), AtomIR(w_b, "C")],
+            bonds=[BondIR(f"b_wavy_{w_a}", w_a, w_b, display="wavy")],
+        )
+        wavy_bd: Dict[str, Any] = {
+            "id": f"b_wavy_{w_a}",
+            "b": w_a,
+            "e": w_b,
+            "order": 1.0,
+            "kind": "covalent",
+            "display": "Wavy",
+            "color_idx": cut_col_idx,
+            "z_boost": 15,
+        }
+        if cut_col_hex:
+            wavy_bd["color_hex"] = cut_col_hex
+        wavy_asm = AssembledMolecule(
+            ir=wavy_ir,
+            nodes={
+                w_a: {
+                    "id": w_a,
+                    "element": 6,
+                    "charge": 0,
+                    "radical": 0,
+                    "isotope": 0,
+                    "x": sx_t - px_w * half_w,
+                    "y": sy_t - py_w * half_w,
+                    "node_type": "Element",
+                    "suppress_label": True,
+                    "color_idx": cut_col_idx,
+                },
+                w_b: {
+                    "id": w_b,
+                    "element": 6,
+                    "charge": 0,
+                    "radical": 0,
+                    "isotope": 0,
+                    "x": sx_t + px_w * half_w,
+                    "y": sy_t + py_w * half_w,
+                    "node_type": "Element",
+                    "suppress_label": True,
+                    "color_idx": cut_col_idx,
+                },
+            },
+            bonds=[wavy_bd],
+            skip_identity_gate=True,
+        )
+        donor_asm.affiliated_assemblies.append(wavy_asm)
+
+    # Measure full donor visual bbox (including wavy cut bar and protruding labels)
+    db0 = donor_asm.bbox(pad=0.12 * bond_len)
+    dvb = _mol_visual_bbox(donor_asm, 0.12 * bond_len, label_size)
+    dx0 = min(db0[0], dvb[0])
+    dy0 = min(db0[1], dvb[1])
+    dx1 = max(db0[2], dvb[2])
+    dy1 = max(db0[3], dvb[3])
+    dw = max(1.0, dx1 - dx0)
+    dh = max(1.0, dy1 - dy0)
+
+    r_sp = float(spec.get("radius_bl", 0.60)) * bond_len
+    lbl = str(spec.get("label", "Man")).strip()
+    sp_lbl_sz = (
+        float(spec["label_size"])
+        if spec.get("label_size") is not None
+        else round(0.554 * bond_len, 1)
+    )
+    lbl_w = 0.0
+    if lbl:
+        sp_l = parse_rich_text(lbl, default_size=sp_lbl_sz, default_face=1, style=style)
+        lbl_w = estimate_spans_width_height(sp_l, default_size=sp_lbl_sz)[0]
+    sp_half_w = max(r_sp, 0.5 * lbl_w)
+
+    pad_x = float(spec.get("pad_x_bl", 0.55)) * bond_len
+    pad_y = float(spec.get("pad_y_bl", 0.42)) * bond_len
+    gap_sp_eq = 0.44 * bond_len
+    eq_w = 0.65 * bond_len
+    gap_eq_mol = 0.50 * bond_len
+
+    box_h = max(dh, 2.0 * r_sp) + 2.0 * pad_y
+    box_w = pad_x + 2.0 * sp_half_w + gap_sp_eq + eq_w + gap_eq_mol + dw + pad_x
+    cy = 0.5 * box_h
+
+    sp_cx = pad_x + sp_half_w
+    sp_cy = cy
+    eq_x0 = sp_cx + sp_half_w + gap_sp_eq
+    eq_x1 = eq_x0 + eq_w
+    mol_target_x0 = eq_x1 + gap_eq_mol
+
+    donor_asm.translate(mol_target_x0 - dx0, cy - 0.5 * (dy0 + dy1))
+
+    border_spec = spec.get("border_color", spec.get("frame_color", "legend_mauve"))
+    border_col_idx = _resolve_color_idx(
+        border_spec,
+        style,
+        default=_resolve_color_idx("legend_mauve", style, default=29),
+    )
+    border_col_hex = _normalize_hex_color(border_spec)
+
+    fill_spec = spec.get("fill", spec.get("sphere_fill", spec.get("sphere_color", "sphere_rose")))
+    fill_col_idx = _resolve_color_idx(
+        fill_spec,
+        style,
+        default=_resolve_color_idx("sphere_rose", style, default=27),
+    )
+    fill_col_hex = _normalize_hex_color(fill_spec)
+
+    text_spec = spec.get("text_color", "#000000")
+    text_col_idx = _resolve_color_idx(text_spec, style, default=3)
+    text_col_hex = _normalize_hex_color(text_spec)
+
+    sym_spec = spec.get("symbol_color", "#000000")
+    sym_col_idx = _resolve_color_idx(sym_spec, style, default=3)
+    sym_col_hex = _normalize_hex_color(sym_spec)
+
+    stroke_spec = spec.get("stroke")
+    stroke_col_idx = _resolve_color_idx(stroke_spec, style, default=3) if stroke_spec else None
+    stroke_col_hex = _normalize_hex_color(stroke_spec) if stroke_spec else None
+
+    frame_d: Dict[str, Any] = {
+        "kind": "rect",
+        "x0": 0.0,
+        "y0": 0.0,
+        "x1": box_w,
+        "y1": box_h,
+        "color_idx": border_col_idx,
+        "line_width": float(spec.get("line_width", spec.get("border_width", 1.4))),
+        "rect_type": "RoundEdge",
+        "corner_radius": int(spec.get("corner_radius", 600)),
+        "fill_solid": False,
+        "z_layer": 0,
+    }
+    if border_col_hex:
+        frame_d["color_hex"] = border_col_hex
+
+    # Crisp 3-bar equivalence symbol (===) in middle
+    dy_eq = 0.16 * bond_len
+    dividers: List[Dict[str, Any]] = []
+    for y_bar in (cy - dy_eq, cy, cy + dy_eq):
+        dv_d: Dict[str, Any] = {
+            "p1": (eq_x0, y_bar),
+            "p2": (eq_x1, y_bar),
+            "color_idx": sym_col_idx,
+            "line_width": 1.6,
+        }
+        if sym_col_hex:
+            dv_d["color_hex"] = sym_col_hex
+        dividers.append(dv_d)
+
+    orb_gr: Dict[str, Any] = {
+        "kind": "orbital_sphere",
+        "orbital_type": str(spec.get("orbital_type", "sShaded") or "sShaded"),
+        "sphere_style": str(spec.get("sphere_style", "sShaded") or "sShaded"),
+        "center": (sp_cx, sp_cy),
+        "radius": r_sp,
+        "color_idx": fill_col_idx,
+    }
+    if fill_col_hex:
+        orb_gr["color_hex"] = fill_col_hex
+    if stroke_col_idx is not None:
+        orb_gr["stroke_color_idx"] = stroke_col_idx
+    if stroke_col_hex:
+        orb_gr["stroke_hex"] = stroke_col_hex
+
+    captions: List[Dict[str, Any]] = []
+    if lbl:
+        cap_d: Dict[str, Any] = {
+            "text": lbl,
+            "x": sp_cx,
+            "y": sp_cy + 0.34 * sp_lbl_sz,
+            "justification": "Center",
+            "color_idx": text_col_idx,
+            "face": 1,
+            "size": sp_lbl_sz,
+        }
+        if text_col_hex:
+            cap_d["color_hex"] = text_col_hex
+        captions.append(cap_d)
+
+    return scene_cls(
+        style=style,
+        molecules=[donor_asm],
+        arrows=[],
+        captions=captions,
+        frames=[frame_d],
+        dividers=dividers,
+        graphics=[orb_gr],
+    )
+
+
+def attach_substituent_legend_to_scene(
+    scene: Any,
+    leg_scene: Any,
+    *,
+    position: str = "top_right",
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+) -> None:
+    """Place a built substituent legend box cleanly alongside/above scene without overlapping molecules."""
+    sb = scene_bbox(scene, style, pad=0.0)
+    hb = scene_heteroatom_label_bounds(scene, style)
+    if hb is not None:
+        sb = (min(sb[0], hb[0]), min(sb[1], hb[1]), max(sb[2], hb[2]), max(sb[3], hb[3]))
+    lb = scene_bbox(leg_scene, style, pad=0.0)
+    lw = lb[2] - lb[0]
+    lh = lb[3] - lb[1]
+    gap = 0.75 * bond_len
+    pos = str(position or "top_right").strip().lower().replace("-", "_")
+
+    if pos in ("top_left", "above_left"):
+        target_x0 = sb[0]
+        target_y0 = sb[1] - gap - lh
+    elif pos in ("bottom_right", "below_right"):
+        target_x0 = max(sb[0], sb[2] - lw)
+        target_y0 = sb[3] + gap
+    elif pos in ("bottom_left", "below_left"):
+        target_x0 = sb[0]
+        target_y0 = sb[3] + gap
+    elif pos == "right":
+        target_x0 = sb[2] + gap
+        target_y0 = sb[1]
+    elif pos == "left":
+        target_x0 = sb[0] - gap - lw
+        target_y0 = sb[1]
+    else:
+        # Default "top_right" / "above_right": cleanly above top-right corner, right-aligned to content span
+        target_x0 = max(sb[0], sb[2] - lw)
+        target_y0 = sb[1] - gap - lh
+
+    translate_scene(leg_scene, target_x0 - lb[0], target_y0 - lb[1])
+    scene.molecules.extend(leg_scene.molecules)
+    scene.arrows.extend(leg_scene.arrows)
+    scene.captions.extend(leg_scene.captions)
+    scene.frames.extend(leg_scene.frames)
+    scene.dividers.extend(leg_scene.dividers)
+    scene.graphics.extend(getattr(leg_scene, "graphics", []))

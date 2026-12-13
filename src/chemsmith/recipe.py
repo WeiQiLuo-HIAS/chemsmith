@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from .core.ir import ChemIR, DisplayIntent, ir_from_smiles, reject_unknown_keys
+from .core.ir import ChemIR, DisplayIntent, ir_from_generic_haworth, ir_from_smiles, reject_unknown_keys
 from .core.sugar_truth import compile_sugar_spec
 from .pipeline import draw_from_ir, ir_from_dict
 
@@ -17,7 +17,10 @@ _INTENT_KEYS = (
     "color",
     "abbreviate",
     "balls",
+    "substituent_spheres",
     "orientations",
+    "oxocarbenium_conformer",
+    "conformer",
     "layout_policy",
     "highlights",
     "annotations",
@@ -33,6 +36,7 @@ _RECIPE_ALLOWED_KEYS = frozenset({
     "smiles",
     "sugar_spec",
     "ir",
+    "generic_haworth",
     "intent",
     "emit_svg",
     "emit_png",
@@ -48,11 +52,15 @@ _ITEM_ALLOWED_KEYS = frozenset({
     "smiles",
     "sugar_spec",
     "ir",
+    "generic_haworth",
     "title",
     "subtitle",
     "yield",
     "style_role",
     "color",
+    "substituent_spheres",
+    "oxocarbenium_conformer",
+    "conformer",
     "intent",
     "display_intent",
     "panel_label",
@@ -62,9 +70,11 @@ _ITEM_ALLOWED_KEYS = frozenset({
 
 
 def resolve_item_ir(spec: Union[Dict[str, Any], ChemIR]) -> ChemIR:
-    """Resolve one molecule item dict (smiles / sugar_spec / ir) into ChemIR."""
+    """Resolve one molecule item dict (smiles / sugar_spec / ir / generic_haworth) into ChemIR."""
     if isinstance(spec, ChemIR):
         return spec
+    if "generic_haworth" in spec and spec["generic_haworth"] is not None:
+        return ir_from_generic_haworth(spec["generic_haworth"])
     if "ir" in spec and spec["ir"] is not None:
         raw = spec["ir"]
         return raw if isinstance(raw, ChemIR) else ir_from_dict(raw)
@@ -72,7 +82,7 @@ def resolve_item_ir(spec: Union[Dict[str, Any], ChemIR]) -> ChemIR:
         return compile_sugar_spec(spec["sugar_spec"])
     if "smiles" in spec and spec["smiles"]:
         return ir_from_smiles(str(spec["smiles"]))
-    raise ValueError("Item must specify one of 'smiles', 'sugar_spec', or 'ir'.")
+    raise ValueError("Item must specify one of 'smiles', 'sugar_spec', 'ir', or 'generic_haworth'.")
 
 
 def _parse_text_payload(raw_text: str) -> Dict[str, Any]:
@@ -134,8 +144,9 @@ def normalize_item_captions(
     for idx, it in enumerate(raw_items):
         if isinstance(it, dict):
             reject_unknown_keys(it, _ITEM_ALLOWED_KEYS, f"items[{idx}]")
-            t = it.get("title")
-            sub = it.get("subtitle")
+            gh_d = it.get("generic_haworth") if isinstance(it.get("generic_haworth"), dict) else {}
+            t = it.get("title") if it.get("title") is not None else gh_d.get("title")
+            sub = it.get("subtitle") if it.get("subtitle") is not None else gh_d.get("subtitle")
             yld = it.get("yield")
             if t is not None and str(t):
                 has_it = True
@@ -162,6 +173,12 @@ def normalize_item_captions(
                 pmi_d["style_role"] = it["style_role"]
             if it.get("color") is not None and "color" not in pmi_d:
                 pmi_d["color"] = it["color"]
+            if it.get("substituent_spheres") is not None and "substituent_spheres" not in pmi_d:
+                pmi_d["substituent_spheres"] = it["substituent_spheres"]
+            if it.get("oxocarbenium_conformer") is not None and "oxocarbenium_conformer" not in pmi_d:
+                pmi_d["oxocarbenium_conformer"] = it["oxocarbenium_conformer"]
+            if it.get("conformer") is not None and "conformer" not in pmi_d:
+                pmi_d["conformer"] = it["conformer"]
             if pmi_d:
                 has_pmi = True
             item_pmis.append(pmi_d)
@@ -261,17 +278,18 @@ def render_recipe(
     else:
         if raw_items is not None and not isinstance(raw_items, list):
             raise ValueError("Field 'recipe.items' must be a list.")
+        gh_top = data.get("generic_haworth") if isinstance(data.get("generic_haworth"), dict) else {}
         scene_norm = normalize_item_captions(
             [],
             dict(intent_dict.get("scene") or {"kind": "single"}),
-            top_title=data.get("title"),
-            top_subtitle=data.get("subtitle"),
+            top_title=data.get("title") if data.get("title") is not None else gh_top.get("title"),
+            top_subtitle=data.get("subtitle") if data.get("subtitle") is not None else gh_top.get("subtitle"),
         )
         if scene_norm:
             intent_dict["scene"] = scene_norm
         intent_obj_check = DisplayIntent.from_dict(intent_dict)
-        if str(intent_obj_check.scene.get("kind", "single")).lower() == "text_card" and not any(
-            k in data and data[k] is not None for k in ("smiles", "sugar_spec", "ir")
+        if str(intent_obj_check.scene.get("kind", "single")).lower() in ("text_card", "substituent_legend", "generic_haworth") and not any(
+            k in data and data[k] is not None for k in ("smiles", "sugar_spec", "ir", "generic_haworth")
         ):
             irs = []
         else:

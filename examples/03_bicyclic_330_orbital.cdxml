@@ -27,33 +27,36 @@
   <color r="0.1176" g="0.2275" b="0.5412"/>
   <color r="0.0000" g="0.2510" b="0.5020"/>
   <color r="0.5020" g="0.5020" b="0.5020"/>
+  <color r="0.9608" g="0.8902" b="0.8902"/>
+  <color r="0.4157" g="0.3804" b="0.6000"/>
+  <color r="0.7804" g="0.6706" b="0.7255"/>
 </colortable>
 <fonttable>
   <font id="3" charset="iso-8859-1" name="Arial"/>
   <font id="7" charset="x-mac-roman" name="Symbol"/>
 </fonttable>
 <page id="100" BoundingBox="0 0 661.92 720.00" Width="661.92" Height="720.00" HeaderPosition="36" FooterPosition="36" DrawingSpace="poster">
-  <graphic id="101" Z="1" GraphicType="Orbital" OrbitalType="pFilled" Center3D="355.36 204.37 0" MajorAxisEnd3D="356.19 180.44 0" BoundingBox="356.19 180.44 355.36 204.37" color="4" LineWidth="1.20"/>
-  <graphic id="102" Z="2" GraphicType="Orbital" OrbitalType="lobe" Center3D="355.36 204.37 0" MajorAxisEnd3D="354.52 228.29 0" BoundingBox="354.52 228.29 355.36 204.37" color="4" LineWidth="1.20"/>
+  <graphic id="101" Z="1" GraphicType="Orbital" OrbitalType="pFilled" Center3D="353.67 186.92 0" MajorAxisEnd3D="354.51 162.99 0" BoundingBox="354.51 162.99 353.67 186.92" color="4" LineWidth="1.20"/>
+  <graphic id="102" Z="2" GraphicType="Orbital" OrbitalType="lobe" Center3D="353.67 186.92 0" MajorAxisEnd3D="352.84 210.84 0" BoundingBox="352.84 210.84 353.67 186.92" color="4" LineWidth="1.20"/>
   <fragment id="123">
-    <n id="124" p="287.85 148.92" Z="3"/>
-    <n id="125" p="343.26 188.74" Z="4"/>
-    <n id="126" p="338.89 163.93" Z="5"/>
-    <n id="127" p="361.62 155.65" Z="6"/>
-    <n id="128" p="362.46 131.47" Z="7" Element="8"/>
-    <n id="129" p="343.69 116.22" Z="8"/>
-    <n id="130" p="324.96 99.36" Z="9"/>
-    <n id="131" p="350.63 92.00" Z="10"/>
-    <n id="132" p="338.04 139.75" Z="11" Element="8"/>
-    <n id="133" p="377.18 216.97" Z="12"/>
-    <n id="134" p="301.21 170.29" Z="13"/>
-    <n id="135" p="282.48 187.15" Z="14"/>
-    <n id="136" p="320.58 154.98" Z="15" Element="8"/>
-    <n id="137" p="320.58 178.66" Z="16"/>
-    <n id="138" p="330.16 204.37" Z="17"/>
-    <n id="139" p="309.69 193.48" Z="18" Element="8"/>
-    <n id="140" p="355.36 204.37" Z="19"/>
-    <n id="141" p="370.48 188.74" Z="20" Element="8" Charge="1" NumHydrogens="0"/>
+    <n id="124" p="290.41 136.77" Z="3"/>
+    <n id="125" p="341.58 171.29" Z="4"/>
+    <n id="126" p="336.00 150.48" Z="5"/>
+    <n id="127" p="356.83 144.51" Z="6"/>
+    <n id="128" p="359.08 123.08" Z="7" Element="8"/>
+    <n id="129" p="342.79 108.98" Z="8"/>
+    <n id="130" p="327.83 93.48" Z="9"/>
+    <n id="131" p="356.06 92.00" Z="10"/>
+    <n id="132" p="334.49 128.86" Z="11" Element="8"/>
+    <n id="133" p="375.50 199.52" Z="12"/>
+    <n id="134" p="302.53 154.73" Z="13"/>
+    <n id="135" p="286.42 169.24" Z="14"/>
+    <n id="136" p="318.90 139.04" Z="15" Element="8"/>
+    <n id="137" p="318.90 161.21" Z="16"/>
+    <n id="138" p="328.47 186.92" Z="17"/>
+    <n id="139" p="308.89 176.50" Z="18" Element="8"/>
+    <n id="140" p="353.67 186.92" Z="19"/>
+    <n id="141" p="368.79 171.29" Z="20" Element="8" Charge="1" NumHydrogens="0"/>
     <b id="103" Z="21" B="124" E="134"/>
     <b id="104" Z="22" B="134" E="135"/>
     <b id="105" Z="23" B="134" E="136"/>
@@ -75,10 +78,10 @@
     <b id="121" Z="38" B="126" E="132" Display="WedgedHashBegin"/>
     <b id="122" Z="39" B="125" E="137"/>
   </fragment>
-  <arrow id="142" Z="41" Tail3D="407.02 214.45 0" Head3D="362.42 213.94 0" Center3D="384.41 241.16 0" MajorAxisEnd3D="419.40 241.16 0" MinorAxisEnd3D="384.41 276.15 0" AngularSize="79.20" ArrowheadHead="Full" ArrowheadType="Solid" HeadSize="1000" LineWidth="1.60" color="20"/>
-  <t id="143" Z="42" p="330.96 238.53" CaptionJustification="Center" Justification="Center" LabelJustification="Center"><s font="3" size="14.0" face="1" color="3">[3.3.0] Bicyclic Furanosyl Canopy</s></t>
-  <t id="144" Z="43" p="330.96 256.87" CaptionJustification="Center" Justification="Center" LabelJustification="Center"><s font="3" size="14.0" color="3">Stereo-locked cis-fused dioxolane envelope + orbital annotation</s></t>
-  <t id="145" Z="44" p="405.73 166.59" CaptionJustification="Center" Justification="Center" LabelJustification="Center"><s font="3" size="12.5" color="4">LUMO (2p)</s></t>
-  <t id="146" Z="45" p="444.16 204.07" CaptionJustification="Center" Justification="Center" LabelJustification="Center"><s font="3" size="12.5" color="20">convex (</s><s font="7" size="12.5" color="20">a</s><s font="3" size="12.5" color="20">) approach</s></t>
+  <arrow id="142" Z="41" Tail3D="405.33 197.00 0" Head3D="360.73 196.49 0" Center3D="382.73 223.70 0" MajorAxisEnd3D="417.72 223.70 0" MinorAxisEnd3D="382.73 258.70 0" AngularSize="79.20" ArrowheadHead="Full" ArrowheadType="Solid" HeadSize="1000" LineWidth="1.60" color="20"/>
+  <t id="143" Z="42" p="330.96 221.08" CaptionJustification="Center" Justification="Center" LabelJustification="Center"><s font="3" size="14.0" face="1" color="3">[3.3.0] Bicyclic Furanosyl Canopy</s></t>
+  <t id="144" Z="43" p="330.96 239.42" CaptionJustification="Center" Justification="Center" LabelJustification="Center"><s font="3" size="14.0" color="3">Stereo-locked cis-fused dioxolane envelope + orbital annotation</s></t>
+  <t id="145" Z="44" p="404.04 149.14" CaptionJustification="Center" Justification="Center" LabelJustification="Center"><s font="3" size="12.5" color="4">LUMO (2p)</s></t>
+  <t id="146" Z="45" p="442.47 186.62" CaptionJustification="Center" Justification="Center" LabelJustification="Center"><s font="3" size="12.5" color="20">convex (</s><s font="7" size="12.5" color="20">a</s><s font="3" size="12.5" color="20">) approach</s></t>
 </page>
 </CDXML>

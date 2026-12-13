@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..canvas.vector_doc import _compute_double_side_hint, _heteroatom_h_on_left
-from ..core.rich_text import estimate_spans_bbox
+from ..core.rich_text import estimate_spans_bbox, flip_left_chem_label
 from ..scaffolds.pyranose_chair import chair_exo_lobes
 from ..scaffolds.templates import (
     CHAIR_1C4_REL,
@@ -21,6 +21,20 @@ from ..scaffolds.templates import (
 from .identity_gate import _collect_fragments, _find_simple_cycles, _parse_xy
 
 _NON_METAL_ELEMENTS = {1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 34, 35, 53}
+
+_UNAMBIGUOUS_RIGHT_FACING_LABELS: Set[str] = {
+    "CF3", "CCl3", "CBr3", "CI3", "CHF2", "CF2H", "CH2F",
+    "CH2CF3", "CH2Cl", "CH2Br", "CH2I", "CH2OH", "CH2OBn", "CH2OAc", "CH2OBz", "CH2OMe",
+    "NO2", "CO2H", "COOH", "CO2Me", "CO2Et", "CO2Bn", "CO2tBu", "CHO", "CONH2",
+    "AuPPh3", "AuCl", "AuBr", "AuNTf2", "AuOTf", "PPh3", "P(O)(OEt)2",
+    "SiMe3", "SiEt3", "SiPh3", "SnBu3", "B(OH)2", "BF3K",
+    "OH", "OMe", "OEt", "OPr", "OiPr", "OtBu", "OBn", "OAc", "OBz", "OPiv", "OLev",
+    "OTf", "OTs", "OMs", "ONs", "OTMS", "OTES", "OTBS", "OTBDPS", "OTIPS",
+    "OPMB", "OMOM", "OAllyl", "OAll", "OABz", "OPh", "OCF3", "OCCl3",
+    "SH", "SMe", "SEt", "SPh", "STol", "SBn", "SCF3", "SF5", "SO2Ph", "SO2Me", "SO2Tol",
+    "NH2", "NMe2", "NEt2", "NHAc", "NHBoc", "NHCbz", "NHFmoc", "NHTs", "NHNs", "NHMs",
+    "NHTroc", "NHBz", "NHTFA", "NPhth", "CH3",
+}
 
 
 def _is_metal_el(el: int) -> bool:
@@ -326,6 +340,10 @@ def _validate_geometry_page(
 ) -> None:
     all_label_rects: List[Tuple[str, Tuple[float, float, float, float], str]] = []  # (owner_id, rect, text)
     all_atom_nodes: Dict[str, Tuple[float, float]] = {}
+    has_round_brackets = any(
+        g.attrib.get("GraphicType") == "Bracket" and g.attrib.get("BracketType") == "Round"
+        for g in _collect_tag_elems(page, "graphic")
+    )
 
     for frag_idx, frag in enumerate(_collect_fragments(page)):
         nodes: Dict[str, Dict[str, Any]] = {}
@@ -361,6 +379,8 @@ def _validate_geometry_page(
                     just = t.attrib.get("Justification", t.attrib.get("LabelJustification", "Left"))
                     rect_t, txt = _rect_from_t_elem(t, tx, ty, just, default_size)
                     if txt:
+                        nodes[nid]["label_text"] = txt
+                        nodes[nid]["label_just"] = just
                         all_label_rects.append((nid, rect_t, txt))
             elif child.tag == "b":
                 bid = child.attrib.get("id", "")
@@ -606,6 +626,35 @@ def _validate_geometry_page(
                 glycosidic_bridge_bonds.add(tuple(sorted((nid, cand_nbs[1]))))
                 glycosidic_bridge_atoms.append((nid, cand_nbs[0], cand_nbs[1]))
 
+        # Detect collapsed symmetric-anhydride C_acyl -> O_br bridge bonds (O with NumHydrogens=0 outside Round bracket)
+        anhydride_bridge_bonds: Set[Tuple[str, str]] = set()
+        if has_round_brackets:
+            for bd_a in bonds:
+                if abs(float(bd_a.get("order", 1.0)) - 1.0) >= 0.15:
+                    continue
+                u_a, v_a = bd_a["b"], bd_a["e"]
+                if u_a not in nodes or v_a not in nodes:
+                    continue
+                for o_cand, c_cand in ((u_a, v_a), (v_a, u_a)):
+                    nd_o = nodes[o_cand]
+                    nd_c = nodes[c_cand]
+                    if (
+                        nd_o["element"] == 8
+                        and nd_o["num_h"] == 0
+                        and nd_o["charge"] == 0
+                        and len(adj.get(o_cand, ())) == 1
+                        and nd_c["element"] == 6
+                        and any(
+                            nb_c != o_cand
+                            and nb_c in nodes
+                            and nodes[nb_c]["element"] == 8
+                            and abs(float(bmap_pre.get((c_cand, nb_c), {}).get("order", 1.0)) - 2.0) < 0.2
+                            for nb_c in adj.get(c_cand, ())
+                        )
+                    ):
+                        anhydride_bridge_bonds.add(tuple(sorted((u_a, v_a))))
+                        break
+
         # 2. Bond lengths check
         for bd in bonds:
             u, v = bd["b"], bd["e"]
@@ -624,11 +673,14 @@ def _validate_geometry_page(
                     errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
                 elif d_bl < 0.70 or d_bl > 1.52:
                     warnings.append({"code": "bond_length_deviation", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
+            elif ksort in anhydride_bridge_bonds and 0.90 <= d_bl <= 1.25:
+                # Whitelisted collapsed symmetric-anhydride C_acyl -> O_br bridge for crisp right-parenthesis clearance
+                pass
             elif ksort in oxo_4h3_c2_exo and 1.05 <= d_bl <= 1.82:
                 # Whitelisted 4H3/3H4 oxocarbenium axial-UP crossing bond clearing elevated C5-O5 & O5+
                 pass
-            elif ksort in chair_c23_up_bonds and 1.05 <= d_bl <= 1.28:
-                # Whitelisted chair axial-up / C5-down lengthened crossing bond
+            elif ksort in chair_c23_up_bonds and ((bool(bd.get("cb")) and 1.05 <= d_bl <= 1.48) or 1.05 <= d_bl <= 1.28):
+                # Whitelisted chair axial-up / C5-down lengthened crossing bond (e.g. D-Manp 4C1 C2-ax clearing O5)
                 pass
             elif (
                 bool(bd.get("cb") & haworth_ring_bond_ids)
@@ -929,6 +981,33 @@ def _validate_geometry_page(
                         "atoms": [u, v],
                         "double_position": bd.get("double_position", ""),
                     })
+
+        # 2f. Reject unflipped right-facing substituent labels on left-attached terminal atoms
+        for nid, nd in nodes.items():
+            lbl_t = str(nd.get("label_text") or "").strip()
+            if not lbl_t or lbl_t not in _UNAMBIGUOUS_RIGHT_FACING_LABELS:
+                continue
+            nbs_l = [nb for nb in adj.get(nid, ()) if nb in nodes]
+            if len(nbs_l) != 1:
+                continue
+            nbr_l = nodes[nbs_l[0]]
+            dx_l = nd["x"] - nbr_l["x"]
+            dy_l = nd["y"] - nbr_l["y"]
+            len_l = math.hypot(dx_l, dy_l)
+            if len_l <= 1e-6 or dx_l >= -0.45 * len_l:
+                continue
+            nt_l = str(nd.get("node_type") or "")
+            just_l = str(nd.get("label_just") or "").strip().lower()
+            # Native ChemDraw NodeType="Fragment" with Justification="Right" stores canonical unflipped text
+            # and reverses visually in ChemDraw Desktop & vector_doc; non-Fragment labels or Left-justified
+            # Fragments render backwards on the left side.
+            if nt_l != "Fragment" or just_l == "left":
+                errors.append({
+                    "code": "wrong_side_group_label",
+                    "node": nid,
+                    "label": lbl_t,
+                    "expected": flip_left_chem_label(lbl_t),
+                })
 
         # 3. Non-bonded atom clearance (>= 0.50 BL)
         nids = sorted(nodes.keys())

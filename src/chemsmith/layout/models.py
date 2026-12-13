@@ -28,6 +28,25 @@ class SphereGraphic:
     attach_atom_id: str  # atom bonded to sphere (e.g. glycosidic O)
     display_link: str = ""
     link_color_idx: Optional[int] = None
+    orbital_type: str = ""  # "" -> legacy Oval Circle Shaded; "sShaded" -> native Orbital sShaded
+    sphere_style: str = ""  # optional style alias ("sShaded", "orbital", "oval")
+    label_size: Optional[float] = None
+    fill_hex: Optional[str] = None
+    text_color_hex: Optional[str] = None
+    link_color_hex: Optional[str] = None
+    stroke_color_idx: Optional[int] = None
+    stroke_hex: Optional[str] = None
+
+
+def is_sshaded_sphere(sp: Any) -> bool:
+    """Return True when a SphereGraphic or sphere graphic dict targets native ChemDraw sShaded Orbital emission."""
+    if isinstance(sp, dict):
+        ot = str(sp.get("orbital_type") or "").strip().lower()
+        ss = str(sp.get("sphere_style") or "").strip().lower()
+    else:
+        ot = str(getattr(sp, "orbital_type", "") or "").strip().lower()
+        ss = str(getattr(sp, "sphere_style", "") or "").strip().lower()
+    return (ot in ("s", "sshaded", "sfilled")) or (ss in ("s", "sshaded", "sfilled", "orbital", "shaded_orbital"))
 
 
 @dataclass
@@ -139,6 +158,12 @@ class AssembledMolecule:
         for sp in self.spheres:
             xs.extend([sp.cx - sp.radius, sp.cx + sp.radius])
             ys.extend([sp.cy - sp.radius, sp.cy + sp.radius])
+            if sp.label:
+                sp_sz = float(sp.label_size) if sp.label_size is not None else 14.0
+                sp_spans = parse_rich_text(sp.label, default_size=sp_sz, default_face=1)
+                sp_w, sp_h = estimate_spans_width_height(sp_spans, default_size=sp_sz)
+                xs.extend([sp.cx - 0.5 * sp_w, sp.cx + 0.5 * sp_w])
+                ys.extend([sp.cy - 0.5 * sp_h, sp.cy + 0.5 * sp_h])
         for bx in self.boxes:
             xs.extend([bx.x0, bx.x1])
             ys.extend([bx.y0, bx.y1])
@@ -248,11 +273,29 @@ class AssembledScene:
 
 _BUILTIN_EXTRA_COLORS: Tuple[Tuple[str, str], ...] = (
     ("dim_gray", "#808080"),
+    ("sphere_rose", "#F5E3E3"),
+    ("glycosidic_purple", "#6A6199"),
+    ("legend_mauve", "#C7ABB9"),
 )
 
 
+def _normalize_hex_color(raw: Any) -> Optional[str]:
+    """Normalize a '#RGB' or '#RRGGBB' hex color string to uppercase '#RRGGBB', or return None."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s.startswith("#"):
+        return None
+    body = s[1:]
+    if len(body) == 3 and all(ch in "0123456789abcdefABCDEF" for ch in body):
+        body = "".join(ch * 2 for ch in body)
+    if len(body) != 6 or not all(ch in "0123456789abcdefABCDEF" for ch in body):
+        return None
+    return f"#{body.upper()}"
+
+
 def ensure_builtin_colors(style: Dict[str, Any]) -> Tuple[Dict[str, str], Dict[str, int]]:
-    """Return (colors_dict, color_indices_map) guaranteed to contain built-in semantic colors such as dim_gray (#808080)."""
+    """Return (colors_dict, color_indices_map) guaranteed to contain built-in semantic colors."""
     colors_dict: Dict[str, str] = dict(style.get("colors", {"bg": "#FFFFFF", "fg": "#000000"}))
     cidx_map: Dict[str, int] = {str(k): int(v) for k, v in style.get("color_indices", {"bg": 2, "fg": 3}).items()}
     next_idx = max(cidx_map.values(), default=3) + 1
@@ -262,6 +305,29 @@ def ensure_builtin_colors(style: Dict[str, Any]) -> Tuple[Dict[str, str], Dict[s
             next_idx += 1
         colors_dict.setdefault(cname, chex)
     return colors_dict, cidx_map
+
+
+def register_custom_color(hex_color: str, style: Dict[str, Any]) -> int:
+    """Register an arbitrary #RRGGBB color into style's color table (copy-on-write) and return its index."""
+    norm = _normalize_hex_color(hex_color)
+    if norm is None:
+        return 3
+    colors_dict, cidx_map = ensure_builtin_colors(style)
+    norm_low = norm.lower()
+    for cname, chex in colors_dict.items():
+        if str(chex).strip().lower() == norm_low and cname in cidx_map:
+            style["colors"] = colors_dict
+            style["color_indices"] = cidx_map
+            return int(cidx_map[cname])
+    next_idx = max(cidx_map.values(), default=3) + 1
+    cname = f"custom_{norm_low[1:]}"
+    while cname in cidx_map:
+        cname = f"{cname}_{next_idx}"
+    colors_dict[cname] = norm
+    cidx_map[cname] = next_idx
+    style["colors"] = colors_dict
+    style["color_indices"] = cidx_map
+    return int(next_idx)
 
 
 def _resolve_color_idx(color_spec: Any, style: Dict[str, Any], default: int = 3) -> int:
@@ -281,11 +347,85 @@ def _resolve_color_idx(color_spec: Any, style: Dict[str, Any], default: int = 3)
         for cname, idx_v in cidx_map.items():
             if cname.lower() == s_low:
                 return int(idx_v)
-        if s_low.startswith("#") and len(s_low) == 7:
+        norm_hex = _normalize_hex_color(s)
+        if norm_hex is not None:
             for cname, chex in colors_dict.items():
-                if str(chex).strip().lower() == s_low and cname in cidx_map:
+                if str(chex).strip().lower() == norm_hex.lower() and cname in cidx_map:
                     return int(cidx_map[cname])
+            return register_custom_color(norm_hex, style)
     return default
+
+
+def resolve_scene_color_table(scene: AssembledScene) -> Tuple[Dict[str, str], Dict[str, int]]:
+    """Return a complete (colors_dict, cidx_map) for scene, registering any dynamic #RRGGBB hex colors on items."""
+    style = scene.style if isinstance(scene.style, dict) else {}
+    colors_dict, cidx_map = ensure_builtin_colors(style)
+    style["colors"] = colors_dict
+    style["color_indices"] = cidx_map
+
+    def _reg_hex(raw_hex: Any) -> Optional[int]:
+        norm = _normalize_hex_color(raw_hex)
+        if norm is None:
+            return None
+        return register_custom_color(norm, style)
+
+    def _sync_dict_colors(item: Dict[str, Any]) -> None:
+        if "color_hex" in item and item["color_hex"]:
+            idx_v = _reg_hex(item["color_hex"])
+            if idx_v is not None:
+                item["color_idx"] = idx_v
+        elif isinstance(item.get("color_idx"), str):
+            item["color_idx"] = _resolve_color_idx(item["color_idx"], style, default=3)
+        if "stroke_hex" in item and item["stroke_hex"]:
+            idx_s = _reg_hex(item["stroke_hex"])
+            if idx_s is not None:
+                item["stroke_color_idx"] = idx_s
+
+    def _sync_mol(mol: AssembledMolecule) -> None:
+        for nd in mol.nodes.values():
+            _sync_dict_colors(nd)
+        for bd in mol.bonds:
+            _sync_dict_colors(bd)
+        for sp in mol.spheres:
+            if sp.fill_hex:
+                idx_f = _reg_hex(sp.fill_hex)
+                if idx_f is not None:
+                    sp.color_idx = idx_f
+            if sp.text_color_hex:
+                idx_t = _reg_hex(sp.text_color_hex)
+                if idx_t is not None:
+                    sp.text_color_idx = idx_t
+            if sp.link_color_hex:
+                idx_l = _reg_hex(sp.link_color_hex)
+                if idx_l is not None:
+                    sp.link_color_idx = idx_l
+            if sp.stroke_hex:
+                idx_s = _reg_hex(sp.stroke_hex)
+                if idx_s is not None:
+                    sp.stroke_color_idx = idx_s
+        for eln in getattr(mol, "extra_lines", []):
+            _sync_dict_colors(eln)
+        for gr in getattr(mol, "graphics", []):
+            _sync_dict_colors(gr)
+        for cap in getattr(mol, "captions", []):
+            _sync_dict_colors(cap)
+        for child in getattr(mol, "affiliated_assemblies", ()):
+            _sync_mol(child)
+
+    for fr in scene.frames:
+        _sync_dict_colors(fr)
+    for dv in scene.dividers:
+        _sync_dict_colors(dv)
+    for gr in getattr(scene, "graphics", []):
+        _sync_dict_colors(gr)
+    for arr in scene.arrows:
+        _sync_dict_colors(arr)
+    for cap in scene.captions:
+        _sync_dict_colors(cap)
+    for mol in scene.molecules:
+        _sync_mol(mol)
+
+    return ensure_builtin_colors(style)
 
 
 def find_bond_rings(

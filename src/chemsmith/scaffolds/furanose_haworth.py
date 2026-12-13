@@ -1174,7 +1174,8 @@ class FuranoseHaworthPlugin:
         protected_tail_ids: Set[str] = set(ring_ids)
 
         # Fused cis-UP 2,3-O-isopropylidene / acetal on the upper-left exterior of C3-C2 (ZERO ring crossings!):
-        # C3->O3 straight UP (-90 deg, 0.94 BL), C2->O2 up-left (-152 deg, 0.92 BL), Ck23 closes cleanly upper-left.
+        # Compact balanced proportions: C3->O3 straight UP (-90 deg, 0.88 BL), C2->O2 up-left (-152 deg, 0.88 BL),
+        # Ck23 closes cleanly upper-left with 0.86 BL gem-dimethyls at -124 / +138 deg.
         c2_nbs = [n for n in ir.neighbor_ids(c2) if n not in ring_ids]
         c3_nbs = [n for n in ir.neighbor_ids(c3) if n not in ring_ids]
         has_up_23 = False
@@ -1184,21 +1185,22 @@ class FuranoseHaworthPlugin:
             if len(common23) == 1:
                 has_up_23 = True
                 ck23 = next(iter(common23))
-                coords[o3] = (coords[c3][0], coords[c3][1] - 0.94 * bond_len)
+                coords[o3] = (coords[c3][0], coords[c3][1] - 0.88 * bond_len)
                 ang_o2 = math.radians(-152.0)
                 coords[o2] = (
-                    coords[c2][0] + math.cos(ang_o2) * 0.92 * bond_len,
-                    coords[c2][1] + math.sin(ang_o2) * 0.92 * bond_len,
+                    coords[c2][0] + math.cos(ang_o2) * 0.88 * bond_len,
+                    coords[c2][1] + math.sin(ang_o2) * 0.88 * bond_len,
                 )
-                ck23_xy, _, _ = _place_5ring_acetal_from_oo(coords[o2], coords[o3], (-1.0, -0.30), 0.98 * bond_len)
+                ck23_xy, _, _ = _place_5ring_acetal_from_oo(coords[o2], coords[o3], (-1.0, -0.30), 0.90 * bond_len)
                 coords[ck23] = ck23_xy
                 internal_ids.update([o2, o3, ck23])
                 protected_tail_ids.update([o2, o3, ck23])
                 ck_subs = [x for x in ir.neighbor_ids(ck23) if x not in (o2, o3)]
-                ang23 = [-122.0, +138.0] if len(ck_subs) == 2 else [-165.0] if len(ck_subs) == 1 else []
+                ang23 = [-124.0, +138.0] if len(ck_subs) == 2 else [-165.0] if len(ck_subs) == 1 else []
                 for sub, a_deg in zip(ck_subs, ang23):
                     uv_k = (math.cos(math.radians(a_deg)), math.sin(math.radians(a_deg)))
-                    coords[sub] = (coords[ck23][0] + uv_k[0] * bond_len, coords[ck23][1] + uv_k[1] * bond_len)
+                    me23_len = 0.86 if len(ir.neighbor_ids(sub)) == 1 else 1.0
+                    coords[sub] = (coords[ck23][0] + uv_k[0] * me23_len * bond_len, coords[ck23][1] + uv_k[1] * me23_len * bond_len)
                     if len(ir.neighbor_ids(sub)) == 1:
                         internal_ids.add(sub)
                         protected_tail_ids.add(sub)
@@ -1258,8 +1260,8 @@ class FuranoseHaworthPlugin:
                 continue
             isu = exo_up.get(nb, True)
             if isu:
-                u45 = (math.cos(math.radians(-100.0)), math.sin(math.radians(-100.0)))
-                c45_len_bl = 1.0
+                u45 = (math.cos(math.radians(-105.0)), math.sin(math.radians(-105.0)))
+                c45_len_bl = 0.855
             else:
                 u45 = (math.cos(math.radians(+100.0)), math.sin(math.radians(+100.0)))
                 c45_len_bl = 1.25
@@ -1295,27 +1297,28 @@ class FuranoseHaworthPlugin:
                             is_cyc56 = True
                             ck56 = next(iter(common56))
                             if isu:
-                                # Upright 5,6-O-isopropylidene standing above C4 (C5->C6 -20 deg, C6->O6 -88 deg, C5->O5 -92 deg)
-                                u_c6 = (math.cos(math.radians(-20.0)), math.sin(math.radians(-20.0)))
-                                u_o6 = (math.cos(math.radians(-88.0)), math.sin(math.radians(-88.0)))
-                                u_o5 = (math.cos(math.radians(-92.0)), math.sin(math.radians(-92.0)))
-                                coords[c6] = (coords[nb][0] + u_c6[0] * 0.96 * bond_len, coords[nb][1] + u_c6[1] * 0.96 * bond_len)
-                                coords[o6] = (coords[c6][0] + u_o6[0] * 0.96 * bond_len, coords[c6][1] + u_o6[1] * 0.96 * bond_len)
-                                coords[o5] = (coords[nb][0] + u_o5[0] * 0.96 * bond_len, coords[nb][1] + u_o5[1] * 0.96 * bond_len)
-                                ck56_xy, _, _ = _place_5ring_acetal_from_oo(coords[o5], coords[o6], (-0.15, -1.0), 0.96 * bond_len)
+                                # Compact upright 5,6-O-isopropylidene standing proportionally above C4
+                                # (total height ~3.14 BL above C4; all bonds strictly in [0.855, 1.09] BL)
+                                u_c6 = (math.cos(math.radians(-16.0)), math.sin(math.radians(-16.0)))
+                                u_o6 = (math.cos(math.radians(-84.0)), math.sin(math.radians(-84.0)))
+                                u_o5 = (math.cos(math.radians(-94.0)), math.sin(math.radians(-94.0)))
+                                coords[c6] = (coords[nb][0] + u_c6[0] * 0.86 * bond_len, coords[nb][1] + u_c6[1] * 0.86 * bond_len)
+                                coords[o6] = (coords[c6][0] + u_o6[0] * 0.855 * bond_len, coords[c6][1] + u_o6[1] * 0.855 * bond_len)
+                                coords[o5] = (coords[nb][0] + u_o5[0] * 0.86 * bond_len, coords[nb][1] + u_o5[1] * 0.86 * bond_len)
+                                ck56_xy, _, _ = _place_5ring_acetal_from_oo(coords[o5], coords[o6], (-0.15, -1.0), 0.855 * bond_len)
                                 coords[ck56] = ck56_xy
-                                ang56 = [-138.0, -74.0]
+                                ang56 = [-134.0, -52.0]
                             else:
-                                # Downward-left 5,6-O-isopropylidene below C2-C1 for C4-DOWN epimer (clear of C1-R)
-                                u_c6 = (math.cos(math.radians(+160.0)), math.sin(math.radians(+160.0)))
-                                u_o6 = (math.cos(math.radians(+92.0)), math.sin(math.radians(+92.0)))
-                                u_o5 = (math.cos(math.radians(+88.0)), math.sin(math.radians(+88.0)))
-                                coords[c6] = (coords[nb][0] + u_c6[0] * 0.96 * bond_len, coords[nb][1] + u_c6[1] * 0.96 * bond_len)
-                                coords[o6] = (coords[c6][0] + u_o6[0] * 0.96 * bond_len, coords[c6][1] + u_o6[1] * 0.96 * bond_len)
-                                coords[o5] = (coords[nb][0] + u_o5[0] * 0.96 * bond_len, coords[nb][1] + u_o5[1] * 0.96 * bond_len)
-                                ck56_xy, _, _ = _place_5ring_acetal_from_oo(coords[o5], coords[o6], (+0.15, +1.0), 0.96 * bond_len)
+                                # Compact downward-left 5,6-O-isopropylidene below C2-C1 for C4-DOWN epimer (clear of C1-R)
+                                u_c6 = (math.cos(math.radians(+164.0)), math.sin(math.radians(+164.0)))
+                                u_o6 = (math.cos(math.radians(+96.0)), math.sin(math.radians(+96.0)))
+                                u_o5 = (math.cos(math.radians(+86.0)), math.sin(math.radians(+86.0)))
+                                coords[c6] = (coords[nb][0] + u_c6[0] * 0.86 * bond_len, coords[nb][1] + u_c6[1] * 0.86 * bond_len)
+                                coords[o6] = (coords[c6][0] + u_o6[0] * 0.855 * bond_len, coords[c6][1] + u_o6[1] * 0.855 * bond_len)
+                                coords[o5] = (coords[nb][0] + u_o5[0] * 0.86 * bond_len, coords[nb][1] + u_o5[1] * 0.86 * bond_len)
+                                ck56_xy, _, _ = _place_5ring_acetal_from_oo(coords[o5], coords[o6], (+0.15, +1.0), 0.855 * bond_len)
                                 coords[ck56] = ck56_xy
-                                ang56 = [+106.0, +42.0]
+                                ang56 = [+128.0, +46.0]
                             internal_ids.update([o5, c6, o6, ck56])
                             protected_tail_ids.update([o5, c6, o6, ck56])
                             disp_o5 = _pick_wedge_or_hash_for_cip(
@@ -1330,7 +1333,8 @@ class FuranoseHaworthPlugin:
                                 ang56 = [-105.0 if isu else +105.0]
                             for sub, a_deg in zip(ck_subs56, ang56):
                                 uv_k = (math.cos(math.radians(a_deg)), math.sin(math.radians(a_deg)))
-                                coords[sub] = (coords[ck56][0] + uv_k[0] * bond_len, coords[ck56][1] + uv_k[1] * bond_len)
+                                me56_len = 0.855 if len(ir.neighbor_ids(sub)) == 1 else 1.0
+                                coords[sub] = (coords[ck56][0] + uv_k[0] * me56_len * bond_len, coords[ck56][1] + uv_k[1] * me56_len * bond_len)
                                 if len(ir.neighbor_ids(sub)) == 1:
                                     internal_ids.add(sub)
                                     protected_tail_ids.add(sub)

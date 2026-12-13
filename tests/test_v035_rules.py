@@ -191,7 +191,9 @@ class TestV035Rules(unittest.TestCase):
             self.assertIn(">N</tspan>", svg_txt)
             self.assertIn(">2</tspan>", svg_txt)
             self.assertIn(">H</tspan>", svg_txt)
-            self.assertIn(">N2<", p.read_text(encoding="utf-8"))
+            cdxml_txt = p.read_text(encoding="utf-8")
+            self.assertIn(">N</s>", cdxml_txt)
+            self.assertIn('face="32" color="3">2</s>', cdxml_txt)
 
     # ------------------------------------------------------------------
     # 5. Rule 4: Reaction row sugar centerline & shared title baseline
