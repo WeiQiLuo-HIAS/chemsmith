@@ -793,6 +793,20 @@ def assemble_molecule(
 
 
 
+def _resolve_molecule_tint_idx(intent: DisplayIntent, style: Dict[str, Any]) -> int:
+    """Resolve whole-molecule tint color index from intent.color, intent.style_role, or orientations.__molecule__."""
+    mol_col_spec: Any = getattr(intent, "color", None)
+    if not mol_col_spec and str(getattr(intent, "style_role", "") or "").strip().lower() == "failed_target":
+        mol_col_spec = "#808080"
+    if not mol_col_spec:
+        mol_ori = (intent.orientations or {}).get("__molecule__", {})
+        if isinstance(mol_ori, dict):
+            mol_col_spec = mol_ori.get("color")
+            if not mol_col_spec and str(mol_ori.get("style_role") or "").strip().lower() == "failed_target":
+                mol_col_spec = "#808080"
+    return _resolve_color_idx(mol_col_spec, style, default=3) if mol_col_spec else 3
+
+
 def _try_assemble_symmetric_anhydride(
     ir: ChemIR,
     intent: DisplayIntent,
@@ -808,8 +822,13 @@ def _try_assemble_symmetric_anhydride(
         return None
     if intent.abbreviate.get("expand") or intent.face_toward or ir.has_non_closed_shell_features():
         return None
-    if intent.orientations and any(k != "align_core" for k in intent.orientations):
-        return None
+    if intent.orientations:
+        for ok_ori, ov_ori in intent.orientations.items():
+            if ok_ori == "align_core":
+                continue
+            if ok_ori == "__molecule__" and isinstance(ov_ori, dict) and not (set(ov_ori.keys()) - {"color", "style_role"}):
+                continue
+            return None
     if len(ir.atoms) < 13:  # minimum: O_br + 2*(C=O) + 2*4 = 13 heavy atoms (e.g. Piv2O)
         return None
 
@@ -939,8 +958,16 @@ def _try_assemble_symmetric_anhydride(
         half_stereo.append(st)
 
     half_ir = ChemIR(atoms=half_atoms, bonds=half_bonds, stereo=half_stereo)
+    half_ori: Dict[str, Any] = {}
+    if isinstance((intent.orientations or {}).get("__molecule__"), dict):
+        mol_ori_src = intent.orientations["__molecule__"]
+        mol_ori_keep = {k: v for k, v in mol_ori_src.items() if k in ("color", "style_role")}
+        if mol_ori_keep:
+            half_ori["__molecule__"] = mol_ori_keep
     half_intent = DisplayIntent(
         style_pack=intent.style_pack,
+        style_role=intent.style_role,
+        color=intent.color,
         abbreviate={
             **intent.abbreviate,
             "collapse_symmetric_anhydrides": False,
@@ -948,7 +975,7 @@ def _try_assemble_symmetric_anhydride(
         },
         highlights=list(intent.highlights or []),
         annotations=[],
-        orientations={},
+        orientations=half_ori,
     )
     mol_asm = _assemble_core(half_ir, half_intent, style, abbr_registry, scaffold_registry, bond_len, label_size)
     if not ({c_a, o_carb_a, o_br, r_root_a} <= set(mol_asm.nodes.keys())):
@@ -991,23 +1018,40 @@ def _try_assemble_symmetric_anhydride(
         }.get(d, d)
 
     def _apply_pose(mode: str, y_flip: bool) -> Tuple[bool, float]:
-        """Orient half-anhydride; returns (ok, score) where higher score is cleaner."""
+        """Orient half-anhydride with true 120-deg sp2 carbonyl and upright aryl ring; returns (ok, score)."""
         ca0 = (orig_nodes[c_a]["x"], orig_nodes[c_a]["y"])
-        if mode == "textbook_up":
+        if mode == "trigonal_120":
+            # Align C_acyl -> R_root along +150 deg (so R_root -> C_acyl is -30 deg up-right,
+            # producing an upright regular benzene for aryl anhydrides such as MNBA and Bz2O),
+            # with C_acyl = O straight UP (-90 deg) and C_acyl -> O_br at +30 deg down-right!
             rr0 = (orig_nodes[r_root_a]["x"], orig_nodes[r_root_a]["y"])
-            dtheta = math.pi - math.atan2(rr0[1] - ca0[1], rr0[0] - ca0[0])
+            ang_rr = math.atan2(rr0[1] - ca0[1], rr0[0] - ca0[0])
+            c_in, s_in = math.cos(-ang_rr), math.sin(-ang_rr)
+            ang_out = math.radians(150.0)
+            c_out, s_out = math.cos(ang_out), math.sin(ang_out)
+
+            def _xf(px: float, py: float) -> Tuple[float, float]:
+                dx, dy = px - ca0[0], py - ca0[1]
+                # Step 1: align C_acyl -> R_root along +x
+                tx = c_in * dx - s_in * dy
+                ty = s_in * dx + c_in * dy
+                # Step 2: optional mirror of R across the C_acyl -> R_root bond axis
+                if y_flip:
+                    ty = -ty
+                # Step 3: rotate +x to +150 deg (down-left)
+                return (c_out * tx - s_out * ty, s_out * tx + c_out * ty)
         else:
             ob0 = (orig_nodes[o_br]["x"], orig_nodes[o_br]["y"])
-            dtheta = -math.atan2(ob0[1] - ca0[1], ob0[0] - ca0[0])
-        ct, st = math.cos(dtheta), math.sin(dtheta)
+            dtheta = math.radians(30.0) - math.atan2(ob0[1] - ca0[1], ob0[0] - ca0[0])
+            ct, st = math.cos(dtheta), math.sin(dtheta)
 
-        def _xf(px: float, py: float) -> Tuple[float, float]:
-            dx, dy = px - ca0[0], py - ca0[1]
-            rx = ct * dx - st * dy
-            ry = st * dx + ct * dy
-            if y_flip:
-                ry = -ry
-            return (rx, ry)
+            def _xf(px: float, py: float) -> Tuple[float, float]:
+                dx, dy = px - ca0[0], py - ca0[1]
+                rx = ct * dx - st * dy
+                ry = st * dx + ct * dy
+                if y_flip:
+                    ry = -ry
+                return (rx, ry)
 
         for nid, nd in mol_asm.nodes.items():
             nx, ny = _xf(orig_nodes[nid]["x"], orig_nodes[nid]["y"])
@@ -1021,17 +1065,23 @@ def _try_assemble_symmetric_anhydride(
         for bd, d0 in zip(mol_asm.bonds, orig_bond_disp):
             bd["display"] = _swap_stereo_disp(d0) if y_flip else d0
             if {bd["b"], bd["e"]} == {c_a, o_carb_a}:
-                bd["double_position"] = "Center" if mode == "textbook_up" else bd.get("double_position")
+                bd["double_position"] = "Center"
+            elif abs(float(bd.get("order", 1.0) or 1.0) - 2.0) < 0.2:
+                # Recompute interior DoublePosition from final post-transform coordinates
+                bd["double_position"] = None
         for hl, (hx0, hy0) in zip(mol_asm.halos, orig_halos):
             hl.cx, hl.cy = _xf(hx0, hy0)
         for ln, (lp1, lp2) in zip(mol_asm.extra_lines, orig_lines):
             ln["p1"] = _xf(lp1[0], lp1[1])
             ln["p2"] = _xf(lp2[0], lp2[1])
 
-        if mode == "textbook_up":
+        if mode == "trigonal_120":
             mol_asm.nodes[c_a]["x"], mol_asm.nodes[c_a]["y"] = 0.0, 0.0
             mol_asm.nodes[o_carb_a]["x"], mol_asm.nodes[o_carb_a]["y"] = 0.0, -bond_len
-            mol_asm.nodes[o_br]["x"], mol_asm.nodes[o_br]["y"] = bond_len, 0.0
+            mol_asm.nodes[o_br]["x"], mol_asm.nodes[o_br]["y"] = (
+                bond_len * math.cos(math.radians(30.0)),
+                bond_len * math.sin(math.radians(30.0)),
+            )
 
         for nid, nd in mol_asm.nodes.items():
             fd = nd.get("fragment_data")
@@ -1047,7 +1097,7 @@ def _try_assemble_symmetric_anhydride(
         # Evaluate steric clearance, bond crossings, and right-parenthesis clearance
         x_ca_p = float(mol_asm.nodes[c_a]["x"])
         x_obr_p = float(mol_asm.nodes[o_br]["x"])
-        x_rb_p = 0.52 * x_ca_p + 0.48 * x_obr_p
+        x_rb_p = min(0.48 * x_ca_p + 0.52 * x_obr_p, x_obr_p - 0.44 * label_size - 1.5)
         p_oc = (float(mol_asm.nodes[o_carb_a]["x"]), float(mol_asm.nodes[o_carb_a]["y"]))
         p_ob = (float(mol_asm.nodes[o_br]["x"]), float(mol_asm.nodes[o_br]["y"]))
         ra_nodes = [nid for nid in mol_asm.nodes if nid not in (c_a, o_carb_a, o_br)]
@@ -1075,8 +1125,9 @@ def _try_assemble_symmetric_anhydride(
                     cross_cnt += 1
 
         max_ra_x = max((float(mol_asm.nodes[nid]["x"]) for nid in ra_nodes), default=-bond_len)
-        # Also penalize any right-extending fragment label protruding into x_rb
+        # Also penalize any right-extending fragment/heteroatom label protruding into x_rb
         max_lbl_x = max_ra_x
+        frag_ob_clr = 3.0 * bond_len
         for nid in ra_nodes:
             nd = mol_asm.nodes[nid]
             fd = nd.get("fragment_data")
@@ -1085,16 +1136,18 @@ def _try_assemble_symmetric_anhydride(
                 tw = max(12.0, len(fd["label"]) * 0.62 * label_size)
                 rx_e = tl["x"] if tl["justification"] == "Right" else (tl["x"] + tw)
                 max_lbl_x = max(max_lbl_x, rx_e)
+                frag_ob_clr = min(frag_ob_clr, _dist_pt((float(nd["x"]), float(nd["y"])), p_ob))
 
         ok_pose = (
             cross_cnt == 0
             and min_clr >= 0.72 * bond_len
-            and max_ra_x < x_rb_p - 4.0
+            and max_ra_x < x_rb_p - 3.0
             and max_lbl_x < x_rb_p - 1.5
         )
-        # Prefer textbook_up pose with C=O UP (y < y_ca), max clearance from O_carb/O_br, and bulky labels below C=O
+        # Prefer trigonal_120 pose with C=O UP (y < y_ca), max clearance from O_carb/O_br,
+        # and bulky superatom labels (e.g. NO2 on MNBA) kept UP/LEFT away from the right parenthesis & O_br!
         carb_up_bonus = 20.0 if p_oc[1] < float(mol_asm.nodes[c_a]["y"]) - 5.0 else 0.0
-        mode_bonus = 50.0 if mode == "textbook_up" else 0.0
+        mode_bonus = 60.0 if mode == "trigonal_120" else 0.0
         frag_oc_clr = min(
             (
                 _dist_pt((float(mol_asm.nodes[nid]["x"]), float(mol_asm.nodes[nid]["y"])), p_oc)
@@ -1103,12 +1156,20 @@ def _try_assemble_symmetric_anhydride(
             ),
             default=2.0 * bond_len,
         )
-        score = mode_bonus + carb_up_bonus + min(min_clr, 2.0 * bond_len) + 0.5 * min(frag_oc_clr, 3.0 * bond_len) - 200.0 * cross_cnt - max(0.0, max_lbl_x - (x_rb_p - 2.0)) * 20.0
+        score = (
+            mode_bonus
+            + carb_up_bonus
+            + min(min_clr, 2.0 * bond_len)
+            + 0.4 * min(frag_oc_clr, 3.0 * bond_len)
+            + 0.8 * min(frag_ob_clr, 3.5 * bond_len)
+            - 200.0 * cross_cnt
+            - max(0.0, max_lbl_x - (x_rb_p - 2.0)) * 25.0
+        )
         return ok_pose, score
 
-    best_cfg: Tuple[str, bool] = ("textbook_up", False)
+    best_cfg: Tuple[str, bool] = ("trigonal_120", False)
     best_key = (-1, -1e9)
-    for mode_c in ("textbook_up", "rigid_rot"):
+    for mode_c in ("trigonal_120", "rigid_rot"):
         for yf_c in (False, True):
             ok_c, sc_c = _apply_pose(mode_c, yf_c)
             key_c = (1 if ok_c else 0, sc_c)
@@ -1160,28 +1221,29 @@ def _try_assemble_symmetric_anhydride(
     x_ca = float(mol_asm.nodes[c_a]["x"])
     y_ca = float(mol_asm.nodes[c_a]["y"])
     x_obr = float(mol_asm.nodes[o_br]["x"])
+    y_obr = float(mol_asm.nodes[o_br]["y"])
 
     min_x_left = min(left_xs) if left_xs else (x_ca - bond_len)
     min_y_left = min(left_ys) if left_ys else (y_ca - bond_len)
     max_y_left = max(left_ys) if left_ys else (y_ca + bond_len)
 
     x_lb = min_x_left - 5.0
-    x_rb = min(0.52 * x_ca + 0.48 * x_obr, x_obr - 0.44 * label_size - 2.0)
-    y_top = min(min_y_left - 5.0, y_ca - 22.0)
-    y_bot = max(max_y_left + 5.0, y_ca + 22.0)
+    x_rb = min(0.48 * x_ca + 0.52 * x_obr, x_obr - 0.44 * label_size - 1.5)
+    y_top = min(min_y_left - 5.5, y_ca - 0.85 * bond_len)
+    y_bot = max(max_y_left + 5.5, y_obr + 0.55 * bond_len)
 
     sub_size = round(0.78 * label_size, 1)
-    x_sub = x_rb + 3.5
-    y_sub = y_bot + 3.5
+    x_sub = x_rb + 3.2
+    y_sub = y_bot + 3.2
     sp_sub = parse_rich_text("2", default_size=sub_size, style=style)
     for _ in range(12):
         r_sub = estimate_spans_bbox(sp_sub, x_sub, y_sub, "Left", sub_size)
         min_sub_clr = min((_rects_clearance(r_sub, nr) for nr in all_node_label_rects), default=20.0)
-        bond_gap = r_sub[1] - (y_ca + 1.5)
+        bond_gap = r_sub[1] - (max(y_ca, y_obr) + 2.0)
         if min_sub_clr >= 2.5 and bond_gap >= 2.5:
             break
         y_bot += 4.0
-        y_sub = y_bot + 3.5
+        y_sub = y_bot + 3.2
 
     base_mol_col = int(mol_asm.nodes[c_a].get("color_idx", 3))
     mol_asm.graphics.extend([
@@ -2042,8 +2104,7 @@ def _assemble_core(
             bond_len,
         )
 
-    mol_col_spec = intent.orientations.get("__molecule__", {}).get("color")
-    base_mol_col = _resolve_color_idx(mol_col_spec, style, default=3) if mol_col_spec else 3
+    base_mol_col = _resolve_molecule_tint_idx(intent, style)
 
     extra_h_counts: Dict[str, int] = {}
     for _h_id, _h_info in extra_display_h.items():

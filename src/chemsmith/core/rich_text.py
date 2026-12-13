@@ -352,10 +352,9 @@ def estimate_spans_width_height(spans: List[Dict[str, Any]], default_size: float
     if not spans:
         return (0.0, 0.0)
     lines_w: List[float] = [0.0]
-    max_sz = default_size
+    max_sz = max((float(sp.get("size", default_size)) for sp in spans), default=default_size)
     for sp in spans:
         sz = float(sp.get("size", default_size))
-        max_sz = max(max_sz, sz)
         fc = int(sp.get("face", 0))
         scale = 0.68 if (fc & 96) else 1.0
         parts = str(sp.get("text", "")).split("\n")

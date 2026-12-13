@@ -13,6 +13,8 @@ from .pipeline import draw_from_ir, ir_from_dict
 
 _INTENT_KEYS = (
     "style_pack",
+    "style_role",
+    "color",
     "abbreviate",
     "balls",
     "orientations",
@@ -20,6 +22,7 @@ _INTENT_KEYS = (
     "highlights",
     "annotations",
     "face_toward",
+    "align_core",
     "scene",
 )
 
@@ -48,6 +51,13 @@ _ITEM_ALLOWED_KEYS = frozenset({
     "title",
     "subtitle",
     "yield",
+    "style_role",
+    "color",
+    "intent",
+    "display_intent",
+    "panel_label",
+    "label",
+    "max_box_width_bl",
 })
 
 
@@ -117,8 +127,10 @@ def normalize_item_captions(
     sc = dict(scene_dict or {})
     item_titles: List[str] = []
     item_subtitles: List[str] = []
+    item_pmis: List[Dict[str, Any]] = []
     has_it = False
     has_is = False
+    has_pmi = False
     for idx, it in enumerate(raw_items):
         if isinstance(it, dict):
             reject_unknown_keys(it, _ITEM_ALLOWED_KEYS, f"items[{idx}]")
@@ -139,9 +151,36 @@ def normalize_item_captions(
                 has_is = True
             item_titles.append(str(t) if t is not None else "")
             item_subtitles.append(s_val)
+            pmi_d: Dict[str, Any] = {}
+            for nested_ik in ("intent", "display_intent"):
+                nested_val = it.get(nested_ik)
+                if nested_val is not None:
+                    if not isinstance(nested_val, dict):
+                        raise ValueError(f"Field 'items[{idx}].{nested_ik}' must be a dict.")
+                    pmi_d.update(nested_val)
+            if it.get("style_role") is not None and "style_role" not in pmi_d:
+                pmi_d["style_role"] = it["style_role"]
+            if it.get("color") is not None and "color" not in pmi_d:
+                pmi_d["color"] = it["color"]
+            if pmi_d:
+                has_pmi = True
+            item_pmis.append(pmi_d)
         else:
             item_titles.append("")
             item_subtitles.append("")
+            item_pmis.append({})
+
+    if has_pmi:
+        existing_pmi = list(sc.get("per_molecule_intents") or [])
+        merged_pmi: List[Dict[str, Any]] = []
+        for idx_p in range(len(item_pmis)):
+            base_p = dict(item_pmis[idx_p])
+            if idx_p < len(existing_pmi) and isinstance(existing_pmi[idx_p], dict):
+                base_p.update(existing_pmi[idx_p])
+            merged_pmi.append(base_p)
+        if len(existing_pmi) > len(merged_pmi):
+            merged_pmi.extend(existing_pmi[len(merged_pmi):])
+        sc["per_molecule_intents"] = merged_pmi
 
     if has_it:
         existing = list(sc.get("titles") or [])

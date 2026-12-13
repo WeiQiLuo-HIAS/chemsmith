@@ -47,6 +47,7 @@ from .scene_primitives import (
     scene_bbox as _scene_bbox,
     translate_scene as _translate_scene,
     wrap_card_around_scene as _wrap_card_around_scene,
+    wrap_rich_text as _wrap_rich_text,
 )
 
 
@@ -179,15 +180,41 @@ def _mol_primary_sugar_ring_atoms(
     return rings[0][1]
 
 
+def _mol_sugar_ring_center_xy(
+    mol: AssembledMolecule,
+    *,
+    scaffold_registry: Any = None,
+) -> Optional[Tuple[float, float]]:
+    """Return (cx, cy) of sugar ring(s): exact center for 1 ring, combined multi-ring centroid for >=2 rings."""
+    nodes = mol.nodes
+    if not nodes:
+        return None
+    reg = scaffold_registry if scaffold_registry is not None else default_scaffold_registry()
+    rings = _mol_sugar_rings(mol, scaffold_registry=reg)
+    if not rings:
+        return None
+    if len(rings) == 1:
+        rids = rings[0][1]
+        n_r = float(len(rids))
+        return (
+            sum(float(nodes[a]["x"]) for a in rids) / n_r,
+            sum(float(nodes[a]["y"]) for a in rids) / n_r,
+        )
+    cxs = [sum(float(nodes[a]["x"]) for a in rids) / float(len(rids)) for _, rids in rings]
+    cys = [sum(float(nodes[a]["y"]) for a in rids) / float(len(rids)) for _, rids in rings]
+    n_rings = float(len(rings))
+    return (sum(cxs) / n_rings, sum(cys) / n_rings)
+
+
 def _mol_ring_center_y(mol: AssembledMolecule, *, scaffold_registry: Any = None) -> float:
-    """Compute vertical center of the molecule's primary sugar/scaffold ring (fallback to 6/5-ring or bbox center)."""
+    """Compute vertical center of the molecule's sugar ring(s) (combined centroid if >=2 rings; fallback to scaffold/6/5-ring or bbox center)."""
     nodes = mol.nodes
     if not nodes:
         return 0.0
     reg = scaffold_registry if scaffold_registry is not None else default_scaffold_registry()
-    sugar_atoms = _mol_primary_sugar_ring_atoms(mol, scaffold_registry=reg)
-    if sugar_atoms:
-        return sum(float(nodes[a]["y"]) for a in sugar_atoms) / float(len(sugar_atoms))
+    sugar_xy = _mol_sugar_ring_center_xy(mol, scaffold_registry=reg)
+    if sugar_xy is not None:
+        return sugar_xy[1]
 
     if mol.ir is not None:
         for _, sm in reg.match_all(mol.ir):
@@ -336,23 +363,84 @@ def _slice_orientations_for_subset(
     return sliced, g_fur, g_pyr
 
 
+def _extract_item_style_overrides(item: Any, *, allow_direct_color: bool = True) -> Dict[str, Any]:
+    """Extract DisplayIntent style_role/color/intent overrides from an item or block dict."""
+    if not isinstance(item, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for nested_k in ("intent", "display_intent"):
+        sub = item.get(nested_k)
+        if isinstance(sub, dict):
+            out.update(sub)
+    if item.get("style_role") is not None and "style_role" not in out:
+        out["style_role"] = item["style_role"]
+    if allow_direct_color and item.get("color") is not None and "color" not in out:
+        out["color"] = item["color"]
+    return out
+
+
+def _build_display_intent(
+    *,
+    style_pack: str,
+    abbreviate: Dict[str, Any],
+    balls: List[Dict[str, Any]],
+    orientations: Dict[str, Any],
+    layout_policy: Optional[str],
+    highlights: List[Dict[str, Any]],
+    annotations: List[Dict[str, Any]],
+    face_toward: List[Dict[str, Any]],
+    align_core: Optional[bool],
+    scene: Dict[str, Any],
+    style_role: Optional[str] = None,
+    color: Optional[Any] = None,
+) -> DisplayIntent:
+    kwargs: Dict[str, Any] = {
+        "style_pack": style_pack,
+        "abbreviate": abbreviate,
+        "balls": balls,
+        "orientations": orientations,
+        "layout_policy": layout_policy,
+        "highlights": highlights,
+        "annotations": annotations,
+        "face_toward": face_toward,
+        "align_core": align_core,
+        "scene": scene,
+    }
+    dc_fields = getattr(DisplayIntent, "__dataclass_fields__", {})
+    if "style_role" in dc_fields:
+        kwargs["style_role"] = style_role
+    if "color" in dc_fields:
+        kwargs["color"] = color
+    di = DisplayIntent(**kwargs)
+    if "style_role" not in dc_fields and style_role is not None:
+        setattr(di, "style_role", style_role)
+    if "color" not in dc_fields and color is not None:
+        setattr(di, "color", color)
+    return di
+
+
 def _sub_intent(
     parent: DisplayIntent,
     override: Dict[str, Any],
     scene_dict: Dict[str, Any],
     per_mol_balls: Optional[List[Dict[str, Any]]] = None,
 ) -> DisplayIntent:
-    return DisplayIntent(
+    eff_orients = _merge_orientations(parent.orientations, override.get("orientations", {}))
+    eff_style_role = override.get("style_role", getattr(parent, "style_role", None))
+    eff_color = override.get("color", getattr(parent, "color", None))
+    return _build_display_intent(
         style_pack=str(override.get("style_pack", parent.style_pack)),
         abbreviate={**parent.abbreviate, **override.get("abbreviate", {})},
         balls=list(override.get("balls", per_mol_balls if per_mol_balls is not None else parent.balls)),
-        orientations=_merge_orientations(parent.orientations, override.get("orientations", {})),
+        orientations=eff_orients,
         layout_policy=override.get("layout_policy", parent.layout_policy),
         highlights=list(parent.highlights) + list(override.get("highlights", [])),
         annotations=list(override.get("annotations", [])),
         face_toward=list(override.get("face_toward", parent.face_toward)),
         align_core=override.get("align_core", parent.align_core),
         scene=scene_dict,
+        style_role=eff_style_role,
+        color=eff_color,
     )
 
 
@@ -540,8 +628,15 @@ def _layout_reaction_row(
         align_mode = "bbox_center"
 
     def _item_align_cy(mi_r: int, mol_asm: AssembledMolecule) -> float:
+        rings_i = sugar_rings_by_mol.get(mi_r) or []
         sr_atoms = sugar_atoms_by_mol.get(mi_r)
         if align_mode in ("sugar_center", "ring_center"):
+            if len(rings_i) >= 2:
+                cys_i = [
+                    sum(float(mol_asm.nodes[a]["y"]) for a in rids) / float(len(rids))
+                    for _, rids in rings_i
+                ]
+                return sum(cys_i) / float(len(cys_i))
             if sr_atoms:
                 return sum(float(mol_asm.nodes[a]["y"]) for a in sr_atoms) / float(len(sr_atoms))
             if align_mode == "sugar_center" or has_shared_sugar:
@@ -1174,7 +1269,7 @@ def _assemble_nested_mol_list(
     pmis = list(per_mol_intents or [])
     for idx, sp in enumerate(raw_specs):
         ir_i = _resolve_scope_item_ir(sp, prefix=f"{prefix}{idx + 1}_")
-        mi = DisplayIntent(
+        mi = _build_display_intent(
             style_pack=intent.style_pack,
             abbreviate=intent.abbreviate,
             balls=[],
@@ -1185,9 +1280,17 @@ def _assemble_nested_mol_list(
             face_toward=[],
             align_core=intent.align_core,
             scene=intent.scene,
+            style_role=getattr(intent, "style_role", None),
+            color=getattr(intent, "color", None),
         )
+        item_ov = _extract_item_style_overrides(sp)
+        if item_ov:
+            mi = _sub_intent(mi, item_ov, intent.scene)
         if idx < len(pmis) and isinstance(pmis[idx], dict) and pmis[idx]:
             mi = _sub_intent(mi, pmis[idx], intent.scene)
+        eff_col = getattr(mi, "color", None)
+        if eff_col is not None and "color" not in mi.orientations.get("__molecule__", {}):
+            mi.orientations = _merge_orientations(mi.orientations, {"__molecule__": {"color": eff_col}})
         irs_out.append(ir_i)
         asms_out.append(assemble_molecule(ir_i, intent=mi, style_override=style, bundle=bundle))
     return irs_out, asms_out
@@ -1922,8 +2025,10 @@ def _layout_minimal_scope_grid(
     footnote = scene_spec.get("footnote")
     if footnote:
         fn_sz = max(10.0, cap_sz - 1.5)
+        fn_max_w = max(80.0, (x_right - x_left) - 8.0)
+        fn_wrapped = _wrap_rich_text(str(footnote), fn_max_w, size=fn_sz, face=0, style=style)
         captions.append({
-            "text": str(footnote),
+            "text": fn_wrapped,
             "x": x_left + 4.0,
             "y": cur_y + 1.25 * fn_sz,
             "justification": "Left",
@@ -1939,6 +2044,418 @@ def _layout_minimal_scope_grid(
         frames=frames,
         dividers=dividers,
     )
+
+
+_V040_SCENE_EXTRA_KEYS = frozenset({
+    "center_last_row",
+    "rx_bl",
+    "ry_bl",
+    "elliptical",
+    "max_box_width_bl",
+    "panel_label",
+    "label",
+    "style_role",
+})
+_V040_BLOCK_EXTRA_KEYS = frozenset({
+    "style_role",
+    "color",
+    "intent",
+    "display_intent",
+    "panel_label",
+    "label",
+    "title",
+})
+_PANEL_LABEL_RE = re.compile(r"^\s*(?:\*\*|\*)?\s*(?:\([a-zA-Z0-9]+\)|[a-zA-Z]\))\s*")
+
+
+def _strip_v040_scene_extras(raw: Any) -> Tuple[Any, Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return raw, {}
+    clean = dict(raw)
+    saved: Dict[str, Any] = {}
+    for k in _V040_SCENE_EXTRA_KEYS:
+        if k in clean:
+            val = clean.pop(k)
+            if k in ("center_last_row", "elliptical") and val is not None and not isinstance(val, bool):
+                raise ValueError(f"Field 'scene.{k}' must be a bool.")
+            saved[k] = val
+    for lk in ("blocks", "children"):
+        if isinstance(clean.get(lk), list):
+            new_list: List[Any] = []
+            saved_list: List[Dict[str, Any]] = []
+            for blk in clean[lk]:
+                if not isinstance(blk, dict):
+                    new_list.append(blk)
+                    saved_list.append({})
+                    continue
+                bc = dict(blk)
+                bsav: Dict[str, Any] = {}
+                for bk in _V040_BLOCK_EXTRA_KEYS:
+                    if bk in bc:
+                        bsav[bk] = bc.pop(bk)
+                if "children" in bc and "scene" not in bc:
+                    bc, sc_sav = _strip_v040_scene_extras(bc)
+                    if sc_sav:
+                        bsav["__self_scene__"] = sc_sav
+                elif isinstance(bc.get("scene"), dict):
+                    bc["scene"], sc_sav = _strip_v040_scene_extras(bc["scene"])
+                    if sc_sav:
+                        bsav["__sub_scene__"] = sc_sav
+                new_list.append(bc)
+                saved_list.append(bsav)
+            clean[lk] = new_list
+            if any(saved_list):
+                saved[f"__list_{lk}__"] = saved_list
+    return clean, saved
+
+
+def _restore_v040_scene_extras(norm: Dict[str, Any], saved: Dict[str, Any]) -> Dict[str, Any]:
+    if not saved:
+        return norm
+    out = dict(norm)
+    for k, v in saved.items():
+        if k.startswith("__list_") and k.endswith("__"):
+            lk = k[7:-2]
+            if isinstance(out.get(lk), list):
+                restored_list: List[Any] = []
+                for blk, bsav in zip(out[lk], v):
+                    if isinstance(blk, dict) and bsav:
+                        b2 = dict(blk)
+                        for bk, bv in bsav.items():
+                            if bk == "__self_scene__":
+                                b2 = _restore_v040_scene_extras(b2, bv)
+                            elif bk == "__sub_scene__" and isinstance(b2.get("scene"), dict):
+                                b2["scene"] = _restore_v040_scene_extras(b2["scene"], bv)
+                            else:
+                                b2[bk] = bv
+                        restored_list.append(b2)
+                    else:
+                        restored_list.append(blk)
+                out[lk] = restored_list
+        else:
+            out[k] = v
+    return out
+
+
+def _normalize_scene_with_v040_keys(raw_scene: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    clean, saved = _strip_v040_scene_extras(raw_scene)
+    norm = normalize_and_validate_scene(clean)
+    return _restore_v040_scene_extras(norm, saved)
+
+
+def _box_body_bbox(
+    bx: Box,
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+) -> Tuple[float, float, float, float]:
+    """Bounding box of a Box excluding single-molecule title/subtitle captions (covering visual atom labels)."""
+    sc = bx.scene
+    xs: List[float] = []
+    ys: List[float] = []
+    for m in sc.molecules:
+        b = m.bbox(pad=0.35 * bond_len)
+        vb = _mol_visual_bbox(m, 0.35 * bond_len, label_size)
+        xs.extend([min(b[0], vb[0]), max(b[2], vb[2])])
+        ys.extend([min(b[1], vb[1]), max(b[3], vb[3])])
+    for arr in sc.arrows:
+        xs.extend([arr["tail"][0], arr["head"][0]])
+        ys.extend([arr["tail"][1], arr["head"][1]])
+    for fr in sc.frames:
+        xs.extend([fr["x0"], fr["x1"]])
+        ys.extend([fr["y0"], fr["y1"]])
+    for dv in sc.dividers:
+        xs.extend([dv["p1"][0], dv["p2"][0]])
+        ys.extend([dv["p1"][1], dv["p2"][1]])
+    for gr in getattr(sc, "graphics", []):
+        if "center" in gr:
+            xs.append(gr["center"][0])
+            ys.append(gr["center"][1])
+        if "tip" in gr:
+            xs.append(gr["tip"][0])
+            ys.append(gr["tip"][1])
+        if "p1" in gr and "p2" in gr:
+            xs.extend([gr["p1"][0], gr["p2"][0]])
+            ys.extend([gr["p1"][1], gr["p2"][1]])
+    for cap in sc.captions:
+        if cap.get("_caption_role") in ("mol_title", "mol_subtitle"):
+            continue
+        sz = float(cap.get("size", label_size))
+        fc = int(cap.get("face", 0))
+        cidx = int(cap.get("color_idx", 3))
+        spans = parse_rich_text(cap["text"], default_color_idx=cidx, default_size=sz, default_face=fc, style=style)
+        from ..core.rich_text import estimate_spans_bbox
+        cb = estimate_spans_bbox(spans, cap["x"], cap["y"], cap.get("justification", "Center"), sz)
+        xs.extend([cb[0], cb[2]])
+        ys.extend([cb[1], cb[3]])
+    if not xs:
+        return bx.full_bbox(pad=0.0)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _measure_box_cell(
+    bx: Box,
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+    scaffold_registry: Any,
+) -> Dict[str, Any]:
+    body_b = _box_body_bbox(bx, style, bond_len, label_size)
+    t_caps = [c for c in bx.scene.captions if c.get("_caption_role") == "mol_title"]
+    s_caps = [c for c in bx.scene.captions if c.get("_caption_role") == "mol_subtitle"]
+    t_w, t_h = 0.0, 0.0
+    for tc in t_caps:
+        sz = float(tc.get("size", label_size))
+        sp = parse_rich_text(tc["text"], default_size=sz, default_face=int(tc.get("face", 1)), style=style)
+        w, h = estimate_spans_width_height(sp, default_size=sz)
+        t_w = max(t_w, w)
+        t_h = max(t_h, h)
+    s_w, s_h = 0.0, 0.0
+    for sc_c in s_caps:
+        sz = float(sc_c.get("size", label_size))
+        sp = parse_rich_text(sc_c["text"], default_size=sz, default_face=int(sc_c.get("face", 0)), style=style)
+        w, h = estimate_spans_width_height(sp, default_size=sz)
+        s_w = max(s_w, w)
+        s_h = max(s_h, h)
+
+    body_cx = 0.5 * (body_b[0] + body_b[2])
+    cap_half_w = 0.5 * max(t_w, s_w)
+    full_x0 = min(body_b[0], body_cx - cap_half_w)
+    full_x1 = max(body_b[2], body_cx + cap_half_w)
+    sugar_xy = (
+        _mol_sugar_ring_center_xy(bx.scene.molecules[0], scaffold_registry=scaffold_registry)
+        if len(bx.scene.molecules) == 1
+        else None
+    )
+    return {
+        "box": bx,
+        "body_b": body_b,
+        "full_x0": full_x0,
+        "full_x1": full_x1,
+        "t_caps": t_caps,
+        "s_caps": s_caps,
+        "t_w": t_w,
+        "t_h": t_h,
+        "s_w": s_w,
+        "s_h": s_h,
+        "sugar_xy": sugar_xy,
+    }
+
+
+def _unify_row_captions_in_cells(
+    cells: Sequence[Dict[str, Any]],
+    *,
+    label_size: float,
+    row_mol_bottom: float,
+    max_y_clamp: Optional[float] = None,
+) -> None:
+    """Snap all mol_title and mol_subtitle captions in one horizontal row onto exact shared baselines."""
+    row_has_t = any(bool(c["t_caps"]) for c in cells)
+    row_has_s = any(bool(c["s_caps"]) for c in cells)
+    if not (row_has_t or row_has_s):
+        return
+    row_max_th = max((c["t_h"] for c in cells if c["t_caps"]), default=0.0)
+    row_max_sh = max((c["s_h"] for c in cells if c["s_caps"]), default=0.0)
+    y_title = row_mol_bottom + 1.10 * label_size
+    y_sub = (y_title + row_max_th + 0.35 * label_size) if row_has_t else y_title
+    if max_y_clamp is not None:
+        bot_need = (y_sub - 0.72 * label_size + row_max_sh) if row_has_s else (y_title - 0.72 * label_size + row_max_th)
+        if bot_need > max_y_clamp:
+            shift_up = bot_need - max_y_clamp
+            y_title -= shift_up
+            y_sub -= shift_up
+    for c in cells:
+        for tc in c["t_caps"]:
+            tc["y"] = y_title
+        for sc_c in c["s_caps"]:
+            sc_c["y"] = y_sub
+
+
+def _layout_unframed_row(
+    boxes: Sequence[Box],
+    *,
+    gap: float,
+    align: str,
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+    scaffold_registry: Any,
+) -> List[Tuple[float, float, float, float]]:
+    """Lay out card-less row with sugar-ring vertical alignment and shared horizontal title/subtitle baselines."""
+    cells = [_measure_box_cell(bx, style, bond_len, label_size, scaffold_registry) for bx in boxes]
+    al = (align or "center").lower()
+    sugar_cnt = sum(1 for c in cells if c["sugar_xy"] is not None)
+    use_sugar_y = (sugar_cnt >= 2) and (al in ("center", "sugar_center", "ring_center"))
+
+    cur_x = 0.0
+    row_mol_bottom: Optional[float] = None
+    for c in cells:
+        bb = c["body_b"]
+        if al == "top":
+            ref_y = bb[1]
+        elif al == "bottom":
+            ref_y = bb[3]
+        elif use_sugar_y and c["sugar_xy"] is not None:
+            ref_y = c["sugar_xy"][1]
+        else:
+            ref_y = 0.5 * (bb[1] + bb[3])
+        dx = cur_x - c["full_x0"]
+        dy = -ref_y
+        c["box"].translate(dx, dy)
+        mol_bot = bb[3] + dy
+        row_mol_bottom = mol_bot if row_mol_bottom is None else max(row_mol_bottom, mol_bot)
+        cur_x += (c["full_x1"] - c["full_x0"]) + gap
+
+    if row_mol_bottom is not None:
+        _unify_row_captions_in_cells(cells, label_size=label_size, row_mol_bottom=row_mol_bottom)
+
+    return [bx.full_bbox(pad=0.0) for bx in boxes]
+
+
+def _layout_unframed_grid(
+    boxes: Sequence[Box],
+    *,
+    cols: int,
+    col_gap: float,
+    row_gap: float,
+    equal_size: Any,
+    center_last_row: bool,
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+    scaffold_registry: Any,
+) -> List[Tuple[float, float, float, float]]:
+    """Lay out card-less molecule grid with row sugar ring_center_y, col ring_center_x, shared title baselines, and center_last_row."""
+    n = len(boxes)
+    if n == 0:
+        return []
+    n_cols = max(1, int(cols))
+    n_rows = math.ceil(n / float(n_cols))
+    rows_idx = [list(range(r * n_cols, min(n, (r + 1) * n_cols))) for r in range(n_rows)]
+    last_row_partial = (n_rows >= 2) and (len(rows_idx[-1]) < n_cols)
+    do_center_last = bool(center_last_row) and last_row_partial
+
+    cells = [_measure_box_cell(bx, style, bond_len, label_size, scaffold_registry) for bx in boxes]
+
+    # Compute column widths and shared sugar ring x-axes BEFORE placing columns
+    # so wide right-hand substituents (e.g. TCAI/PTFAI) never shift a column's sugar rings or collide with neighbors.
+    col_rows = list(range(n_rows - 1)) if do_center_last else list(range(n_rows))
+    col_ws: List[float] = []
+    col_ring_off: List[float] = []
+    for c_i in range(n_cols):
+        c_idxs = [rows_idx[r][c_i] for r in col_rows if c_i < len(rows_idx[r])]
+        sugar_idxs = [i for i in c_idxs if cells[i]["sugar_xy"] is not None]
+        nonsugar_idxs = [i for i in c_idxs if cells[i]["sugar_xy"] is None]
+        if sugar_idxs:
+            left_ext = max(cells[i]["sugar_xy"][0] - cells[i]["full_x0"] for i in sugar_idxs)
+            right_ext = max(cells[i]["full_x1"] - cells[i]["sugar_xy"][0] for i in sugar_idxs)
+            sugar_span = left_ext + right_ext
+            ns_max_w = max((cells[i]["full_x1"] - cells[i]["full_x0"] for i in nonsugar_idxs), default=0.0)
+            cw = max(sugar_span, ns_max_w)
+            col_ws.append(cw)
+            col_ring_off.append(left_ext + 0.5 * (cw - sugar_span))
+        else:
+            cw = max((cells[i]["full_x1"] - cells[i]["full_x0"] for i in c_idxs), default=0.0)
+            col_ws.append(cw)
+            col_ring_off.append(0.5 * cw)
+
+    eq_force = (equal_size is True)
+    if eq_force and col_ws:
+        max_cw = max(col_ws)
+        for c_i in range(n_cols):
+            col_ring_off[c_i] += 0.5 * (max_cw - col_ws[c_i])
+            col_ws[c_i] = max_cw
+
+    col_x0s: List[float] = [0.0]
+    for c_i in range(n_cols - 1):
+        col_x0s.append(col_x0s[-1] + col_ws[c_i] + col_gap)
+    grid_x1 = (col_x0s[-1] + col_ws[-1]) if col_ws else 0.0
+    grid_cx = 0.5 * grid_x1
+
+    cur_y = 0.0
+    out_bboxes: List[Tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * n
+
+    for r_i, idxs in enumerate(rows_idx):
+        row_cells = [cells[i] for i in idxs]
+        sugar_in_row = [i for i in idxs if cells[i]["sugar_xy"] is not None]
+        use_sugar_y = len(sugar_in_row) >= 2
+
+        ref_ys: Dict[int, float] = {}
+        up_exts: List[float] = []
+        dn_exts: List[float] = []
+        for i in idxs:
+            bb = cells[i]["body_b"]
+            ry = cells[i]["sugar_xy"][1] if (use_sugar_y and cells[i]["sugar_xy"] is not None) else 0.5 * (bb[1] + bb[3])
+            ref_ys[i] = ry
+            up_exts.append(ry - bb[1])
+            dn_exts.append(bb[3] - ry)
+
+        row_up = max(up_exts, default=0.0)
+        row_dn = max(dn_exts, default=0.0)
+        row_cy = cur_y + row_up
+        row_mol_bottom = row_cy + row_dn
+
+        is_centered_last = do_center_last and (r_i == n_rows - 1)
+        if is_centered_last:
+            row_item_ws = [
+                max(col_ws) if eq_force else (cells[i]["full_x1"] - cells[i]["full_x0"])
+                for i in idxs
+            ]
+            last_total_w = sum(row_item_ws) + max(0, len(idxs) - 1) * col_gap
+            slot_x = grid_cx - 0.5 * last_total_w
+            for i, sw in zip(idxs, row_item_ws):
+                c = cells[i]
+                cell_w = c["full_x1"] - c["full_x0"]
+                dx = (slot_x + 0.5 * (sw - cell_w)) - c["full_x0"]
+                dy = row_cy - ref_ys[i]
+                c["box"].translate(dx, dy)
+                slot_x += sw + col_gap
+        else:
+            for c_pos, i in enumerate(idxs):
+                c = cells[i]
+                if c["sugar_xy"] is not None:
+                    dx = (col_x0s[c_pos] + col_ring_off[c_pos]) - c["sugar_xy"][0]
+                else:
+                    dx = (col_x0s[c_pos] + 0.5 * col_ws[c_pos]) - 0.5 * (c["full_x0"] + c["full_x1"])
+                dy = row_cy - ref_ys[i]
+                c["box"].translate(dx, dy)
+
+        _unify_row_captions_in_cells(row_cells, label_size=label_size, row_mol_bottom=row_mol_bottom)
+
+        row_bot = row_mol_bottom
+        for i in idxs:
+            fb = boxes[i].full_bbox(pad=0.0)
+            out_bboxes[i] = fb
+            row_bot = max(row_bot, fb[3])
+        cur_y = row_bot + row_gap
+
+    return out_bboxes
+
+
+def _child_has_panel_label(blk: Dict[str, Any], bx: Box) -> bool:
+    """Return True if a vertical composite child carries a panel label/title such as (a), (b), label, title, or panel_label."""
+    for k in ("panel_label", "label", "title"):
+        if blk.get(k):
+            return True
+    card = blk.get("card")
+    if isinstance(card, dict) and (card.get("header") or card.get("capsule_title")):
+        return True
+    sc_blk = _subblock_scene_dict(blk)
+    if isinstance(sc_blk, dict):
+        for k in ("panel_label", "label", "title", "banner_title", "top_banner", "slide_header"):
+            if sc_blk.get(k):
+                return True
+        for t in (sc_blk.get("titles") or ()):
+            if t and _PANEL_LABEL_RE.match(str(t)):
+                return True
+        for it in (sc_blk.get("items") or ()):
+            if isinstance(it, dict) and it.get("text") and _PANEL_LABEL_RE.match(str(it["text"])):
+                return True
+    for cap in bx.scene.captions:
+        txt = str(cap.get("text", ""))
+        if txt and _PANEL_LABEL_RE.match(txt):
+            return True
+    return False
 
 
 def assemble_scene(
@@ -1966,7 +2483,7 @@ def _assemble_scene_impl(
     bond_len = float(style["bond_length"])
     label_size = float(style["label_size"])
 
-    scene_spec = normalize_and_validate_scene(intent.scene)
+    scene_spec = _normalize_scene_with_v040_keys(intent.scene)
     if "kind" not in scene_spec and ("children" in scene_spec or "blocks" in scene_spec or "layout" in scene_spec):
         scene_spec["kind"] = "composite"
     kind = str(scene_spec.get("kind", "single")).lower()
@@ -2027,17 +2544,20 @@ def _assemble_scene_impl(
                 if ann not in sub_anns:
                     sub_anns.append(dict(ann))
 
-        b_in = DisplayIntent(
-            style_pack=intent.style_pack,
-            abbreviate=intent.abbreviate,
-            balls=list(bdict.get("balls", intent.balls if not s_pmis else [])),
-            orientations=sub_orients,
-            layout_policy=intent.layout_policy,
-            highlights=list(intent.highlights) + list(bdict.get("highlights", [])),
+        blk_ov = _extract_item_style_overrides(bdict, allow_direct_color=not is_text_blk)
+        b_in = _build_display_intent(
+            style_pack=str(blk_ov.get("style_pack", intent.style_pack)),
+            abbreviate={**intent.abbreviate, **blk_ov.get("abbreviate", {})},
+            balls=list(bdict.get("balls", blk_ov.get("balls", intent.balls if not s_pmis else []))),
+            orientations=_merge_orientations(sub_orients, blk_ov.get("orientations", {})),
+            layout_policy=blk_ov.get("layout_policy", intent.layout_policy),
+            highlights=list(intent.highlights) + list(bdict.get("highlights", [])) + list(blk_ov.get("highlights", [])),
             annotations=sub_anns,
-            face_toward=list(bdict.get("face_toward", intent.face_toward)),
-            align_core=intent.align_core,
+            face_toward=list(bdict.get("face_toward", blk_ov.get("face_toward", intent.face_toward))),
+            align_core=blk_ov.get("align_core", intent.align_core),
             scene=s_sc,
+            style_role=blk_ov.get("style_role", getattr(intent, "style_role", None)),
+            color=blk_ov.get("color", getattr(intent, "color", None)),
         )
         sc_res = _assemble_scene_impl(
             s_irs,
@@ -2054,6 +2574,8 @@ def _assemble_scene_impl(
         sc.meta["has_slide_frame"] = bool(scene_spec.get("slide_frame"))
         if flatten_affiliated:
             _flatten_affiliated_molecules(sc)
+            for cap in sc.captions:
+                cap.pop("_caption_role", None)
         return sc
 
     if kind == "text_card":
@@ -2230,17 +2752,38 @@ def _assemble_scene_impl(
                 raise ValueError(f"Scene kind '{kind}' requires non-empty 'items' or 'children'/'blocks'.")
             titles = list(scene_spec.get("titles", []))
             subtitles = list(scene_spec.get("subtitles", []))
-            blocks = [
-                {
-                    "mol_indices": [i],
-                    "scene": {
-                        "kind": "single",
-                        "titles": [titles[i]] if i < len(titles) and titles[i] else [],
-                        "subtitles": [subtitles[i]] if i < len(subtitles) and subtitles[i] else [],
-                    },
-                }
-                for i in range(len(irs))
-            ]
+            raw_items_blk = list(scene_spec.get("items") or [])
+            if raw_items_blk:
+                it_titles, it_subs = _extract_nested_captions(raw_items_blk, titles, subtitles)
+                blocks = []
+                for idx_it, it in enumerate(raw_items_blk):
+                    mi = int(it.get("mol", idx_it)) if isinstance(it, dict) else int(it)
+                    if not (0 <= mi < len(irs)):
+                        continue
+                    blk_d: Dict[str, Any] = {
+                        "mol_indices": [mi],
+                        "scene": {
+                            "kind": "single",
+                            "titles": [it_titles[idx_it]] if idx_it < len(it_titles) and it_titles[idx_it] else [],
+                            "subtitles": [it_subs[idx_it]] if idx_it < len(it_subs) and it_subs[idx_it] else [],
+                        },
+                    }
+                    it_ov = _extract_item_style_overrides(it)
+                    if it_ov:
+                        blk_d["intent"] = it_ov
+                    blocks.append(blk_d)
+            else:
+                blocks = [
+                    {
+                        "mol_indices": [i],
+                        "scene": {
+                            "kind": "single",
+                            "titles": [titles[i]] if i < len(titles) and titles[i] else [],
+                            "subtitles": [subtitles[i]] if i < len(subtitles) and subtitles[i] else [],
+                        },
+                    }
+                    for i in range(len(irs))
+                ]
         if kind in ("row", "col", "grid"):
             comp_layout = kind
             direction = kind
@@ -2263,43 +2806,133 @@ def _assemble_scene_impl(
         block_bboxes: List[Tuple[float, float, float, float]] = []
 
         if raw_boxes and comp_layout == "grid":
-            block_bboxes = layout_grid(
-                raw_boxes,
-                cols=int(scene_spec.get("cols", 2)),
-                col_gap=col_gap,
-                row_gap=row_gap,
-                equal_size=scene_spec.get("equal_size", True),
-                card_specs=[blk.get("card") for blk in blocks],
-                wrap_card_fn=_wrap_card_around_scene,
-            )
+            n_cols_g = max(1, int(scene_spec.get("cols", 2)))
+            center_last_g = bool(scene_spec.get("center_last_row", True))
+            has_grid_cards = any(_is_card_block(blk) for blk in blocks)
+            if not has_grid_cards:
+                block_bboxes = _layout_unframed_grid(
+                    raw_boxes,
+                    cols=n_cols_g,
+                    col_gap=col_gap,
+                    row_gap=row_gap,
+                    equal_size=scene_spec.get("equal_size", None),
+                    center_last_row=center_last_g,
+                    style=style,
+                    bond_len=bond_len,
+                    label_size=label_size,
+                    scaffold_registry=scaffold_registry,
+                )
+            else:
+                block_bboxes = layout_grid(
+                    raw_boxes,
+                    cols=n_cols_g,
+                    col_gap=col_gap,
+                    row_gap=row_gap,
+                    equal_size=scene_spec.get("equal_size", True),
+                    card_specs=[blk.get("card") for blk in blocks],
+                    wrap_card_fn=_wrap_card_around_scene,
+                )
+                n_rows_g = math.ceil(len(raw_boxes) / float(n_cols_g))
+                # Center partial last row when center_last_row=True
+                if center_last_g and n_rows_g >= 2:
+                    last_start = (n_rows_g - 1) * n_cols_g
+                    last_cnt = len(raw_boxes) - last_start
+                    if 0 < last_cnt < n_cols_g:
+                        full_x0 = min(b[0] for b in block_bboxes[:last_start])
+                        full_x1 = max(b[2] for b in block_bboxes[:last_start])
+                        row_x0 = min(b[0] for b in block_bboxes[last_start:])
+                        row_x1 = max(b[2] for b in block_bboxes[last_start:])
+                        dx_c = 0.5 * ((full_x0 + full_x1) - (row_x0 + row_x1))
+                        if abs(dx_c) > 1e-6:
+                            for idx_l in range(last_start, len(raw_boxes)):
+                                raw_boxes[idx_l].translate(dx_c, 0.0)
+                                lb = block_bboxes[idx_l]
+                                block_bboxes[idx_l] = (lb[0] + dx_c, lb[1], lb[2] + dx_c, lb[3])
+                # Unify single-molecule title/subtitle baselines across each horizontal row inside cards
+                for r_i in range(n_rows_g):
+                    r_idxs = list(range(r_i * n_cols_g, min(len(raw_boxes), (r_i + 1) * n_cols_g)))
+                    row_cells = [
+                        _measure_box_cell(raw_boxes[i], style, bond_len, label_size, scaffold_registry)
+                        for i in r_idxs
+                    ]
+                    titled_cells = [c for c in row_cells if c["t_caps"] or c["s_caps"]]
+                    if len(titled_cells) >= 2:
+                        row_mol_bot = max(
+                            max(
+                                raw_boxes[i].scene.molecules[0].bbox(pad=0.3 * bond_len)[3],
+                                _mol_visual_bbox(raw_boxes[i].scene.molecules[0], 0.3 * bond_len, label_size)[3],
+                            )
+                            for i in r_idxs
+                            if len(raw_boxes[i].scene.molecules) == 1
+                        )
+                        card_bot_lim = min(raw_boxes[i].card_bbox()[3] - 0.25 * bond_len for i in r_idxs)
+                        _unify_row_captions_in_cells(
+                            titled_cells,
+                            label_size=label_size,
+                            row_mol_bottom=row_mol_bot,
+                            max_y_clamp=card_bot_lim,
+                        )
         elif raw_boxes and (direction == "row" or comp_layout == "row"):
             has_row_cards = any(_is_card_block(blk) for blk in blocks)
-            eq_h = bool(scene_spec["equal_height"]) if "equal_height" in scene_spec else has_row_cards
-            eq_w_row = bool(scene_spec.get("equal_width", False))
-            nat_dims = [_measure_card_nat_dims(bx, blk.get("card"), bond_len) for blk, bx in zip(blocks, raw_boxes)]
-            target_row_h = max((h for _, h in nat_dims), default=0.0) if eq_h else 0.0
-            fixed_ws: List[Optional[float]] = [None] * len(blocks)
-            if target_row_w is not None and all(_is_card_block(blk) for blk in blocks):
-                cur_total_w = sum(w for w, _ in nat_dims) + max(0, len(blocks) - 1) * gap
-                excess_w = max(0.0, target_row_w - cur_total_w)
-                add_each = excess_w / float(len(blocks))
-                fixed_ws = [w + add_each for w, _ in nat_dims]
-            elif eq_w_row and has_row_cards:
-                max_rw = max((w for w, _ in nat_dims), default=0.0)
-                fixed_ws = [max_rw] * len(blocks)
-            for idx_b, (blk, bx) in enumerate(zip(blocks, raw_boxes)):
-                if blk.get("card"):
-                    c_opt = dict(blk["card"])
-                    if eq_h and target_row_h > 0.0:
-                        c_opt["fixed_height"] = target_row_h
-                    if fixed_ws[idx_b] is not None:
-                        c_opt["fixed_width"] = fixed_ws[idx_b]
-                    _wrap_card_around_scene(bx.scene, c_opt, style, bond_len, label_size)
-                elif str((_subblock_scene_dict(blk) or {}).get("kind", "")).lower() == "text_card":
-                    tw_tc = fixed_ws[idx_b] if fixed_ws[idx_b] is not None else bx.width
-                    th_tc = target_row_h if (eq_h and target_row_h > 0.0) else bx.height
-                    bx.expand_base_frames(tw_tc, th_tc)
-            block_bboxes = layout_row(raw_boxes, gap=gap, align=str(scene_spec.get("align", "center")))
+            if not has_row_cards:
+                block_bboxes = _layout_unframed_row(
+                    raw_boxes,
+                    gap=gap,
+                    align=str(scene_spec.get("align", "center")),
+                    style=style,
+                    bond_len=bond_len,
+                    label_size=label_size,
+                    scaffold_registry=scaffold_registry,
+                )
+            else:
+                eq_h = bool(scene_spec["equal_height"]) if "equal_height" in scene_spec else has_row_cards
+                eq_w_row = bool(scene_spec.get("equal_width", False))
+                nat_dims = [_measure_card_nat_dims(bx, blk.get("card"), bond_len) for blk, bx in zip(blocks, raw_boxes)]
+                target_row_h = max((h for _, h in nat_dims), default=0.0) if eq_h else 0.0
+                fixed_ws: List[Optional[float]] = [None] * len(blocks)
+                if target_row_w is not None and all(_is_card_block(blk) for blk in blocks):
+                    cur_total_w = sum(w for w, _ in nat_dims) + max(0, len(blocks) - 1) * gap
+                    excess_w = max(0.0, target_row_w - cur_total_w)
+                    add_each = excess_w / float(len(blocks))
+                    fixed_ws = [w + add_each for w, _ in nat_dims]
+                elif eq_w_row and has_row_cards:
+                    max_rw = max((w for w, _ in nat_dims), default=0.0)
+                    fixed_ws = [max_rw] * len(blocks)
+                for idx_b, (blk, bx) in enumerate(zip(blocks, raw_boxes)):
+                    if blk.get("card"):
+                        c_opt = dict(blk["card"])
+                        if eq_h and target_row_h > 0.0:
+                            c_opt["fixed_height"] = target_row_h
+                        if fixed_ws[idx_b] is not None:
+                            c_opt["fixed_width"] = fixed_ws[idx_b]
+                        _wrap_card_around_scene(bx.scene, c_opt, style, bond_len, label_size)
+                    elif str((_subblock_scene_dict(blk) or {}).get("kind", "")).lower() == "text_card":
+                        tw_tc = fixed_ws[idx_b] if fixed_ws[idx_b] is not None else bx.width
+                        th_tc = target_row_h if (eq_h and target_row_h > 0.0) else bx.height
+                        bx.expand_base_frames(tw_tc, th_tc)
+                block_bboxes = layout_row(raw_boxes, gap=gap, align=str(scene_spec.get("align", "center")))
+                row_cells = [
+                    _measure_box_cell(bx, style, bond_len, label_size, scaffold_registry)
+                    for bx in raw_boxes
+                ]
+                titled_cells = [c for c in row_cells if c["t_caps"] or c["s_caps"]]
+                if len(titled_cells) >= 2:
+                    mol_bots = [
+                        max(
+                            bx.scene.molecules[0].bbox(pad=0.3 * bond_len)[3],
+                            _mol_visual_bbox(bx.scene.molecules[0], 0.3 * bond_len, label_size)[3],
+                        )
+                        for bx in raw_boxes
+                        if len(bx.scene.molecules) == 1
+                    ]
+                    if mol_bots:
+                        card_bot_lim = min(bx.card_bbox()[3] - 0.25 * bond_len for bx in raw_boxes)
+                        _unify_row_captions_in_cells(
+                            titled_cells,
+                            label_size=label_size,
+                            row_mol_bottom=max(mol_bots),
+                            max_y_clamp=card_bot_lim,
+                        )
         elif raw_boxes:
             has_col_cards = any(_is_card_block(blk) or _is_nested_row_of_cards(blk) for blk in blocks)
             eq_w_col = bool(scene_spec["equal_width"]) if "equal_width" in scene_spec else has_col_cards
@@ -2327,7 +2960,13 @@ def _assemble_scene_impl(
                 for blk, bx in zip(blocks, raw_boxes):
                     if blk.get("card"):
                         _wrap_card_around_scene(bx.scene, blk["card"], style, bond_len, label_size)
-            block_bboxes = layout_col(raw_boxes, gap=gap, align=str(scene_spec.get("align", "center")))
+            if scene_spec.get("align") is not None:
+                col_align = str(scene_spec["align"])
+            elif any(_child_has_panel_label(blk, bx) for blk, bx in zip(blocks, raw_boxes)):
+                col_align = "left"
+            else:
+                col_align = "center"
+            block_bboxes = layout_col(raw_boxes, gap=gap, align=col_align)
 
         merged = merge_boxes(raw_boxes, style)
 
@@ -2406,6 +3045,28 @@ def _assemble_scene_impl(
         _apply_slide_frame(merged, scene_spec.get("slide_frame"), style, bond_len, label_size)
         return _finalize_scene(merged)
 
+    item_style_overrides_by_mol: Dict[int, Dict[str, Any]] = {}
+    for seq_i, it_sp in enumerate(scene_spec.get("items") or ()):
+        if isinstance(it_sp, dict) and "text" not in it_sp:
+            mi_ov = int(it_sp.get("mol", seq_i))
+            ov = _extract_item_style_overrides(it_sp, allow_direct_color=True)
+            if ov:
+                item_style_overrides_by_mol[mi_ov] = {**item_style_overrides_by_mol.get(mi_ov, {}), **ov}
+    for cn_sp in scene_spec.get("cycle_nodes") or ():
+        if isinstance(cn_sp, dict) and cn_sp.get("mol") is not None:
+            mi_ov = int(cn_sp["mol"])
+            ov = _extract_item_style_overrides(cn_sp, allow_direct_color=True)
+            if ov:
+                item_style_overrides_by_mol[mi_ov] = {**item_style_overrides_by_mol.get(mi_ov, {}), **ov}
+    for tio_sp in scene_spec.get("tangential_io") or ():
+        if isinstance(tio_sp, dict) and tio_sp.get("mol") is not None:
+            mi_ov = int(tio_sp["mol"])
+            ov = _extract_item_style_overrides(tio_sp, allow_direct_color=False)
+            if tio_sp.get("mol_color") is not None:
+                ov.setdefault("color", tio_sp["mol_color"])
+            if ov:
+                item_style_overrides_by_mol[mi_ov] = {**item_style_overrides_by_mol.get(mi_ov, {}), **ov}
+
     asms: List[AssembledMolecule] = []
     cur_fur_m, cur_pyr_m = 0, 0
     for idx_m, item_ir in enumerate(irs):
@@ -2417,7 +3078,7 @@ def _assemble_scene_impl(
             cur_pyr_m,
             scaffold_registry,
         )
-        mol_intent = DisplayIntent(
+        mol_intent = _build_display_intent(
             style_pack=intent.style_pack,
             abbreviate=intent.abbreviate,
             balls=list(intent.balls),
@@ -2428,9 +3089,16 @@ def _assemble_scene_impl(
             face_toward=list(intent.face_toward),
             align_core=intent.align_core,
             scene=intent.scene,
+            style_role=getattr(intent, "style_role", None),
+            color=getattr(intent, "color", None),
         )
         if idx_m < len(per_mol_intents) and isinstance(per_mol_intents[idx_m], dict) and per_mol_intents[idx_m]:
             mol_intent = _sub_intent(mol_intent, per_mol_intents[idx_m], intent.scene)
+        if idx_m in item_style_overrides_by_mol:
+            mol_intent = _sub_intent(mol_intent, item_style_overrides_by_mol[idx_m], intent.scene)
+        eff_col_m = getattr(mol_intent, "color", None)
+        if eff_col_m is not None and "color" not in mol_intent.orientations.get("__molecule__", {}):
+            mol_intent.orientations = _merge_orientations(mol_intent.orientations, {"__molecule__": {"color": eff_col_m}})
         asms.append(assemble_molecule(item_ir, intent=mol_intent, style_override=style, bundle=bundle))
 
     align_common_cores_across_molecules(irs, asms, scene_spec, intent, bond_len=bond_len)
@@ -2563,7 +3231,8 @@ def _assemble_scene_impl(
     ):
         if len(asms) == 1:
             b = asms[0].bbox(pad=0.3 * bond_len)
-            next_y_s = b[3] + 1.0 * label_size
+            vb_s = _mol_visual_bbox(asms[0], 0.3 * bond_len, label_size)
+            next_y_s = max(b[3], vb_s[3]) + 1.0 * label_size
             if scene_spec.get("titles"):
                 t_txt = scene_spec["titles"][0]
                 captions.append({
@@ -2573,6 +3242,7 @@ def _assemble_scene_impl(
                     "justification": "Center",
                     "color_idx": 3,
                     "face": 1,
+                    "_caption_role": "mol_title",
                 })
                 sp_t = parse_rich_text(t_txt, default_size=label_size, default_face=1, style=style)
                 _, th_t = estimate_spans_width_height(sp_t, default_size=label_size)
@@ -2584,6 +3254,7 @@ def _assemble_scene_impl(
                     "y": next_y_s,
                     "justification": "Center",
                     "color_idx": 3,
+                    "_caption_role": "mol_subtitle",
                 })
         scene = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
         _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)

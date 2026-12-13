@@ -96,7 +96,7 @@ class TestUnifiedArchitecture(unittest.TestCase):
         ):
             self.assertIn(key, RING_TEMPLATES)
         oxo = RING_TEMPLATES["oxo_half_chair_4H3"]
-        self.assertEqual(oxo.wedge_edges, (("C3", "C4"),))
+        self.assertEqual(oxo.wedge_edges, (("C3", "C4"), ("C1", "C2")))
 
     def test_scene_graph_row_col_grid_and_nested_recipe(self) -> None:
         m1 = ir_from_smiles("CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O", prefix="a")
@@ -280,7 +280,7 @@ class TestUnifiedArchitecture(unittest.TestCase):
         pkg_meta = json.loads((ROOT / "dsh-bundle" / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_match.group(1), chemsmith.__version__)
         self.assertEqual(pkg_meta["version"], chemsmith.__version__)
-        self.assertEqual(chemsmith.__version__, "0.3.6")
+        self.assertEqual(chemsmith.__version__, "0.4.0")
         changelog_txt = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"## [{chemsmith.__version__}]", changelog_txt)
 

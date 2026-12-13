@@ -480,15 +480,15 @@ class TestWave1EnginePrimitives(unittest.TestCase):
             [("(PO)", "0"), ("n", "32")],
         )
 
-        # 5. Pyranose C1=[O+]5 oxocarbenium half-chair (no WedgeEnd on C2->C1; C2..C5 stereo intact)
+        # 5. Pyranose C1=[O+]5 oxocarbenium half-chair (authentic 60-deg sidewall, flush C2->C1 WedgeEnd; C2..C5 stereo intact)
         ir_oxc = ir_from_smiles("OC[C@H]1[O+]=C[C@H](O)[C@@H](O)[C@@H]1O")
         res_oxc = draw_from_ir(ir_oxc, OUT_DIR / "m4_pyr_oxocarbenium.cdxml", emit_cdx=False, emit_png=True)
         root_oxc = self._assert_clean_pass(res_oxc, "pyr_oxocarbenium")
         cdxml_oxc = Path(res_oxc["cdxml"]).read_text(encoding="utf-8")
         self.assertIn('Display="Bold"', cdxml_oxc)
         self.assertIn('Display="WedgeBegin"', cdxml_oxc)
-        # Canonical 1.000-BL 15-deg-snap 4H3 half-chair uses plain C2->C1 (no WedgeEnd stair-step notch at C2)
-        self.assertNotIn('Display="WedgeEnd"', cdxml_oxc)
+        # Authentic 60-deg-sidewall 4H3 half-chair restores flush C2->C1 WedgeEnd meeting Bold C3-C2
+        self.assertIn('Display="WedgeEnd"', cdxml_oxc)
 
         # 6. Exo-glycal C1=CHR (planar sp2 C1 + double bond)
         ir_exo = ir_from_smiles("C/C=C1\\O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O")

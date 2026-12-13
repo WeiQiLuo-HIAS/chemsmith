@@ -111,6 +111,7 @@ _STYLE_PACK_ENUM = [
     "rsc",
     "angew",
     "thesis_clean",
+    "presentation",
     "acs_1996",
     "angewandte_compact",
     "ppt_16_9",

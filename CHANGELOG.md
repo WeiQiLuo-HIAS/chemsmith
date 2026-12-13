@@ -4,6 +4,33 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+### Added
+- **High-Legibility `presentation` Style Preset (`assets/standard/styles.json`, `core/ir.py`, `mcp_server.py`, `cli.py`)**:
+  - Added the `presentation` style preset (`bond_length: 25.2 pt`, `label_size: 14.0 pt`, `caption_size: 14.0 pt`, `tight_canvas: true`) tailored for group-meeting slides and talk graphics alongside `standard_acs`, `rsc`, `angew`, and `thesis_clean`.
+- **Semantic `style_role: "failed_target"` Gray Tinting (`core/ir.py`, `recipe.py`, `layout/mol_assembler.py`, `layout/scene_layout.py`)**:
+  - Added first-class `style_role` (with `"failed_target"` -> `#808080` gray tinting), molecule-level `color`, and per-item `intent`/`display_intent` across `DisplayIntent`, `render_recipe` items, and composite subblocks; unsuccessful target structures render in muted `#808080` while keeping result annotations such as `"N.D."` crisp black.
+- **Gate 2 Structural & Canvas-Boundary Guards (`gates/geometry_gate.py`)**:
+  - Added hard error `ring_double_bond_outside` verifying that every 5- and 6-membered ring double bond places its parallel stroke strictly inside its containing ring (including fused aromatics and heterocycles).
+  - Added hard error `text_overflows_page` checking every atom label and caption bounding box against page bounds (`1.0 pt` tolerance).
+
+### Changed
+- **Desktop ChemDraw `DoublePosition` Sign Parity & Ring Double-Bond Inside Lock (`canvas/vector_doc.py`, `layout/models.py`, `io/cdxml_writer.py`)**:
+  - Aligned `DoublePosition="Left"`/`"Right"` sign conventions identically with desktop ChemDraw in y-down screen coordinates (`Left` = `(-uy, +ux)`, `Right` = `(+uy, -ux)`) and locked all 5-/6-membered ring double bonds strictly inside their rings (`MNBA`, naphthalene, isocoumarin, oxocarbeniums), immune to bulky exocyclic substituents.
+- **True `120°` Carbonyl & Upright Regular Benzene for Symmetric Anhydrides (`layout/mol_assembler.py`)**:
+  - Upgraded collapsed `(R–C(=O))₂O` symmetric anhydrides (`MNBA`, `Bz₂O`, `Boc₂O`) to exact `120°` trigonal carbonyl geometry with upright regular benzene rings and clean right-parenthesis/subscript `2` clearance.
+- **Authentic `60°`-Sidewall `4H3`/`3H4`/`4H5`/`5H4` Half-Chairs & Flush Bold-Miter `WedgeEnd` (`scaffolds/templates.py`, `scaffolds/pyranose_chair.py`, `canvas/vector_doc.py`)**:
+  - Upgraded 6-membered half-chair templates (`oxo_half_chair_4H3`, `oxo_half_chair_3H4`, `half_chair_4H5`, `half_chair_5H4`) to authentic `60°`-sidewall geometry (`W = 2.429 BL` matching `4C1` chairs, all 6 edges `= 1.000 BL`, `C5` eq-UP `-118°`, `C2` eq-DOWN left-locked `115°`).
+  - Restored textbook `C2→C1` `WedgeEnd` on `4H3`/`3H4` pyranosyl oxocarbeniums with flush `0.5 * bold_width` mitering against the front `Bold` `C3–C2` bond (zero stair-step notch).
+- **Row/Grid Baselines, Sugar-Ring Grid Alignment, Centered Last Row, Left-Aligned Panels & Disaccharide Centroids (`layout/scene_layout.py`, `core/ir.py`)**:
+  - Unified horizontal title and subtitle baselines across `row` and `grid` scenes, aligned card-less `grid` sugar rings by row `y` and column `x`, and added `center_last_row` (default `true`) to center partial final rows cleanly.
+  - Defaulted vertical `composite` layouts carrying panel labels (`(a)`, `(b)`, `panel_label`, `label`, `title`) to `align="left"`, and upgraded reaction-row alignment to use the combined multi-ring centroid across disaccharides and oligosaccharides.
+- **Circular Catalytic Cycles, Wrapped Catalyst Boxes & Boundary-Anchored I/O Arrows (`layout/scene_primitives.py`, `core/ir.py`)**:
+  - Enforced near-circular catalytic cycles (`aspect >= 0.85`, with optional `rx_bl`, `ry_bl`, `elliptical` overrides), wrapped long boxed catalyst labels via `max_box_width_bl` (default `6.2`), and anchored `in_mol`/`out_mol` branch arrows directly to molecule visual boundaries (`<= 16 pt` gap).
+- **Auto-Wrapped Table Footnotes, Small-Font Multi-Line Metrics & NOESY Outside Labels (`layout/scene_primitives.py`, `layout/scene_layout.py`, `core/rich_text.py`)**:
+  - Auto-wrapped long footnotes across optimization and scope tables (`wrap_rich_text`, CJK- and rich-text-aware), fixed `estimate_spans_width_height` to measure multi-line height from actual span font sizes, and fixed `noesy` / `curved_arrow` (`curvature < 0`) labels to always sit cleanly on the convex outside of the arc.
+
 ## [0.3.6] - 2026-12-13
 
 ### Added

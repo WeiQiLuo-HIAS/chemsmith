@@ -23,7 +23,12 @@ from ..core.rich_text import (
     parse_rich_text,
     resolve_atom_label_layout,
 )
-from ..layout.models import AssembledMolecule, AssembledScene
+from ..layout.models import (
+    AssembledMolecule,
+    AssembledScene,
+    ensure_builtin_colors,
+    resolve_ring_double_position,
+)
 from ..layout.scene_primitives import ensure_failed_arrow_label_clearance, make_no_go_slashes, scene_bbox
 
 
@@ -309,8 +314,7 @@ def _emit_symbol_items(
 
 
 def _color_table_from_style(style: Dict[str, Any]) -> Dict[int, str]:
-    colors_dict = style.get("colors", {"bg": "#FFFFFF", "fg": "#000000"})
-    cidx_map = style.get("color_indices", {"bg": 2, "fg": 3})
+    colors_dict, cidx_map = ensure_builtin_colors(style)
     out: Dict[int, str] = {2: colors_dict.get("bg", "#FFFFFF"), 3: colors_dict.get("fg", "#000000")}
     for name, cidx in cidx_map.items():
         if name in colors_dict:
@@ -800,16 +804,31 @@ def _compute_double_side_hint(
     p2: Tuple[float, float],
     adj_map: Dict[str, List[str]],
     get_sxy: Any,
+    bond_orders: Optional[Dict[Tuple[str, str], float]] = None,
 ) -> float:
-    """Resolve inner/offset side (+1/-1) or centered (0) for a double or aromatic bond."""
+    """Resolve inner/offset side (+1/-1 along n=(-uy, ux)) or centered (0) for a double or aromatic bond.
+
+    Verified against desktop ChemDraw CDXML/CDX in y-down screen coordinates for B(p1) -> E(p2):
+      - DoublePosition='Left'   -> +1.0 (offset along (-uy, +ux), cross = dx*ry - dy*rx > 0)
+      - DoublePosition='Right'  -> -1.0 (offset along (+uy, -ux), cross = dx*ry - dy*rx < 0)
+      - DoublePosition='Center' ->  0.0
+    """
     if abs(ord_v - 2.0) >= 0.2 and abs(ord_v - 1.5) >= 0.2:
         return 0.0
     dp_l = str(dpos or "").strip().lower()
     if dp_l == "center":
         return 0.0
-    if dp_l == "right":
-        return 1.0
     if dp_l == "left":
+        return 1.0
+    if dp_l == "right":
+        return -1.0
+
+    # Ring double bonds MUST always place their parallel stroke strictly on the interior of their containing ring
+    # (immune to heavy/long exocyclic substituents flipping the stroke outside!).
+    ring_dp = resolve_ring_double_position(b_id, e_id, p1, p2, adj_map, get_sxy, bond_orders=bond_orders)
+    if ring_dp == "Left":
+        return 1.0
+    if ring_dp == "Right":
         return -1.0
 
     other_pts: List[Tuple[float, float]] = []
@@ -849,6 +868,7 @@ def _emit_bond_items(
     hash_spacing: float,
     double_side_hint: float,
     z_base: float,
+    wide_end_meets_bold: bool = False,
 ) -> None:
     """Emit VLine / VPolygon / VWavy primitives for a chemical bond."""
     x1, y1 = p1
@@ -858,7 +878,7 @@ def _emit_bond_items(
     if length < 1e-5:
         return
     ux, uy = dx / length, dy / length
-    # Unit normal (screen left: (uy, -ux), screen right: (-uy, ux))
+    # Unit normal: (-uy, ux) aligns with ChemDraw DoublePosition="Left" (+1); (uy, -ux) aligns with "Right" (-1)
     nx, ny = -uy, ux
 
     disp_l = (display or "").lower()
@@ -928,7 +948,11 @@ def _emit_bond_items(
             bx, by, ex, ey = x1, y1, x2, y2
         dnx, dny = -(ey - by) / length, (ex - bx) / length
         w_tip = 0.42 * line_width
-        w_end = max(bold_width * 0.68, 2.35)
+        if wide_end_meets_bold and disp_l != "hollowwedgebegin":
+            # Flush miter against an incident Bold bond (round cap radius = 0.5 * bold_width, zero jutting step!)
+            w_end = 0.5 * bold_width
+        else:
+            w_end = max(bold_width * 0.68, 2.35)
         pts = (
             (bx + dnx * w_tip, by + dny * w_tip),
             (ex + dnx * w_end, ey + dny * w_end),
@@ -937,6 +961,8 @@ def _emit_bond_items(
         )
         if disp_l == "hollowwedgebegin":
             items.append(VPolygon(pts, fill="#FFFFFF", stroke=color, stroke_width=line_width, z=z_base))
+        elif wide_end_meets_bold:
+            items.append(VPolygon(pts, fill=color, stroke=None, stroke_width=0.0, z=z_base))
         else:
             items.append(VPolygon(pts, fill=color, stroke=color, stroke_width=0.5, z=z_base))
         return
@@ -1191,6 +1217,8 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         # 4c. Pre-compute adjacency & labeled nodes so bonds and sphere link stubs trim cleanly
         adj: Dict[str, List[str]] = {nid: [] for nid in mol.nodes}
         inc_bonds_map: Dict[str, List[Dict[str, Any]]] = {nid: [] for nid in mol.nodes}
+        bond_orders_m: Dict[Tuple[str, str], float] = {}
+        bold_atoms_m: Set[str] = set()
         for bd in mol.bonds:
             b_id, e_id = bd["b"], bd["e"]
             if b_id in mol.nodes and e_id in mol.nodes:
@@ -1198,6 +1226,12 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 adj[e_id].append(b_id)
                 inc_bonds_map[b_id].append(bd)
                 inc_bonds_map[e_id].append(bd)
+                ov_m = float(bd.get("order", 1.0) or 1.0)
+                bond_orders_m[(b_id, e_id)] = ov_m
+                bond_orders_m[(e_id, b_id)] = ov_m
+                if str(bd.get("display") or "").strip().lower() == "bold":
+                    bold_atoms_m.add(b_id)
+                    bold_atoms_m.add(e_id)
 
         labeled_nodes: Set[str] = set()
         h_dir_map: Dict[str, int] = {}
@@ -1280,7 +1314,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
             ksort = tuple(sorted((b_id, e_id)))
             z_b = 20.0 + float(bd.get("z_boost", 0)) * 2.5 + rank_b * 0.01
 
-            # Determine double-bond inner side (explicit DoublePosition, open sp2 vertex, or ring interior)
+            # Determine double-bond inner side (explicit DoublePosition, ring interior, or open sp2 vertex)
             dbl_hint = _compute_double_side_hint(
                 ord_v,
                 str(bd.get("double_position") or ""),
@@ -1290,6 +1324,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 p2,
                 adj,
                 lambda xid: (sx(mol.nodes[xid]["x"]), sy(mol.nodes[xid]["y"])),
+                bond_orders=bond_orders_m,
             )
 
             tp1, tp2 = _trim_seg(
@@ -1303,8 +1338,29 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
             )
             if ksort in cross_under_keys:
                 gap_bg = _bg_fill_at(0.5 * (tp1[0] + tp2[0]), 0.5 * (tp1[1] + tp2[1]), items, bg_hex)
-                items.append(VLine(tp1[0], tp1[1], tp2[0], tp2[1], stroke=gap_bg, width=max(line_width * 3.6, bold_width * 1.45), cap="butt", z=z_b - 0.1))
+                gdx, gdy = tp2[0] - tp1[0], tp2[1] - tp1[1]
+                glen = math.hypot(gdx, gdy)
+                if glen > 1e-4:
+                    gtrim = min(0.16 * glen, max(bold_width * 1.25, 4.5))
+                    gux, guy = gdx / glen, gdy / glen
+                    items.append(
+                        VLine(
+                            tp1[0] + gux * gtrim,
+                            tp1[1] + guy * gtrim,
+                            tp2[0] - gux * gtrim,
+                            tp2[1] - guy * gtrim,
+                            stroke=gap_bg,
+                            width=max(line_width * 3.6, bold_width * 1.45),
+                            cap="butt",
+                            z=z_b - 0.1,
+                        )
+                    )
 
+            disp_low = disp.strip().lower()
+            wide_end_bold = (
+                (disp_low == "wedgebegin" and e_id in bold_atoms_m)
+                or (disp_low == "wedgeend" and b_id in bold_atoms_m)
+            )
             _emit_bond_items(
                 items,
                 tp1,
@@ -1318,6 +1374,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 hash_spacing=hash_spacing,
                 double_side_hint=dbl_hint,
                 z_base=z_b,
+                wide_end_meets_bold=wide_end_bold,
             )
 
         # 4e. Extra per-molecule wavy scission lines
@@ -2015,12 +2072,20 @@ def _render_cdxml_page_into(
 
             adj_f: Dict[str, List[str]] = {k: [] for k in fnodes}
             inc_f: Dict[str, List[Dict[str, Any]]] = {k: [] for k in fnodes}
+            bond_orders_f: Dict[Tuple[str, str], float] = {}
+            bold_atoms_f: Set[str] = set()
             for bd in fbonds:
                 if bd["b"] in adj_f and bd["e"] in adj_f:
                     adj_f[bd["b"]].append(bd["e"])
                     adj_f[bd["e"]].append(bd["b"])
                     inc_f[bd["b"]].append(bd)
                     inc_f[bd["e"]].append(bd)
+                    ov_f = float(bd.get("order", 1.0) or 1.0)
+                    bond_orders_f[(bd["b"], bd["e"])] = ov_f
+                    bond_orders_f[(bd["e"], bd["b"])] = ov_f
+                    if str(bd.get("display") or "").strip().lower() == "bold":
+                        bold_atoms_f.add(bd["b"])
+                        bold_atoms_f.add(bd["e"])
 
             # Pre-compute labeled nodes inside fragment so bonds trim cleanly without white halo patches
             labeled_f: Set[str] = set()
@@ -2059,6 +2124,7 @@ def _render_cdxml_page_into(
                     p2,
                     adj_f,
                     lambda xid: (sx(fnodes[xid]["x"]), sy(fnodes[xid]["y"])),
+                    bond_orders=bond_orders_f,
                 )
 
                 tp1, tp2 = _trim_seg(
@@ -2075,9 +2141,30 @@ def _render_cdxml_page_into(
                     other_z = global_cdxml_bond_z.get(cb_id)
                     if other_z is not None and bd["z"] > other_z:
                         gap_bg = _bg_fill_at(0.5 * (tp1[0] + tp2[0]), 0.5 * (tp1[1] + tp2[1]), items, bg_hex)
-                        items.append(VLine(tp1[0], tp1[1], tp2[0], tp2[1], stroke=gap_bg, width=max(line_width * 3.6, bold_width * 1.45), cap="butt", z=z_b - 0.02))
+                        gdx, gdy = tp2[0] - tp1[0], tp2[1] - tp1[1]
+                        glen = math.hypot(gdx, gdy)
+                        if glen > 1e-4:
+                            gtrim = min(0.16 * glen, max(bold_width * 1.25, 4.5))
+                            gux, guy = gdx / glen, gdy / glen
+                            items.append(
+                                VLine(
+                                    tp1[0] + gux * gtrim,
+                                    tp1[1] + guy * gtrim,
+                                    tp2[0] - gux * gtrim,
+                                    tp2[1] - guy * gtrim,
+                                    stroke=gap_bg,
+                                    width=max(line_width * 3.6, bold_width * 1.45),
+                                    cap="butt",
+                                    z=z_b - 0.02,
+                                )
+                            )
                         break
 
+                disp_f_low = str(bd["display"] or "").strip().lower()
+                wide_end_bold_f = (
+                    (disp_f_low == "wedgebegin" and bd["e"] in bold_atoms_f)
+                    or (disp_f_low == "wedgeend" and bd["b"] in bold_atoms_f)
+                )
                 _emit_bond_items(
                     items, tp1, tp2,
                     order=bd["order"], display=bd["display"],
@@ -2085,6 +2172,7 @@ def _render_cdxml_page_into(
                     line_width=line_width, bold_width=bold_width,
                     bond_spacing=bond_spacing, hash_spacing=hash_spacing,
                     double_side_hint=dbl_h, z_base=z_b,
+                    wide_end_meets_bold=wide_end_bold_f,
                 )
 
             for nid, nd in fnodes.items():

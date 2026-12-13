@@ -8,7 +8,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape
 
 from ..core.rich_text import parse_atom_label, parse_rich_text, resolve_atom_label_layout
-from ..layout.models import AssembledMolecule, AssembledScene
+from ..layout.models import (
+    AssembledMolecule,
+    AssembledScene,
+    ensure_builtin_colors,
+    resolve_ring_double_position,
+)
 from ..layout.scene_primitives import ensure_failed_arrow_label_clearance, scene_bbox
 
 
@@ -69,8 +74,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
     symbol_font_id = int(style.get("symbol_font_id", 7))
     symbol_font_name = str(style.get("symbol_font_name", "Symbol"))
 
-    colors_dict: Dict[str, str] = style.get("colors", {"bg": "#FFFFFF", "fg": "#000000"})
-    cidx_map: Dict[str, int] = style.get("color_indices", {"bg": 2, "fg": 3})
+    colors_dict, cidx_map = ensure_builtin_colors(style)
 
     ensure_failed_arrow_label_clearance(scene, style)
 
@@ -302,6 +306,8 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
 
         nbr_xs_map: Dict[str, List[float]] = {}
         inc_bonds_map: Dict[str, List[Dict[str, Any]]] = {}
+        adj_mol: Dict[str, List[str]] = {aid: [] for aid in mol.nodes}
+        bond_orders_mol: Dict[Tuple[str, str], float] = {}
         for bd in mol.bonds:
             b_id, e_id = bd["b"], bd["e"]
             if b_id in mol.nodes and e_id in mol.nodes:
@@ -309,6 +315,11 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 nbr_xs_map.setdefault(e_id, []).append(float(mol.nodes[b_id]["x"]))
                 inc_bonds_map.setdefault(b_id, []).append(bd)
                 inc_bonds_map.setdefault(e_id, []).append(bd)
+                adj_mol[b_id].append(e_id)
+                adj_mol[e_id].append(b_id)
+                ov_m = float(bd.get("order", 1.0) or 1.0)
+                bond_orders_mol[(b_id, e_id)] = ov_m
+                bond_orders_mol[(e_id, b_id)] = ov_m
 
         _SHELLS = {1: (1,), 5: (3,), 6: (4,), 7: (3,), 8: (2,), 9: (1,), 13: (3,), 14: (4,), 15: (3, 5), 16: (2, 4, 6), 17: (1,), 31: (3,), 33: (3, 5), 34: (2, 4, 6), 35: (1,), 53: (1,)}
 
@@ -328,6 +339,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 )
                 lines.append(f'      <fragment id="{idg.next_id()}">')
                 inner_id_map: Dict[int, int] = {}
+                inner_col_attr = f' color="{col}"' if col != 3 else ""
                 for inn in fd["inner_nodes"]:
                     in_xml_id = idg.next_id()
                     inner_id_map[inn["local_idx"]] = in_xml_id
@@ -342,7 +354,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                         iso_attr = f' Isotope="{inn["isotope"]}"' if inn.get("isotope") else ""
                         lines.append(
                             f'        <n id="{in_xml_id}" p="{sx(inn["x"])} {sy(inn["y"])}" Z="{idg.next_z()}" '
-                            f'Element="{el}"{chg_attr}{iso_attr}/>'
+                            f'Element="{el}"{chg_attr}{iso_attr}{inner_col_attr}/>'
                         )
                 for ib in fd["inner_bonds"]:
                     b_ord = ib["order"]
@@ -351,7 +363,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                     idisp_attr = f' Display="{idisp}"' if idisp else ""
                     lines.append(
                         f'        <b id="{idg.next_id()}" Z="{idg.next_z()}" '
-                        f'B="{inner_id_map[ib["a_idx"]]}" E="{inner_id_map[ib["b_idx"]]}"{ord_attr}{idisp_attr}/>'
+                        f'B="{inner_id_map[ib["a_idx"]]}" E="{inner_id_map[ib["b_idx"]]}"{ord_attr}{idisp_attr}{inner_col_attr}/>'
                     )
                 lines.append("      </fragment>")
                 lines.append(
@@ -482,6 +494,23 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 ord_attr = ""
             disp_attr = f' Display="{disp}"' if disp else ""
             dpos = bd.get("double_position") or ""
+            if (
+                dpos not in ("Center", "Left", "Right")
+                and (abs(ord_v - 2.0) < 0.2 or abs(ord_v - 1.5) < 0.2)
+                and bd["b"] in mol.nodes
+                and bd["e"] in mol.nodes
+            ):
+                ring_dp = resolve_ring_double_position(
+                    bd["b"],
+                    bd["e"],
+                    (float(mol.nodes[bd["b"]]["x"]), float(mol.nodes[bd["b"]]["y"])),
+                    (float(mol.nodes[bd["e"]]["x"]), float(mol.nodes[bd["e"]]["y"])),
+                    adj_mol,
+                    lambda nid: (float(mol.nodes[nid]["x"]), float(mol.nodes[nid]["y"])),
+                    bond_orders=bond_orders_mol,
+                )
+                if ring_dp:
+                    dpos = ring_dp
             dpos_attr = f' DoublePosition="{dpos}"' if dpos in ("Center", "Left", "Right") else ""
             col = int(bd.get("color_idx", 3))
             col_attr = f' color="{col}"' if col != 3 else ""

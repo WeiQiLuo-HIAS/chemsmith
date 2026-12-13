@@ -57,7 +57,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     grp_drw.add_argument("--smiles", help="Input SMILES string")
     grp_drw.add_argument("--sugar", help="Carbohydrate specification string (e.g. a-D-Glcp)")
     p_drw.add_argument("-o", "--out", dest="out_cdxml", required=True, help="Output .cdxml path")
-    p_drw.add_argument("--style", default="standard_acs", help="Style preset name (standard_acs | rsc | angew | thesis_clean)")
+    p_drw.add_argument("--style", default="standard_acs", help="Style preset name (standard_acs | rsc | angew | thesis_clean | presentation)")
     p_drw.add_argument("--no-svg", action="store_true")
     p_drw.add_argument("--no-png", action="store_true")
     p_drw.add_argument("--cdx", action="store_true")

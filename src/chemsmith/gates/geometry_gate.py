@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ..canvas.vector_doc import _heteroatom_h_on_left
+from ..canvas.vector_doc import _compute_double_side_hint, _heteroatom_h_on_left
 from ..core.rich_text import estimate_spans_bbox
 from ..scaffolds.pyranose_chair import chair_exo_lobes
 from ..scaffolds.templates import (
@@ -290,9 +290,23 @@ def run_geometry_gate(cdxml_path: str | Path) -> Dict[str, Any]:
                     })
                     break
 
+    root_bbox: Optional[Tuple[float, float, float, float]] = None
+    if "BoundingBox" in root.attrib:
+        parts_rbb = root.attrib["BoundingBox"].strip().split()
+        if len(parts_rbb) >= 4:
+            try:
+                root_bbox = (
+                    float(parts_rbb[0]),
+                    float(parts_rbb[1]),
+                    float(parts_rbb[2]),
+                    float(parts_rbb[3]),
+                )
+            except ValueError:
+                root_bbox = None
+
     pages = root.findall("page") or [root]
     for page in pages:
-        _validate_geometry_page(page, bl, default_size, errors, warnings)
+        _validate_geometry_page(page, bl, default_size, errors, warnings, root_bbox=root_bbox)
 
     return {
         "ok": len(errors) == 0,
@@ -307,6 +321,8 @@ def _validate_geometry_page(
     default_size: float,
     errors: List[Dict[str, Any]],
     warnings: List[Dict[str, Any]],
+    *,
+    root_bbox: Optional[Tuple[float, float, float, float]] = None,
 ) -> None:
     all_label_rects: List[Tuple[str, Tuple[float, float, float, float], str]] = []  # (owner_id, rect, text)
     all_atom_nodes: Dict[str, Tuple[float, float]] = {}
@@ -359,7 +375,18 @@ def _validate_geometry_page(
                 except ValueError:
                     ord_v = 1.0
                 cb = set((child.attrib.get("CrossingBonds") or "").split())
-                bd = {"id": bid, "b": b_id, "e": e_id, "order": ord_v, "non_covalent": non_cov, "display": disp, "cb": cb, "z": int(child.attrib.get("Z", "1"))}
+                dpos = child.attrib.get("DoublePosition", "")
+                bd = {
+                    "id": bid,
+                    "b": b_id,
+                    "e": e_id,
+                    "order": ord_v,
+                    "non_covalent": non_cov,
+                    "display": disp,
+                    "double_position": dpos,
+                    "cb": cb,
+                    "z": int(child.attrib.get("Z", "1")),
+                }
                 bonds.append(bd)
                 if bid:
                     bond_by_id[bid] = bd
@@ -827,6 +854,82 @@ def _validate_geometry_page(
                             "margin_pt": round(margin_pt, 2),
                         })
 
+        # 2e. Verify every 5- or 6-membered ring double bond's rendered parallel stroke lies strictly INSIDE
+        #     its containing ring (for fused bicyclics, inside EITHER containing 5/6-ring passes cleanly).
+        chordless_rings_56: List[Tuple[List[str], Set[str]]] = []
+        for r_idx_56, cyc in enumerate(rings_56):
+            if r_idx_56 in bridged_ring_indices:
+                continue
+            rset = rings_56_sets[r_idx_56]
+            clen = len(cyc)
+            has_chord_r = False
+            for ci in range(clen):
+                u_c = cyc[ci]
+                prev_c = cyc[(ci - 1) % clen]
+                next_c = cyc[(ci + 1) % clen]
+                for nb_c in adj.get(u_c, ()):
+                    if nb_c in rset and nb_c not in (prev_c, next_c):
+                        has_chord_r = True
+                        break
+                if has_chord_r:
+                    break
+            if not has_chord_r:
+                chordless_rings_56.append((cyc, rset))
+
+        if chordless_rings_56:
+            adj_list_g: Dict[str, List[str]] = {k: list(v) for k, v in adj.items()}
+            bond_orders_g: Dict[Tuple[str, str], float] = {}
+            for bd_o in bonds:
+                ov_g = float(bd_o.get("order", 1.0))
+                bond_orders_g[(bd_o["b"], bd_o["e"])] = ov_g
+                bond_orders_g[(bd_o["e"], bd_o["b"])] = ov_g
+            for bd in bonds:
+                ord_v = float(bd.get("order", 1.0))
+                if abs(ord_v - 2.0) >= 0.2 and abs(ord_v - 1.5) >= 0.2:
+                    continue
+                u, v = bd["b"], bd["e"]
+                if u not in nodes or v not in nodes:
+                    continue
+                containing = [cyc for cyc, rset in chordless_rings_56 if u in rset and v in rset]
+                if not containing:
+                    continue
+                p1 = (nodes[u]["x"], nodes[u]["y"])
+                p2 = (nodes[v]["x"], nodes[v]["y"])
+                dx_d, dy_d = p2[0] - p1[0], p2[1] - p1[1]
+                L_d = math.hypot(dx_d, dy_d)
+                if L_d < 1e-5:
+                    continue
+                hint = _compute_double_side_hint(
+                    ord_v,
+                    str(bd.get("double_position", "")),
+                    u,
+                    v,
+                    p1,
+                    p2,
+                    adj_list_g,
+                    lambda nid: (nodes[nid]["x"], nodes[nid]["y"]),
+                    bond_orders=bond_orders_g,
+                )
+                if abs(hint) < 0.5:
+                    continue
+                nx_d, ny_d = -dy_d / L_d, dx_d / L_d
+                ox_d, oy_d = (nx_d, ny_d) if hint >= 0.0 else (-nx_d, -ny_d)
+                mx_d, my_d = 0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])
+                inside_any = False
+                for cyc in containing:
+                    cx_r = sum(nodes[rn]["x"] for rn in cyc) / len(cyc)
+                    cy_r = sum(nodes[rn]["y"] for rn in cyc) / len(cyc)
+                    if (cx_r - mx_d) * ox_d + (cy_r - my_d) * oy_d > 0.0:
+                        inside_any = True
+                        break
+                if not inside_any:
+                    errors.append({
+                        "code": "ring_double_bond_outside",
+                        "bond_id": bd["id"],
+                        "atoms": [u, v],
+                        "double_position": bd.get("double_position", ""),
+                    })
+
         # 3. Non-bonded atom clearance (>= 0.50 BL)
         nids = sorted(nodes.keys())
         for i in range(len(nids)):
@@ -913,6 +1016,46 @@ def _validate_geometry_page(
         rect_t, txt = _rect_from_t_elem(t, tx, ty, just, default_size)
         if txt:
             all_label_rects.append((f"cap_{t.attrib.get('id', '')}", rect_t, txt))
+
+    # 6a. Page-boundary overflow guard: every text/caption bbox must stay inside page bounds (1.0 pt tolerance)
+    page_bounds: Optional[Tuple[float, float, float, float]] = None
+    if "Width" in page.attrib and "Height" in page.attrib:
+        try:
+            pw_v = float(page.attrib["Width"])
+            ph_v = float(page.attrib["Height"])
+            if pw_v > 0.0 and ph_v > 0.0:
+                page_bounds = (0.0, 0.0, pw_v, ph_v)
+        except ValueError:
+            page_bounds = None
+    if page_bounds is None and "BoundingBox" in page.attrib:
+        parts_pbb = page.attrib["BoundingBox"].strip().split()
+        if len(parts_pbb) >= 4:
+            try:
+                bx0_p, by0_p, bx1_p, by1_p = (
+                    float(parts_pbb[0]),
+                    float(parts_pbb[1]),
+                    float(parts_pbb[2]),
+                    float(parts_pbb[3]),
+                )
+                if bx1_p > bx0_p and by1_p > by0_p:
+                    page_bounds = (bx0_p, by0_p, bx1_p, by1_p)
+            except ValueError:
+                page_bounds = None
+    if page_bounds is None and root_bbox is not None and root_bbox[2] > root_bbox[0] and root_bbox[3] > root_bbox[1]:
+        page_bounds = root_bbox
+
+    if page_bounds is not None:
+        px0_b, py0_b, px1_b, py1_b = page_bounds
+        tol_b = 1.0
+        for oid, (rx0, ry0, rx1, ry1), txt in all_label_rects:
+            if rx0 < px0_b - tol_b or rx1 > px1_b + tol_b or ry0 < py0_b - tol_b or ry1 > py1_b + tol_b:
+                errors.append({
+                    "code": "text_overflows_page",
+                    "id": oid,
+                    "text": txt,
+                    "rect": [round(rx0, 2), round(ry0, 2), round(rx1, 2), round(ry1, 2)],
+                    "page_bounds": [round(px0_b, 2), round(py0_b, 2), round(px1_b, 2), round(py1_b, 2)],
+                })
 
     # 6b. Check curved <arrow AngularSize=...> circle radius consistency and interior label crossings
     atom_label_rects = [

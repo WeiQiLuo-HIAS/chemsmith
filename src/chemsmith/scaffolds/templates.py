@@ -46,42 +46,45 @@ _CHAIR_1C4_COORDS: Dict[str, Tuple[float, float]] = {
 }
 
 _HALF_CHAIR_4H5_COORDS: Dict[str, Tuple[float, float]] = {
-    "C4": (-1.09533535, -0.57587705),
-    "C5": (-0.12940952, -0.31705801),
-    "O5": (+0.83651630, -0.57587705),
-    "C3": (-0.83651630, +0.39006782),
-    "C2": (+0.12940952, +0.64888685),
-    "C1": (+1.09533535, +0.39006782),
+    # Authentic 60-deg-sidewall pyranosyl 4H5 half-chair (W = 2.4290 BL matching CHAIR_4C1, H = 1.1301 BL, all 6 edges = 1.0000 BL).
+    "C4": (-1.2145, -0.5651),
+    "C5": (-0.2500, -0.3010),
+    "O5": (+0.7145, -0.5651),
+    "C1": (+1.2145, +0.3010),
+    "C2": (+0.2500, +0.5651),
+    "C3": (-0.7145, +0.3010),
 }
 
 _HALF_CHAIR_5H4_COORDS: Dict[str, Tuple[float, float]] = {
-    "O5": (+0.28678822, -0.15075698),
-    "C1": (+1.25271404, -0.40957602),
-    "C2": (+0.67913761, +0.40957602),
-    "C3": (-0.28678822, +0.15075698),
-    "C4": (-1.25271404, +0.40957602),
-    "C5": (-0.67913761, -0.40957602),
+    # Exact 60-deg-sidewall L-series 5H4 half-chair mirror (W = 2.4290 BL, H = 1.1301 BL, all 6 edges = 1.0000 BL, O5 top-center).
+    "C4": (-1.2145, +0.5651),
+    "C5": (-0.7145, -0.3010),
+    "O5": (+0.2500, -0.5651),
+    "C1": (+1.2145, -0.3010),
+    "C2": (+0.7145, +0.5651),
+    "C3": (-0.2500, +0.3010),
 }
 
 _OXO_HALF_CHAIR_4H3_COORDS: Dict[str, Tuple[float, float]] = {
-    # Canonical 1.000-BL 15-deg-snap pyranosyl 4H3 oxocarbenium half-chair
-    # (exact ChemDraw half-chair proportions: all 6 ring edges = 1.000 BL, C4-C3 WedgeBegin, C3-C2 Bold, C2-C1 plain).
-    "C4": (-1.0953, -0.5694),
-    "C5": (-0.1294, -0.3106),
-    "O5": (+0.8365, -0.5694),
-    "C1": (+1.0953, +0.3969),
-    "C2": (+0.1294, +0.6557),
-    "C3": (-0.8365, +0.3969),
+    # Authentic 60-deg-sidewall pyranosyl 4H3 oxocarbenium half-chair
+    # (W = 2.4290 BL matching CHAIR_4C1, H = 1.1301 BL, all 6 ring edges = 1.0000 BL,
+    # C4->C3 WedgeBegin, C3-C2 Bold, C2->C1 WedgeEnd, O5=C1 inner double bond).
+    "C4": (-1.2145, -0.5651),
+    "C5": (-0.2500, -0.3010),
+    "O5": (+0.7145, -0.5651),
+    "C1": (+1.2145, +0.3010),
+    "C2": (+0.2500, +0.5651),
+    "C3": (-0.7145, +0.3010),
 }
 
 _OXO_HALF_CHAIR_3H4_COORDS: Dict[str, Tuple[float, float]] = {
-    # Exact 1.000-BL 15-deg-snap L-series 3H4 oxocarbenium half-chair mirror (O5 upright top-center).
-    "C4": (-1.0953, +0.5694),
-    "C5": (-0.8365, -0.3969),
-    "O5": (+0.1294, -0.6557),
-    "C1": (+1.0953, -0.3969),
-    "C2": (+0.8365, +0.5694),
-    "C3": (-0.1294, +0.3106),
+    # Exact 60-deg-sidewall L-series 3H4 oxocarbenium half-chair mirror (W = 2.4290 BL, H = 1.1301 BL, all 6 edges = 1.0000 BL, O5 top-center).
+    "C4": (-1.2145, +0.5651),
+    "C5": (-0.7145, -0.3010),
+    "O5": (+0.2500, -0.5651),
+    "C1": (+1.2145, -0.3010),
+    "C2": (+0.7145, +0.5651),
+    "C3": (-0.2500, +0.3010),
 }
 
 _HAWORTH_FURANOSE_COORDS: Dict[str, Tuple[float, float]] = {
@@ -216,8 +219,8 @@ OXO_HALF_CHAIR_4H3 = RingTemplate(
     role_order=_PYR_ROLES,
     coords=_OXO_HALF_CHAIR_4H3_COORDS,
     bold_edges=(("C2", "C3"),),
-    wedge_edges=(("C3", "C4"),),
-    notes="Oxocarbenium C1=[O+]5 4H3 half-chair (preserves C2 axial-up parity)",
+    wedge_edges=(("C3", "C4"), ("C1", "C2")),
+    notes="Oxocarbenium C1=[O+]5 4H3 half-chair (60-deg sidewall, preserves C2 axial-up parity)",
 )
 OXO_HALF_CHAIR_3H4 = RingTemplate(
     name="oxo_half_chair_3H4",
@@ -225,8 +228,8 @@ OXO_HALF_CHAIR_3H4 = RingTemplate(
     role_order=_PYR_ROLES,
     coords=_OXO_HALF_CHAIR_3H4_COORDS,
     bold_edges=(("C2", "C3"),),
-    wedge_edges=(("C3", "C4"),),
-    notes="Oxocarbenium C1=[O+]5 3H4 half-chair",
+    wedge_edges=(("C3", "C4"), ("C1", "C2")),
+    notes="Oxocarbenium C1=[O+]5 3H4 half-chair (60-deg sidewall)",
 )
 OXO_HALF_CHAIR_4H3_XFLIP = RingTemplate(
     name="oxo_half_chair_4H3_xflip",

@@ -160,10 +160,13 @@ _STYLE_PACK_ALIASES: Dict[str, str] = {
     "thesis_clean": "thesis_clean",
     "academic_thesis": "thesis_clean",
     "manuscript_clean": "thesis_clean",
+    "presentation": "presentation",
 }
 
 _INTENT_ALLOWED_KEYS = frozenset({
     "style_pack",
+    "style_role",
+    "color",
     "abbreviate",
     "balls",
     "orientations",
@@ -249,6 +252,8 @@ _SCENE_ALLOWED_KEYS = frozenset({
     "unsuccessful_titles", "unsuccessful_subtitles", "show_bottom_rule",
     "cycle_style", "col_spans",
     "convergent_branch", "convergent_branches",
+    "center_last_row", "max_box_width_bl", "rx_bl", "ry_bl", "elliptical",
+    "panel_label", "label", "style_role",
 }) | _OPT_TABLE_ALLOWED_KEYS
 
 _SLIDE_FRAME_ALLOWED_KEYS = frozenset({
@@ -259,6 +264,7 @@ _SLIDE_FRAME_ALLOWED_KEYS = frozenset({
 
 _SUBBLOCK_ALLOWED_KEYS = frozenset({
     "mol_indices", "scene", "card", "balls", "highlights", "annotations", "face_toward", "orientations", "children",
+    "style_role", "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
 })
 
 _BRANCH_ALLOWED_KEYS = _SUBBLOCK_ALLOWED_KEYS | _ARROW_ALLOWED_KEYS | frozenset({"arrow"})
@@ -276,6 +282,7 @@ _ORIENTATION_ENTRY_ALLOWED_KEYS = frozenset({
     "flip_y",
     "align_core",
     "color",
+    "style_role",
 })
 
 
@@ -319,7 +326,8 @@ _TOP_RXN_ALLOWED_KEYS = frozenset({
 
 _SCOPE_NESTED_ITEM_ALLOWED_KEYS = frozenset({
     "smiles", "sugar_spec", "ir", "title", "subtitle", "yield",
-    "mol", "text", "size", "face", "color",
+    "mol", "text", "size", "face", "color", "style_role",
+    "intent", "display_intent", "panel_label", "label", "max_box_width_bl",
 })
 
 _LEGEND_ALLOWED_KEYS = frozenset({
@@ -525,6 +533,10 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
 
     reject_unknown_keys(sc, _SCENE_ALLOWED_KEYS, path)
 
+    for bkey in ("center_last_row", "elliptical"):
+        if bkey in sc and sc[bkey] is not None and not isinstance(sc[bkey], bool):
+            raise ValueError(f"Field '{path}.{bkey}' must be a bool.")
+
     if "slide_frame" in sc and sc["slide_frame"] is not None:
         sf = sc["slide_frame"]
         if isinstance(sf, dict):
@@ -572,6 +584,11 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
             b_dict["orientations"] = _validate_orientations(b_dict["orientations"], path=f"{b_path}.orientations")
         if b_dict.get("scene") is not None:
             b_dict["scene"] = normalize_and_validate_scene(b_dict["scene"], path=f"{b_path}.scene")
+        for nested_ik in ("intent", "display_intent"):
+            if b_dict.get(nested_ik) is not None:
+                b_dict[nested_ik] = normalize_and_validate_intent(
+                    b_dict[nested_ik], path=f"{b_path}.{nested_ik}"
+                )
 
     for list_key in ("blocks", "children"):
         if list_key in sc and sc[list_key] is not None:
@@ -588,11 +605,19 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
                         {k: v for k, v in blk.items() if k in _SCENE_ALLOWED_KEYS},
                         path=b_path,
                     )
-                    for k_extra in ("mol_indices", "card", "balls", "highlights", "annotations", "face_toward", "orientations"):
+                    for k_extra in (
+                        "mol_indices", "card", "balls", "highlights", "annotations", "face_toward", "orientations",
+                        "style_role", "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
+                    ):
                         if k_extra in blk:
                             blk_n[k_extra] = blk[k_extra]
                     if "orientations" in blk_n:
                         blk_n["orientations"] = _validate_orientations(blk_n["orientations"], path=f"{b_path}.orientations")
+                    for nested_ik in ("intent", "display_intent"):
+                        if blk_n.get(nested_ik) is not None:
+                            blk_n[nested_ik] = normalize_and_validate_intent(
+                                blk_n[nested_ik], path=f"{b_path}.{nested_ik}"
+                            )
                     norm_list.append(blk_n)
                 else:
                     reject_unknown_keys(blk, _SUBBLOCK_ALLOWED_KEYS, b_path)
@@ -695,6 +720,8 @@ class DisplayIntent:
     """Zero-coordinate Agent control surface over visual presentation."""
 
     style_pack: str = "standard_acs"
+    style_role: Optional[str] = None
+    color: Optional[str] = None
     abbreviate: Dict[str, Any] = field(
         default_factory=lambda: {"auto_fold": True, "expand": [], "force_abbreviate": {}}
     )
@@ -714,6 +741,8 @@ class DisplayIntent:
         clean = normalize_and_validate_intent(data)
         return cls(
             style_pack=str(clean.get("style_pack", "standard_acs")),
+            style_role=clean.get("style_role"),
+            color=clean.get("color"),
             abbreviate=dict(clean.get("abbreviate", {"auto_fold": True, "expand": [], "force_abbreviate": {}})),
             balls=list(clean.get("balls", [])),
             orientations=dict(clean.get("orientations", {})),

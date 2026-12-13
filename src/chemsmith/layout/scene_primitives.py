@@ -135,6 +135,167 @@ def scene_bbox(scene: Any, style: Dict[str, Any], pad: float = 0.0) -> Tuple[flo
     return (min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
 
 
+def _estimate_rich_width_cjk_aware(spans: List[Dict[str, Any]], default_size: float = 14.0) -> float:
+    """Estimate single- or multi-line max width (pt), accounting for bold and CJK/fullwidth glyphs."""
+    if not spans:
+        return 0.0
+    base_w = estimate_spans_width_height(spans, default_size=default_size)[0]
+    lines_w: List[float] = [0.0]
+    for sp in spans:
+        sz = float(sp.get("size", default_size))
+        fc = int(sp.get("face", 0))
+        script_scale = 0.68 if (fc & 96) else 1.0
+        bold_scale = 1.05 if (fc & 1) else 1.0
+        parts = str(sp.get("text", "")).split("\n")
+        for idx_p, part in enumerate(parts):
+            if idx_p > 0:
+                lines_w.append(0.0)
+            acc = 0.0
+            for ch in part:
+                cp = ord(ch)
+                if cp >= 0x2E80:
+                    acc += 1.00 * sz * script_scale
+                elif ch in "WM@%":
+                    acc += 0.78 * sz * script_scale * bold_scale
+                elif ch in "ilI1.,;:!|'()[] ":
+                    acc += 0.36 * sz * script_scale * bold_scale
+                else:
+                    acc += 0.57 * sz * script_scale * bold_scale
+            lines_w[-1] += acc
+    return max(base_w, max(lines_w, default=0.0))
+
+
+def _tokenize_rich_paragraph(para: str) -> List[Tuple[str, bool]]:
+    """Split a rich-text paragraph into (token, had_space_before) pairs without breaking {...} blocks."""
+    tokens: List[Tuple[str, bool]] = []
+    n = len(para)
+    i = 0
+    buf: List[str] = []
+    had_space = False
+    brace_depth = 0
+
+    def _flush() -> None:
+        nonlocal had_space
+        if buf:
+            tokens.append(("".join(buf), had_space))
+            buf.clear()
+            had_space = False
+
+    while i < n:
+        ch = para[i]
+        if ch == "{":
+            brace_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if brace_depth > 0:
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch in (" ", "\t"):
+            _flush()
+            while i < n and para[i] in (" ", "\t"):
+                i += 1
+            had_space = True
+            continue
+
+        # Keep ** / * markdown markers attached to adjacent non-space text
+        if para.startswith("**", i):
+            buf.append("**")
+            i += 2
+            continue
+
+        cp = ord(ch)
+        # CJK / fullwidth characters can break cleanly between characters
+        if cp >= 0x2E80:
+            if ch in "，。、；：！？）》】」』":
+                buf.append(ch)
+                _flush()
+            else:
+                if buf and not (len(buf) == 1 and buf[0] in ("**", "*", "（", "(", "《", "【", "「", "『")):
+                    _flush()
+                buf.append(ch)
+                if ch not in "（《【「『":
+                    _flush()
+            i += 1
+            continue
+
+        buf.append(ch)
+        # Allow soft breaks after punctuation / slash separators inside long unspaced formulas
+        if ch in (",", ";", "/") and (i + 1 < n) and para[i + 1] not in (" ", "\t", "*", ")", "]", "}"):
+            _flush()
+        i += 1
+
+    _flush()
+    return tokens
+
+
+def wrap_rich_text(
+    text: str,
+    max_width_pt: float,
+    *,
+    size: float = 12.0,
+    face: int = 0,
+    style: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Wrap rich-text cleanly to max_width_pt preserving existing newlines, {...} markup, and CJK/word boundaries."""
+    raw = str(text or "")
+    if not raw or max_width_pt <= 1.0:
+        return raw
+
+    def _w(cand: str) -> float:
+        sp = parse_rich_text(cand, default_size=size, default_face=face, style=style)
+        return _estimate_rich_width_cjk_aware(sp, default_size=size)
+
+    out_lines: List[str] = []
+    for para in raw.split("\n"):
+        para_s = para.strip()
+        if not para_s:
+            out_lines.append("")
+            continue
+        if _w(para_s) <= max_width_pt:
+            out_lines.append(para_s)
+            continue
+
+        tokens = _tokenize_rich_paragraph(para_s)
+        cur = ""
+        for tok, sp_before in tokens:
+            if not cur:
+                cand = tok
+            else:
+                sep = " " if sp_before else ""
+                cand = cur + sep + tok
+            if not cur:
+                cur = cand
+                continue
+            if _w(cand) <= max_width_pt:
+                cur = cand
+            else:
+                out_lines.append(cur.rstrip())
+                cur = tok.lstrip()
+        if cur:
+            # Hard-split an overlong single token only if it has no {...} markup
+            if _w(cur) > max_width_pt and "{" not in cur and "}" not in cur and "*" not in cur:
+                chunk = ""
+                for ch in cur:
+                    if chunk and _w(chunk + ch) > max_width_pt:
+                        out_lines.append(chunk)
+                        chunk = ch
+                    else:
+                        chunk += ch
+                if chunk:
+                    out_lines.append(chunk)
+            else:
+                out_lines.append(cur.rstrip())
+    return "\n".join(out_lines)
+
+
 def build_curved_arrow_spec(
     p0: Tuple[float, float],
     p1: Tuple[float, float],
@@ -159,7 +320,8 @@ def build_curved_arrow_spec(
     my = 0.5 * (p0[1] + p1[1])
     h = curvature * chord
     apex = (mx + h * nx, my + h * ny)
-    out_dir = (nx if h >= 0 else -nx, ny if h >= 0 else -ny)
+    sgn_h = 1.0 if h >= 0 else -1.0
+    out_dir = (sgn_h * nx, sgn_h * ny)
 
     if abs(h) < 0.5:
         arr = {
@@ -176,14 +338,19 @@ def build_curved_arrow_spec(
         return arr, apex, out_dir
 
     r = ((0.5 * chord) ** 2 + h ** 2) / (2.0 * abs(h))
-    sgn_h = 1.0 if h > 0 else -1.0
     cx = mx + (h - sgn_h * r) * nx
     cy = my + (h - sgn_h * r) * ny
-    theta_half = math.atan2(0.5 * chord, max(1e-6, r - abs(h)))
+    # Exact full-range half-sweep (handles both |curvature| <= 0.5 and |curvature| > 0.5 without sign flip)
+    theta_half = math.atan2(0.5 * chord, r - abs(h))
     sweep_deg = 2.0 * math.degrees(theta_half)
-    # Screen y-down cross product: > 0 means p0->p1 sweeps clockwise -> ChemDraw negative AngularSize
-    cr = (p0[0] - cx) * (p1[1] - cy) - (p0[1] - cy) * (p1[0] - cx)
-    ang_size = -sweep_deg if cr > 0 else sweep_deg
+    # Walking p0 -> apex -> p1: h > 0 bows toward screen-left (uy, -ux) -> CW sweep (negative AngularSize);
+    # h < 0 bows toward screen-right (-uy, ux) -> CCW sweep (positive AngularSize).
+    ang_size = -sweep_deg if h > 0 else sweep_deg
+    # Guarantee out_dir points strictly outward from arc center through drawn apex (convex exterior normal)
+    odx, ody = apex[0] - cx, apex[1] - cy
+    od_len = math.hypot(odx, ody)
+    if od_len > 1e-6:
+        out_dir = (odx / od_len, ody / od_len)
     arr = {
         "tail": p0,
         "head": p1,
@@ -737,16 +904,26 @@ def apply_annotations(
             )
             scene.arrows.append(arr)
             if ann.get("label"):
+                lbl_sz = float(ann.get("label_size", max(11.0, label_size - 2.0)))
                 ldist = float(ann.get("label_offset_bl", 0.55)) * bond_len
                 lx = apex[0] + out_dir[0] * ldist + float(ann.get("label_dx_bl", 0.0)) * bond_len
-                ly = apex[1] + out_dir[1] * ldist + float(ann.get("label_dy_bl", 0.0)) * bond_len + (0.45 * label_size if out_dir[1] >= 0 else -0.15 * label_size)
+                if out_dir[1] > 0.25:
+                    y_adj = 0.72 * lbl_sz
+                elif out_dir[1] < -0.25:
+                    y_adj = -0.15 * lbl_sz
+                else:
+                    y_adj = 0.30 * lbl_sz
+                ly = apex[1] + out_dir[1] * ldist + float(ann.get("label_dy_bl", 0.0)) * bond_len + y_adj
+                default_just = (
+                    "Left" if out_dir[0] > 0.45 else ("Right" if out_dir[0] < -0.45 else "Center")
+                )
                 scene.captions.append({
                     "text": ann["label"],
                     "x": lx,
                     "y": ly,
-                    "justification": ann.get("label_just", "Center"),
+                    "justification": ann.get("label_just", default_just),
                     "color_idx": default_col,
-                    "size": float(ann.get("label_size", max(11.0, label_size - 2.0))),
+                    "size": lbl_sz,
                 })
 
         elif kind == "steric_shield":
@@ -1313,8 +1490,10 @@ def _build_three_line_optimization_table(
 
     if footnote:
         fn_size = max(10.0, cell_size - 1.5)
+        fn_max_w = max(80.0, (x1 - x0) - 8.0)
+        fn_wrapped = wrap_rich_text(footnote, fn_max_w, size=fn_size, face=0, style=style)
         captions.append({
-            "text": footnote,
+            "text": fn_wrapped,
             "x": x0 + 4.0,
             "y": body_bot_y + 1.20 * fn_size,
             "justification": "Left",
@@ -1560,8 +1739,10 @@ def build_optimization_table(
 
     if footnote:
         fn_size = max(10.5, label_size - 2.0)
+        fn_max_w = max(80.0, (x1 - x0) - 2.0 * pad_x)
+        fn_wrapped = wrap_rich_text(str(footnote), fn_max_w, size=fn_size, face=0, style=style)
         captions.append({
-            "text": footnote,
+            "text": fn_wrapped,
             "x": x0 + pad_x,
             "y": y1 + 1.15 * fn_size,
             "justification": "Left",
@@ -2115,8 +2296,10 @@ def layout_three_line_scope(
     if footnote:
         fn_sz = max(10.5, label_size - 2.0)
         fn_align = str(scene_spec.get("footnote_align", "right")).lower()
+        fn_max_w = max(80.0, (x1 - x0) - 0.50 * bond_len)
+        fn_wrapped = wrap_rich_text(str(footnote), fn_max_w, size=fn_sz, face=0, style=style)
         sc.captions.append({
-            "text": str(footnote),
+            "text": fn_wrapped,
             "x": x1 - 0.25 * bond_len if fn_align == "right" else x0 + 0.25 * bond_len,
             "y": y_bot + 1.25 * fn_sz,
             "justification": "Right" if fn_align == "right" else "Left",
@@ -2510,6 +2693,185 @@ def _ray_dist_to_rel_box(
     return max(0.0, min(tx, ty))
 
 
+def _boundary_anchor_candidates(
+    vis_box: Tuple[float, float, float, float],
+    target_pt: Tuple[float, float],
+    clearances: Tuple[float, ...] = (10.5, 12.0, 9.2, 13.2),
+) -> List[Tuple[Tuple[float, float], Tuple[float, float], float]]:
+    """Return candidate (anchor_pt, closest_box_pt, clearance) points around vis_box facing target_pt."""
+    x0, y0, x1, y1 = vis_box
+    tx, ty = target_pt
+    out: List[Tuple[Tuple[float, float], Tuple[float, float], float]] = []
+    qx = max(x0, min(tx, x1))
+    qy = max(y0, min(ty, y1))
+    dx, dy = tx - qx, ty - qy
+    dlen = math.hypot(dx, dy)
+    for cl in clearances:
+        if dlen > 1e-4:
+            out.append(((qx + cl * dx / dlen, qy + cl * dy / dlen), (qx, qy), cl))
+        if tx < x0:
+            for f in (0.25, 0.50, 0.75):
+                py = y0 + f * (y1 - y0)
+                out.append(((x0 - cl, py), (x0, py), cl))
+        if tx > x1:
+            for f in (0.25, 0.50, 0.75):
+                py = y0 + f * (y1 - y0)
+                out.append(((x1 + cl, py), (x1, py), cl))
+        if ty < y0:
+            for f in (0.25, 0.50, 0.75):
+                px = x0 + f * (x1 - x0)
+                out.append(((px, y0 - cl), (px, y0), cl))
+        if ty > y1:
+            for f in (0.25, 0.50, 0.75):
+                px = x0 + f * (x1 - x0)
+                out.append(((px, y1 + cl), (px, y1), cl))
+    return out
+
+
+def _refit_unpaired_io_arc(
+    io_kind: str,
+    vis_box: Tuple[float, float, float, float],
+    s_deg: float,
+    e_deg: float,
+    rx: float,
+    ry: float,
+    cw_sgn: float,
+    bond_len: float,
+    io_col: int,
+    branch_lw: float,
+    other_rects: List[Tuple[float, float, float, float]],
+) -> Optional[Dict[str, Any]]:
+    """Fit an exact tangent circular branch arc anchored 8-14 pt from vis_box edge into/out of the main cycle."""
+    fracs = (
+        (0.24, 0.34, 0.42, 0.50, 0.58, 0.66, 0.74, 0.82)
+        if io_kind == "in"
+        else (0.18, 0.26, 0.34, 0.42, 0.50, 0.58, 0.66, 0.76)
+    )
+    bx_cx = 0.5 * (vis_box[0] + vis_box[2])
+    bx_cy = 0.5 * (vis_box[1] + vis_box[3])
+    best_valid: Optional[Dict[str, Any]] = None
+    best_valid_score: Optional[float] = None
+    best_fb: Optional[Dict[str, Any]] = None
+    best_fb_key: Optional[Tuple[float, float]] = None
+
+    for frac_m in fracs:
+        t_m = s_deg + frac_m * (e_deg - s_deg)
+        m_pt, t_hat, n_hat = _ellipse_frame(t_m, rx, ry, cw_sgn)
+        cands = _boundary_anchor_candidates(vis_box, m_pt)
+        for p_anc, q_box, cl in cands:
+            if (p_anc[0] / max(rx, 1.0)) ** 2 + (p_anc[1] / max(ry, 1.0)) ** 2 < 1.0 - 1e-3:
+                continue
+            d_box = _pt_to_rect_signed_dist(p_anc[0], p_anc[1], vis_box)
+            if not (8.0 <= d_box <= 14.2):
+                continue
+            rx_v = p_anc[0] - m_pt[0]
+            ry_v = p_anc[1] - m_pt[1]
+            u = rx_v * t_hat[0] + ry_v * t_hat[1]
+            v = rx_v * n_hat[0] + ry_v * n_hat[1]
+            if v <= 5.0:
+                continue
+            if io_kind == "in" and u >= -3.0:
+                continue
+            if io_kind == "out" and u <= 3.0:
+                continue
+            r = (u * u + v * v) / (2.0 * v)
+            if r < 10.0 or r > 18.0 * bond_len:
+                continue
+            phi_rad = math.atan2(abs(u), r - v)
+            phi_deg = math.degrees(phi_rad)
+            arc_len = r * phi_rad
+            if not (14.0 <= phi_deg <= 128.0) or arc_len < 16.0:
+                continue
+
+            c_b = (m_pt[0] + r * n_hat[0], m_pt[1] + r * n_hat[1])
+            cp, sp_v = math.cos(phi_rad), math.sin(phi_rad)
+            hm = 0.5 * phi_rad
+            if io_kind == "in":
+                arr_c = _make_circular_arc_spec(
+                    p_anc, m_pt, c_b, r, phi_deg,
+                    color_idx=io_col, line_width=branch_lw, head_type="", head_size=0,
+                )
+                end_dir = (-cp * t_hat[0] + sp_v * n_hat[0], -cp * t_hat[1] + sp_v * n_hat[1])
+                leave_dir = (-end_dir[0], -end_dir[1])
+                ox, oy = p_anc[0] - bx_cx, p_anc[1] - bx_cy
+                oln = math.hypot(ox, oy) or 1.0
+                aim_dot = (leave_dir[0] * ox + leave_dir[1] * oy) / oln
+                if aim_dot < -0.30:
+                    continue
+                apex_p = (
+                    m_pt[0] + r * (1.0 - math.cos(hm)) * n_hat[0] - r * math.sin(hm) * t_hat[0],
+                    m_pt[1] + r * (1.0 - math.cos(hm)) * n_hat[1] - r * math.sin(hm) * t_hat[1],
+                )
+                p_tail, p_head = p_anc, m_pt
+                skip_t, skip_h = 0, 2
+            else:
+                arr_c = _make_circular_arc_spec(
+                    m_pt, p_anc, c_b, r, phi_deg,
+                    color_idx=io_col, line_width=branch_lw, head_type="Full", head_size=880,
+                )
+                end_dir = (cp * t_hat[0] + sp_v * n_hat[0], cp * t_hat[1] + sp_v * n_hat[1])
+                tbx, tby = q_box[0] - p_anc[0], q_box[1] - p_anc[1]
+                tbl = math.hypot(tbx, tby) or 1.0
+                aim_dot = (end_dir[0] * tbx + end_dir[1] * tby) / tbl
+                if aim_dot < 0.28:
+                    continue
+                apex_p = (
+                    m_pt[0] + r * (1.0 - math.cos(hm)) * n_hat[0] + r * math.sin(hm) * t_hat[0],
+                    m_pt[1] + r * (1.0 - math.cos(hm)) * n_hat[1] + r * math.sin(hm) * t_hat[1],
+                )
+                p_tail, p_head = m_pt, p_anc
+                skip_t, skip_h = 2, 0
+
+            segs_c, _ = _sample_arrow_segments(arr_c, n_pts=20)
+            n_shaft = min(20, len(segs_c))
+            # Check clearance against own molecule vis_box
+            d_self = min((_seg_to_rect_signed_dist(s1, s2, vis_box) for s1, s2 in segs_c), default=1e9)
+            # Check clearance against all other nodes & molecules (excluding main-cycle touch end)
+            test_other = segs_c[skip_t:max(skip_t + 1, n_shaft - skip_h)] + segs_c[n_shaft:]
+            d_other = 1e9
+            for nr in other_rects:
+                for s1, s2 in test_other:
+                    ds = _seg_to_rect_signed_dist(s1, s2, nr)
+                    if ds < d_other:
+                        d_other = ds
+                        if d_other < -1.0:
+                            break
+                if d_other < -1.0:
+                    break
+
+            target_frac = 0.52 if io_kind == "in" else 0.46
+            score = (
+                0.35 * abs(phi_deg - 52.0)
+                + 1.4 * abs(cl - 11.0)
+                + 18.0 * abs(frac_m - target_frac)
+                + 0.08 * arc_len
+                - 10.0 * aim_dot
+            )
+            payload = {
+                "arr": arr_c,
+                "p_tail": p_tail,
+                "p_head": p_head,
+                "ext_pt": p_anc,
+                "apex_p": apex_p,
+                "t_hat": t_hat,
+                "n_hat": n_hat,
+                "end_dir": end_dir,
+                "merge_pt": m_pt,
+            }
+            if d_self >= 6.5 and d_other >= 6.5:
+                if best_valid_score is None or score < best_valid_score:
+                    best_valid_score = score
+                    best_valid = payload
+            elif best_valid is None:
+                margin = min(d_self - 6.5, d_other - 6.5)
+                fb_key = (margin, -score)
+                if best_fb_key is None or fb_key > best_fb_key:
+                    best_fb_key = fb_key
+                    best_fb = payload
+
+    return best_valid if best_valid is not None else best_fb
+
+
 def _place_snug_io_mol(
     rel_vis: Tuple[float, float, float, float],
     rel_full: Tuple[float, float, float, float],
@@ -2524,7 +2886,7 @@ def _place_snug_io_mol(
     req_arrow_clr: float = 8.5,
     avoid_tan_sgn: float = 0.0,
 ) -> Tuple[float, float]:
-    """Place an entering/leaving molecule snugly beside its branch arrow end (11-16 pt target gap)."""
+    """Place an entering/leaving molecule snugly beside its branch arrow end (10-14 pt target gap)."""
     def _norm(vx: float, vy: float) -> Tuple[float, float]:
         ln = math.hypot(vx, vy)
         return (vx / ln, vy / ln) if ln > 1e-6 else (1.0, 0.0)
@@ -2547,8 +2909,8 @@ def _place_snug_io_mol(
         (_rot(n_hat, -42.0), 11.0),
     ]
     mol_span = max(rel_vis[2] - rel_vis[0], rel_vis[3] - rel_vis[1], 40.0)
-    gaps = (11.0, 14.0, 18.0, 24.0, 32.0, 42.0, 56.0, 74.0, 96.0)
-    lat_fracs = (0.0, 0.22, -0.22, 0.45, -0.45, 0.72, -0.72)
+    gaps = (10.5, 12.5, 15.0, 19.0, 25.0, 33.0, 44.0, 58.0, 76.0)
+    lat_fracs = (0.0, 0.20, -0.20, 0.42, -0.42, 0.68, -0.68)
 
     best_valid_score: Optional[float] = None
     best_valid: Optional[Tuple[float, float]] = None
@@ -2637,12 +2999,19 @@ def layout_catalytic_cycle(
     titles = list(scene_spec.get("titles", []))
     title_sz_node = max(11.5, label_size - 1.0)
 
-    # Build uniform node descriptors (molecule index OR rich-text catalyst node dict)
+    # Build uniform node descriptors (molecule index, {mol: idx, ...} dict, OR rich-text catalyst node dict)
     node_entries: List[Dict[str, Any]] = []
     for k, item in enumerate(raw_nodes):
+        mol_idx_cand: Optional[int] = None
         if isinstance(item, int) and 0 <= item < len(asms):
-            b = asms[item].bbox(pad=0.18 * bond_len)
-            vb = _mol_visual_bbox(asms[item], 0.0, label_size)
+            mol_idx_cand = item
+        elif isinstance(item, dict) and item.get("mol") is not None and "text" not in item:
+            mi_c = int(item["mol"])
+            if 0 <= mi_c < len(asms):
+                mol_idx_cand = mi_c
+        if mol_idx_cand is not None:
+            b = asms[mol_idx_cand].bbox(pad=0.18 * bond_len)
+            vb = _mol_visual_bbox(asms[mol_idx_cand], 0.0, label_size)
             cx0 = 0.5 * (b[0] + b[2])
             cy0 = 0.5 * (b[1] + b[3])
             mol_rel_vis = (
@@ -2652,8 +3021,8 @@ def layout_catalytic_cycle(
                 max(b[3], vb[3]) - cy0,
             )
             full_rel_vis = mol_rel_vis
-            if item < len(titles) and titles[item]:
-                sp_t = parse_rich_text(str(titles[item]), default_size=title_sz_node, default_face=1, style=style)
+            if mol_idx_cand < len(titles) and titles[mol_idx_cand]:
+                sp_t = parse_rich_text(str(titles[mol_idx_cand]), default_size=title_sz_node, default_face=1, style=style)
                 ty_rel = mol_rel_vis[3] + 0.98 * label_size
                 t_rb = _caption_effective_bbox(sp_t, 0.0, ty_rel, "Center", title_sz_node)
                 full_rel_vis = (
@@ -2664,29 +3033,51 @@ def layout_catalytic_cycle(
                 )
             node_entries.append({
                 "kind": "mol",
-                "mol_idx": item,
+                "mol_idx": mol_idx_cand,
                 "bbox": b,
                 "vis_bbox": vb,
                 "mol_rel_vis": mol_rel_vis,
                 "full_rel_vis": full_rel_vis,
             })
         elif isinstance(item, dict):
-            txt = str(item.get("text", "Cat"))
+            raw_txt = str(item.get("text", "Cat"))
             tsz = float(item.get("size", label_size + 0.5))
-            sp = parse_rich_text(txt, default_size=tsz, default_face=int(item.get("face", 1)), style=style)
+            face_t = int(item.get("face", 1))
+            is_boxed = bool(item.get("box"))
+            raw_sub = str(item["subtitle"]) if item.get("subtitle") else ""
+            sub_sz = max(10.5, label_size - 2.0)
+
+            txt = raw_txt
+            sub_txt = raw_sub
+            if is_boxed:
+                max_bw_raw = item.get("max_box_width_bl", scene_spec.get("max_box_width_bl", 6.2))
+                if max_bw_raw is not None and float(max_bw_raw) > 0.0:
+                    max_box_w = float(max_bw_raw) * bond_len
+                    inner_max_w = max(3.2 * bond_len, max_box_w - 28.0)
+                    txt = wrap_rich_text(raw_txt, inner_max_w, size=tsz, face=face_t, style=style)
+                    if raw_sub:
+                        sub_txt = wrap_rich_text(raw_sub, inner_max_w, size=sub_sz, face=0, style=style)
+
+            sp = parse_rich_text(txt, default_size=tsz, default_face=face_t, style=style)
             tw, th = estimate_spans_width_height(sp, default_size=tsz)
             sub_tw, sub_th = 0.0, 0.0
-            if item.get("subtitle"):
-                sub_sz = max(10.5, label_size - 2.0)
-                sub_sp = parse_rich_text(str(item["subtitle"]), default_size=sub_sz, style=style)
+            if sub_txt:
+                sub_sp = parse_rich_text(sub_txt, default_size=sub_sz, style=style)
                 sub_tw, sub_th = estimate_spans_width_height(sub_sp, default_size=sub_sz)
-            pad_b = 0.45 * bond_len if item.get("box") else 0.25 * bond_len
-            bw = max(tw, sub_tw) + (28.0 if item.get("box") else 2.0 * pad_b)
-            bh = th + 2.0 * pad_b + ((sub_th + 0.55 * label_size) if item.get("subtitle") else 0.0)
+            pad_b = 0.45 * bond_len if is_boxed else 0.25 * bond_len
+            sub_gap = 0.35 * label_size if sub_txt else 0.0
+            content_h = th + sub_gap + sub_th
+            bw = max(tw, sub_tw) + (28.0 if is_boxed else 2.0 * pad_b)
+            bh = content_h + 2.0 * pad_b
             tb = (-0.5 * bw, -0.5 * bh, 0.5 * bw, 0.5 * bh)
             node_entries.append({
                 "kind": "text",
                 "spec": item,
+                "wrapped_text": txt,
+                "wrapped_subtitle": sub_txt,
+                "sub_sz": sub_sz,
+                "sub_gap": sub_gap,
+                "content_h": content_h,
                 "bbox": tb,
                 "vis_bbox": tb,
                 "mol_rel_vis": tb,
@@ -2855,9 +3246,12 @@ def layout_catalytic_cycle(
         if allow_ellipse and (r_circ >= 85.0 or bool(scene_spec.get("elliptical", False))):
             best_area = r_circ * r_circ
             best_pair: Optional[Tuple[float, float]] = None
-            for aspect in (0.68, 0.72, 0.76, 0.80, 0.85, 0.90):
+            # Enforce near-circular aspect ratio >= 0.85 to avoid stretched pancake cycles
+            for aspect in (0.85, 0.88, 0.92, 0.96, 1.04, 1.10, 1.16):
                 rx_e = _solve_min_rx(aspect, r_circ * 1.15)
                 ry_e = rx_e * aspect
+                if min(rx_e, ry_e) / max(rx_e, ry_e, 1e-6) < 0.85 - 1e-9:
+                    continue
                 area_e = rx_e * ry_e
                 if area_e < best_area:
                     best_area = area_e
@@ -2865,8 +3259,10 @@ def layout_catalytic_cycle(
             if best_pair is not None:
                 rx_e, ry_e = best_pair
                 force_ell = bool(scene_spec.get("elliptical", False))
-                if force_ell or ((rx_e - ry_e) >= 12.0 and (rx_e * ry_e) <= 0.88 * (r_circ * r_circ)):
+                if force_ell or ((abs(rx_e - ry_e) >= 10.0) and (rx_e * ry_e) <= 0.92 * (r_circ * r_circ)):
                     rx, ry = rx_e, ry_e
+        if min(rx, ry) / max(rx, ry, 1e-6) < 0.85:
+            rx, ry = r_circ, r_circ
 
     node_centers, _ = _compute_node_placements(rx, ry)
 
@@ -2942,24 +3338,30 @@ def layout_catalytic_cycle(
                     "rect_type": "RoundEdge",
                     "corner_radius": 450 if is_clean_arc else 500,
                 })
-            sub_y_off = -0.35 * label_size if sp_d.get("subtitle") else 0.0
+            txt_emit = ne.get("wrapped_text", str(sp_d.get("text", "")))
+            sub_emit = ne.get("wrapped_subtitle", str(sp_d.get("subtitle") or ""))
+            sub_sz_emit = float(ne.get("sub_sz", max(10.5, label_size - 2.0)))
+            sub_gap_emit = float(ne.get("sub_gap", 0.35 * label_size if sub_emit else 0.0))
+            th_emit = float(ne.get("th", 0.86 * tsz))
+            content_h_emit = float(ne.get("content_h", th_emit))
+            top_main = cy_m - 0.5 * content_h_emit
             captions.append({
-                "text": str(sp_d.get("text", "")),
+                "text": txt_emit,
                 "x": cx_m,
-                "y": cy_m + 0.34 * tsz + sub_y_off,
+                "y": top_main + 0.72 * tsz,
                 "justification": "Center",
                 "color_idx": tcol,
                 "face": int(sp_d.get("face", 1)),
                 "size": tsz,
             })
-            if sp_d.get("subtitle"):
+            if sub_emit:
                 captions.append({
-                    "text": str(sp_d["subtitle"]),
+                    "text": sub_emit,
                     "x": cx_m,
-                    "y": cy_m + 0.34 * tsz + 0.95 * label_size,
+                    "y": top_main + th_emit + sub_gap_emit + 0.72 * sub_sz_emit,
                     "justification": "Center",
                     "color_idx": _resolve_col(sp_d.get("subtitle_color", "muted_gray"), style, default=11),
-                    "size": max(10.5, label_size - 2.0),
+                    "size": sub_sz_emit,
                 })
 
     tangential_io_list = list(raw_io_list)
@@ -3139,6 +3541,7 @@ def layout_catalytic_cycle(
 
             assert best_tuple is not None
             arr_io, s_pt, e_pt, k_pt, t_hat, n_hat, in_dir, out_dir = best_tuple
+            pair_arr_idx = len(arrows)
             arrows.append(arr_io)
             step_io_kinds.setdefault(sk, set()).update({"in", "out"})
             step_branch_meta[sk] = {"mode": "pair", "kiss_pt": k_pt, "n_hat": n_hat, "t_hat": t_hat}
@@ -3147,23 +3550,25 @@ def layout_catalytic_cycle(
                 pending_io_mols.append({
                     "step": sk, "io_sp": in_sp, "io_kind": "in", "io_col": _resolve_col(in_sp.get("color", "fg"), style, default=3),
                     "ext_pt": s_pt, "end_dir": in_dir, "n_hat": n_hat, "t_hat": t_hat,
+                    "arr_idx": pair_arr_idx, "is_pair": True, "pair_col": io_col,
                 })
             if out_sp.get("mol") is not None:
                 pending_io_mols.append({
                     "step": sk, "io_sp": out_sp, "io_kind": "out", "io_col": _resolve_col(out_sp.get("color", "fg"), style, default=3),
                     "ext_pt": e_pt, "end_dir": out_dir, "n_hat": n_hat, "t_hat": t_hat,
+                    "arr_idx": pair_arr_idx, "is_pair": True, "pair_col": io_col,
                 })
             if in_sp.get("label"):
                 pending_io_labels.append({
                     "io_sp": in_sp, "io_kind": "in", "io_col": _resolve_col(in_sp.get("color", "fg"), style, default=3),
-                    "io_mol": in_sp.get("mol"), "arr_io": arr_io, "apex_io": k_pt, "out_io": n_hat,
+                    "io_mol": in_sp.get("mol"), "arr_io": arr_io, "arr_idx": pair_arr_idx, "apex_io": k_pt, "out_io": n_hat,
                     "p_tail": s_pt, "p_head": e_pt, "ext_pt": s_pt, "end_dir": in_dir, "n_hat": n_hat, "t_hat": t_hat,
                     "is_pair": True,
                 })
             if out_sp.get("label"):
                 pending_io_labels.append({
                     "io_sp": out_sp, "io_kind": "out", "io_col": _resolve_col(out_sp.get("color", "fg"), style, default=3),
-                    "io_mol": out_sp.get("mol"), "arr_io": arr_io, "apex_io": k_pt, "out_io": n_hat,
+                    "io_mol": out_sp.get("mol"), "arr_io": arr_io, "arr_idx": pair_arr_idx, "apex_io": k_pt, "out_io": n_hat,
                     "p_tail": s_pt, "p_head": e_pt, "ext_pt": e_pt, "end_dir": out_dir, "n_hat": n_hat, "t_hat": t_hat,
                     "is_pair": True,
                 })
@@ -3213,6 +3618,7 @@ def layout_catalytic_cycle(
 
             assert best_tuple is not None
             arr_io, s_pt, m_pt, apex_p, t_hat, n_hat, end_dir = best_tuple
+            in_arr_idx = len(arrows)
             arrows.append(arr_io)
             step_io_kinds.setdefault(sk, set()).add("in")
             step_branch_meta.setdefault(sk, {"mode": "in", "merge_pt": m_pt, "n_hat": n_hat, "t_hat": t_hat})
@@ -3221,11 +3627,12 @@ def layout_catalytic_cycle(
                 pending_io_mols.append({
                     "step": sk, "io_sp": in_sp, "io_kind": "in", "io_col": io_col,
                     "ext_pt": s_pt, "end_dir": end_dir, "n_hat": n_hat, "t_hat": t_hat,
+                    "arr_idx": in_arr_idx, "is_pair": False,
                 })
             if in_sp.get("label"):
                 pending_io_labels.append({
                     "io_sp": in_sp, "io_kind": "in", "io_col": io_col,
-                    "io_mol": in_sp.get("mol"), "arr_io": arr_io, "apex_io": apex_p, "out_io": n_hat,
+                    "io_mol": in_sp.get("mol"), "arr_io": arr_io, "arr_idx": in_arr_idx, "apex_io": apex_p, "out_io": n_hat,
                     "p_tail": s_pt, "p_head": m_pt, "ext_pt": s_pt, "end_dir": end_dir, "n_hat": n_hat, "t_hat": t_hat,
                     "is_pair": False,
                 })
@@ -3275,6 +3682,7 @@ def layout_catalytic_cycle(
 
             assert best_tuple is not None
             arr_io, m_pt, e_pt, apex_p, t_hat, n_hat, end_dir = best_tuple
+            out_arr_idx = len(arrows)
             arrows.append(arr_io)
             step_io_kinds.setdefault(sk, set()).add("out")
             step_branch_meta.setdefault(sk, {"mode": "out", "merge_pt": m_pt, "n_hat": n_hat, "t_hat": t_hat})
@@ -3283,21 +3691,23 @@ def layout_catalytic_cycle(
                 pending_io_mols.append({
                     "step": sk, "io_sp": out_sp, "io_kind": "out", "io_col": io_col,
                     "ext_pt": e_pt, "end_dir": end_dir, "n_hat": n_hat, "t_hat": t_hat,
+                    "arr_idx": out_arr_idx, "is_pair": False,
                 })
             if out_sp.get("label"):
                 pending_io_labels.append({
                     "io_sp": out_sp, "io_kind": "out", "io_col": io_col,
-                    "io_mol": out_sp.get("mol"), "arr_io": arr_io, "apex_io": apex_p, "out_io": n_hat,
+                    "io_mol": out_sp.get("mol"), "arr_io": arr_io, "arr_idx": out_arr_idx, "apex_io": apex_p, "out_io": n_hat,
                     "p_tail": m_pt, "p_head": e_pt, "ext_pt": e_pt, "end_dir": end_dir, "n_hat": n_hat, "t_hat": t_hat,
                     "is_pair": False,
                 })
 
-    # Place entering/leaving molecules snugly right beside their branch arrow ends (11-16 pt target gap)
+    # Place entering/leaving molecules snugly beside the cycle, then boundary-anchor branch arrows to their actual visual bboxes
     if pending_io_mols:
         pre_arrow_polys = [_sample_arrow_segments(arr, n_pts=28) for arr in arrows]
         occupied_mol_rects = list(node_vis_rects)
         title_sz_io = max(11.0, label_size - 1.5)
         steps_with_labels = {int(st["step"]) for st in pending_step_labels}
+        placed_io_records: List[Dict[str, Any]] = []
         for im in pending_io_mols:
             mi_io = int(im["io_sp"]["mol"])
             if not (0 <= mi_io < len(asms)):
@@ -3326,6 +3736,12 @@ def layout_catalytic_cycle(
             avoid_t = 0.0
             if int(im.get("step", -1)) in steps_with_labels:
                 avoid_t = -1.0 if im["io_kind"] == "out" else +1.0
+            own_aidx = int(im.get("arr_idx", -1))
+            # Avoid dodging own draft branch arrow that will be boundary-anchored right after placement
+            active_arrow_polys = [
+                poly for a_i, poly in enumerate(pre_arrow_polys)
+                if a_i != own_aidx
+            ]
             mc_x, mc_y = _place_snug_io_mol(
                 rel_vis,
                 rel_full,
@@ -3334,7 +3750,7 @@ def layout_catalytic_cycle(
                 im["n_hat"],
                 im["t_hat"],
                 occupied_mol_rects,
-                pre_arrow_polys,
+                active_arrow_polys,
                 req_node_clr=13.0,
                 req_arrow_clr=8.5,
                 avoid_tan_sgn=avoid_t,
@@ -3343,6 +3759,7 @@ def layout_catalytic_cycle(
             placed_mol_indices.append(mi_io)
             nb_io = asms[mi_io].bbox(pad=0.15 * bond_len)
             vb_io = _mol_visual_bbox(asms[mi_io], 0.0, label_size)
+            vis_box_fin = vb_io
             occ_box = (
                 min(nb_io[0], vb_io[0]),
                 min(nb_io[1], vb_io[1]),
@@ -3369,7 +3786,165 @@ def layout_catalytic_cycle(
                     max(occ_box[2], trb_f[2]),
                     max(occ_box[3], trb_f[3]),
                 )
+            occ_idx = len(occupied_mol_rects)
             occupied_mol_rects.append(occ_box)
+            placed_io_records.append({
+                "im": im,
+                "vis_box": vis_box_fin,
+                "occ_idx": occ_idx,
+            })
+
+        # Boundary-anchor unpaired in_mol / out_mol branch arrows directly to their placed molecule visual bboxes
+        pair_groups: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        for rec in placed_io_records:
+            im = rec["im"]
+            a_idx = int(im.get("arr_idx", -1))
+            if not (0 <= a_idx < len(arrows)):
+                continue
+            if im.get("is_pair"):
+                pair_groups.setdefault(a_idx, {})[im["io_kind"]] = rec
+                continue
+            sk_r = int(im["step"])
+            s_d_r, e_d_r, _, _ = arc_spans[sk_r]
+            other_rects_r = [r for r_i, r in enumerate(occupied_mol_rects) if r_i != rec["occ_idx"]]
+            refit = _refit_unpaired_io_arc(
+                im["io_kind"],
+                rec["vis_box"],
+                s_d_r,
+                e_d_r,
+                rx,
+                ry,
+                cw_sgn,
+                bond_len,
+                im["io_col"],
+                branch_lw,
+                other_rects_r,
+            )
+            if refit is not None:
+                arrows[a_idx] = refit["arr"]
+                step_branch_meta[sk_r] = {
+                    "mode": im["io_kind"],
+                    "merge_pt": refit["merge_pt"],
+                    "n_hat": refit["n_hat"],
+                    "t_hat": refit["t_hat"],
+                }
+                for lbl_item in pending_io_labels:
+                    if lbl_item.get("arr_idx") == a_idx and lbl_item.get("io_kind") == im["io_kind"]:
+                        lbl_item["arr_io"] = refit["arr"]
+                        lbl_item["apex_io"] = refit["apex_p"]
+                        lbl_item["out_io"] = refit["n_hat"]
+                        lbl_item["p_tail"] = refit["p_tail"]
+                        lbl_item["p_head"] = refit["p_head"]
+                        lbl_item["ext_pt"] = refit["ext_pt"]
+                        lbl_item["end_dir"] = refit["end_dir"]
+                        lbl_item["n_hat"] = refit["n_hat"]
+                        lbl_item["t_hat"] = refit["t_hat"]
+
+        # Refine paired kissing-arc endpoints so in_mol / out_mol endpoints also sit 8-14 pt from their visual bboxes
+        for a_idx, grp in pair_groups.items():
+            cur_arr = arrows[a_idx]
+            rec_in = grp.get("in")
+            rec_out = grp.get("out")
+            d_in_now = _pt_to_rect_signed_dist(cur_arr["tail"][0], cur_arr["tail"][1], rec_in["vis_box"]) if rec_in else 11.0
+            d_out_now = _pt_to_rect_signed_dist(cur_arr["head"][0], cur_arr["head"][1], rec_out["vis_box"]) if rec_out else 11.0
+            if (8.0 <= d_in_now <= 14.5) and (8.0 <= d_out_now <= 14.5):
+                continue
+            ref_rec = rec_in or rec_out
+            assert ref_rec is not None
+            im_ref = ref_rec["im"]
+            sk_p = int(im_ref["step"])
+            s_dp, e_dp, mid_dp, _ = arc_spans[sk_p]
+            pair_col = int(im_ref.get("pair_col", im_ref["io_col"]))
+            skip_occ = {r["occ_idx"] for r in grp.values()}
+            other_rects_p = [r for r_i, r in enumerate(occupied_mol_rects) if r_i not in skip_occ]
+            best_pair_cand = None
+            best_pair_score: Optional[float] = None
+            for frac_off in (0.0, -0.10, 0.10, -0.20, 0.20):
+                t_m = mid_dp + frac_off * (e_dp - s_dp)
+                p_mid, t_hat_p, n_hat_p = _ellipse_frame(t_m, rx, ry, cw_sgn)
+                for k_gap in (3.0, 5.0, 8.0, 12.0):
+                    k_pt = (p_mid[0] + k_gap * n_hat_p[0], p_mid[1] + k_gap * n_hat_p[1])
+                    for rg_bl in (1.6, 2.0, 2.5, 3.0, 3.6, 4.4):
+                        rg = rg_bl * bond_len
+                        c_g = (k_pt[0] + rg * n_hat_p[0], k_pt[1] + rg * n_hat_p[1])
+
+                        def _best_alpha_for_box(vis_b: Tuple[float, float, float, float], sign_t: float) -> Tuple[float, Tuple[float, float], float]:
+                            best_a, best_pt, best_err = 32.0, k_pt, 1e9
+                            for ad in range(18, 76, 3):
+                                ar = math.radians(ad)
+                                ca, sa = math.cos(ar), math.sin(ar)
+                                pt = (
+                                    k_pt[0] + rg * (1.0 - ca) * n_hat_p[0] + sign_t * rg * sa * t_hat_p[0],
+                                    k_pt[1] + rg * (1.0 - ca) * n_hat_p[1] + sign_t * rg * sa * t_hat_p[1],
+                                )
+                                dg = _pt_to_rect_signed_dist(pt[0], pt[1], vis_b)
+                                err = abs(dg - 11.0) + (25.0 if dg < 8.0 else 0.0)
+                                if err < best_err:
+                                    best_err = err
+                                    best_a, best_pt = float(ad), pt
+                            return best_a, best_pt, best_err
+
+                        if rec_in:
+                            a_in, s_pt_p, err_in = _best_alpha_for_box(rec_in["vis_box"], -1.0)
+                        else:
+                            a_in = 32.0
+                            ar_i = math.radians(a_in)
+                            s_pt_p = (
+                                k_pt[0] + rg * (1.0 - math.cos(ar_i)) * n_hat_p[0] - rg * math.sin(ar_i) * t_hat_p[0],
+                                k_pt[1] + rg * (1.0 - math.cos(ar_i)) * n_hat_p[1] - rg * math.sin(ar_i) * t_hat_p[1],
+                            )
+                            err_in = 0.0
+                        if rec_out:
+                            a_out, e_pt_p, err_out = _best_alpha_for_box(rec_out["vis_box"], +1.0)
+                        else:
+                            a_out = 32.0
+                            ar_o = math.radians(a_out)
+                            e_pt_p = (
+                                k_pt[0] + rg * (1.0 - math.cos(ar_o)) * n_hat_p[0] + rg * math.sin(ar_o) * t_hat_p[0],
+                                k_pt[1] + rg * (1.0 - math.cos(ar_o)) * n_hat_p[1] + rg * math.sin(ar_o) * t_hat_p[1],
+                            )
+                            err_out = 0.0
+                        if err_in + err_out > 6.5:
+                            continue
+                        arr_c = _make_circular_arc_spec(
+                            s_pt_p, e_pt_p, c_g, rg, a_in + a_out,
+                            color_idx=pair_col, line_width=branch_lw, head_type="Full", head_size=880,
+                        )
+                        segs_p, _ = _sample_arrow_segments(arr_c, n_pts=20)
+                        d_own = 1e9
+                        for rec_m in grp.values():
+                            for sp1, sp2 in segs_p:
+                                d_own = min(d_own, _seg_to_rect_signed_dist(sp1, sp2, rec_m["vis_box"]))
+                        if d_own < 6.5:
+                            continue
+                        d_oth = 1e9
+                        for nr in other_rects_p:
+                            for sp1, sp2 in segs_p:
+                                d_oth = min(d_oth, _seg_to_rect_signed_dist(sp1, sp2, nr))
+                        if d_oth < 6.0:
+                            continue
+                        sc_p = (err_in + err_out) * 3.0 + 0.15 * abs(a_in - a_out) + 0.3 * k_gap
+                        if best_pair_score is None or sc_p < best_pair_score:
+                            best_pair_score = sc_p
+                            ar_i, ar_o = math.radians(a_in), math.radians(a_out)
+                            in_d_p = (-math.cos(ar_i) * t_hat_p[0] + math.sin(ar_i) * n_hat_p[0], -math.cos(ar_i) * t_hat_p[1] + math.sin(ar_i) * n_hat_p[1])
+                            out_d_p = (math.cos(ar_o) * t_hat_p[0] + math.sin(ar_o) * n_hat_p[0], math.cos(ar_o) * t_hat_p[1] + math.sin(ar_o) * n_hat_p[1])
+                            best_pair_cand = (arr_c, s_pt_p, e_pt_p, k_pt, t_hat_p, n_hat_p, in_d_p, out_d_p)
+            if best_pair_cand is not None:
+                arr_c, s_pt_p, e_pt_p, k_pt, t_hat_p, n_hat_p, in_d_p, out_d_p = best_pair_cand
+                arrows[a_idx] = arr_c
+                step_branch_meta[sk_p] = {"mode": "pair", "kiss_pt": k_pt, "n_hat": n_hat_p, "t_hat": t_hat_p}
+                for lbl_item in pending_io_labels:
+                    if lbl_item.get("arr_idx") == a_idx:
+                        lbl_item["arr_io"] = arr_c
+                        lbl_item["apex_io"] = k_pt
+                        lbl_item["out_io"] = n_hat_p
+                        lbl_item["p_tail"] = s_pt_p
+                        lbl_item["p_head"] = e_pt_p
+                        lbl_item["ext_pt"] = s_pt_p if lbl_item.get("io_kind") == "in" else e_pt_p
+                        lbl_item["end_dir"] = in_d_p if lbl_item.get("io_kind") == "in" else out_d_p
+                        lbl_item["n_hat"] = n_hat_p
+                        lbl_item["t_hat"] = t_hat_p
 
     # Optional center caption inside catalytic ring (e.g. "Cu(I)/Cu(II)" or "Au(I) Cycle")
     if scene_spec.get("center_label"):

@@ -145,11 +145,26 @@ def _adiff_deg(a: float, b: float) -> float:
     return abs((a - b + 180.0) % 360.0 - 180.0)
 
 
+def _ring_double_pos(
+    b_xy: Tuple[float, float],
+    e_xy: Tuple[float, float],
+    ring_pts: List[Tuple[float, float]],
+) -> str:
+    """Return desktop-ChemDraw-exact DoublePosition ('Left'/'Right') placing offset stroke strictly inside ring_pts."""
+    cx = sum(p[0] for p in ring_pts) / len(ring_pts)
+    cy = sum(p[1] for p in ring_pts) / len(ring_pts)
+    mx = 0.5 * (b_xy[0] + e_xy[0])
+    my = 0.5 * (b_xy[1] + e_xy[1])
+    cross = (e_xy[0] - b_xy[0]) * (cy - my) - (e_xy[1] - b_xy[1]) * (cx - mx)
+    return "Left" if cross >= 0.0 else "Right"
+
+
 def derive_chair_exo_priors(
     rel_verts: Dict[str, Tuple[float, float]],
     is_xflip: bool = False,
     *,
     oxocarbenium: bool = False,
+    glycal: bool = False,
     is_1c4: bool = False,
 ) -> Dict[str, Dict[str, Tuple[Tuple[float, ...], float, bool]]]:
     """Derive vertical axial and parallel-projected equatorial lobes purely from 6 ring vertices.
@@ -195,21 +210,21 @@ def derive_chair_exo_priors(
         sgn_xf = -1.0 if is_xflip else 1.0
         if oxocarbenium:
             if not is_1c4:
-                # Canonical 1.000-BL 15-deg-snap 4H3 oxocarbenium half-chair (D-series):
-                # C5 eq UP (-105 deg), C4 eq DOWN (+165 deg), C3 eq UP (180 deg horizontal LEFT),
-                # C2 eq DOWN (+105 deg, BnO on left), C2 ax UP (-90 deg straight UP).
+                # Authentic 60-deg-sidewall 4H3 oxocarbenium half-chair (D-series):
+                # C5 eq UP (-118 deg), C4 eq DOWN (+165 deg), C3 eq UP (180 deg horizontal LEFT),
+                # C2 eq DOWN left-locked (~112-118 deg), C2 ax UP (-94 deg clearing O5+).
                 if role == "C5":
-                    eq_deg = sgn_xf * -105.0
+                    eq_deg = sgn_xf * -118.0
                 elif role == "C4":
                     eq_deg = sgn_xf * 165.0
                 elif role == "C3":
                     eq_deg = 180.0
                 elif role == "C2":
-                    eq_deg = sgn_xf * 105.0
+                    eq_deg = sgn_xf * 115.0
                     ax_deg = sgn_xf * -94.0
             else:
-                # Exact 1.000-BL 15-deg-snap 3H4 oxocarbenium half-chair mirror (L-series):
-                # C4 eq UP (-165 deg), C5 eq DOWN (180 deg), C2 eq UP (-15 deg), C3 eq DOWN (+105 deg).
+                # Exact 60-deg-sidewall 3H4 oxocarbenium half-chair mirror (L-series):
+                # C4 eq UP (-165 deg), C5 eq DOWN (180 deg), C2 eq UP (-15 deg), C3 eq DOWN (+115 deg).
                 if role == "C4":
                     eq_deg = sgn_xf * -165.0
                 elif role == "C5":
@@ -217,10 +232,30 @@ def derive_chair_exo_priors(
                 elif role == "C2":
                     eq_deg = sgn_xf * -15.0
                 elif role == "C3":
-                    eq_deg = sgn_xf * 105.0
+                    eq_deg = sgn_xf * 115.0
                     ax_deg = sgn_xf * -94.0
-            if min(_adiff_deg(eq_deg, ext1), _adiff_deg(eq_deg, ext2)) < 12.0:
-                eq_deg = sgn_xf * -165.0
+            if min(_adiff_deg(eq_deg, ext1), _adiff_deg(eq_deg, ext2)) < 14.0:
+                eq_deg = 180.0 if min(_adiff_deg(180.0, ext1), _adiff_deg(180.0, ext2)) >= 14.0 else (sgn_xf * -165.0)
+        elif glycal:
+            if not is_1c4:
+                # Authentic 60-deg-sidewall 4H5 endo-glycal half-chair (D-series):
+                # C5 eq UP (-118 deg), C4 eq DOWN (+165 deg), C3 eq UP (180 deg, avoids C2->C3 extension collinearity).
+                if role == "C5":
+                    eq_deg = sgn_xf * -118.0
+                elif role == "C4":
+                    eq_deg = sgn_xf * 165.0
+                elif role == "C3":
+                    eq_deg = 180.0
+            else:
+                # Exact 60-deg-sidewall 5H4 endo-glycal half-chair mirror (L-series)
+                if role == "C4":
+                    eq_deg = sgn_xf * -165.0
+                elif role == "C5":
+                    eq_deg = 180.0
+                elif role == "C3":
+                    eq_deg = sgn_xf * 115.0
+            if min(_adiff_deg(eq_deg, ext1), _adiff_deg(eq_deg, ext2)) < 14.0:
+                eq_deg = 180.0 if min(_adiff_deg(180.0, ext1), _adiff_deg(180.0, ext2)) >= 14.0 else (sgn_xf * -165.0)
 
         # Map screen-up vs screen-down to true chemical "up" vs "down"
         ax_is_chem_up = ax_screen_down if is_xflip else (not ax_screen_down)
@@ -230,7 +265,7 @@ def derive_chair_exo_priors(
             # Universal carbohydrate convention on 4C1 & 4H3: lock C2 equatorial-DOWN strictly DOWN-LEFT
             # (BnO on the left side, never flipping down-right toward C1 axial / radical / anomeric-H).
             if oxocarbenium:
-                eq_lobes = (-105.0, -94.0, -115.0) if is_xflip else (105.0, 94.0, 115.0)
+                eq_lobes = (-115.0, -118.0, -112.0) if is_xflip else (115.0, 118.0, 112.0)
             else:
                 eq_lobes = (-118.0, -126.0, -110.0) if is_xflip else (118.0, 126.0, 110.0)
         elif min_ext_ax > 60.0:
@@ -243,11 +278,11 @@ def derive_chair_exo_priors(
         # Crossing axial bonds get slightly longer base length so they emerge cleanly past crossed ring edge (and clear O5)
         is_cross_ax = (min_ext_ax > 60.0)
         if oxocarbenium and (not is_1c4) and role == "C2":
-            # In 4H3, C2 axial-UP crosses rear C5-O5 (dy=1.04 BL) and rises to 1.80 BL to cleanly clear O5+ and C5-C6
-            ax_len = 1.80
+            # In 4H3, C2 axial-UP crosses rear C5-O5 and rises cleanly above O5+ and C5-C6
+            ax_len = 1.75
         elif oxocarbenium and is_1c4 and role == "C3":
-            # In 3H4, C3 axial-UP crosses rear C5-O5 (dy=0.90 BL) and rises to 1.32 BL to cleanly clear O5+
-            ax_len = 1.32
+            # In 3H4, C3 axial-UP crosses rear C5-O5 and rises cleanly above O5+
+            ax_len = 1.38
         else:
             ax_len = 1.27 if is_cross_ax else 1.00
 
@@ -290,7 +325,7 @@ def chair_exo_lobes(
         verts = CHAIR_1C4_XFLIP_REL if is_1c4 else CHAIR_4C1_XFLIP_REL
     else:
         verts = CHAIR_1C4_REL if is_1c4 else CHAIR_4C1_REL
-    return derive_chair_exo_priors(verts, is_xflip=is_xflip, oxocarbenium=is_oxo, is_1c4=is_1c4)
+    return derive_chair_exo_priors(verts, is_xflip=is_xflip, oxocarbenium=is_oxo, glycal=is_glycal, is_1c4=is_1c4)
 
 
 # Canonical primary exocyclic bond vectors derived from 3D projection laws (angle_deg_y_down, length_bl)
@@ -964,14 +999,19 @@ class PyranoseChairPlugin:
             rx, ry = rel_verts[role]
             coords[amap[role]] = (rx * bond_len, ry * bond_len)
 
+        ring_pts_xy = [coords[amap[r]] for r in ("O5", "C1", "C2", "C3", "C4", "C5")]
         if is_xflip:
             # 3D X-axis flip: C5-O5 is Bold front (z=+10), C3-C2 is rear
             bond_styles: Dict[Tuple[str, str], Dict[str, Any]] = {
                 (c4, c5): {"display": "WedgeBegin", "b": c4, "e": c5},
                 (c5, o5): {"display": "Bold", "b": c5, "e": o5},
-                (o5, c1): {"display": "" if (is_oxocarbenium or is_endo_glycal) else "WedgeEnd", "b": o5, "e": c1},
+                (o5, c1): (
+                    {"display": "", "b": o5, "e": c1, "double_position": _ring_double_pos(coords[o5], coords[c1], ring_pts_xy)}
+                    if is_oxocarbenium
+                    else ({"display": "", "b": o5, "e": c1} if is_endo_glycal else {"display": "WedgeEnd", "b": o5, "e": c1})
+                ),
                 (c2, c1): (
-                    {"display": "", "b": c2, "e": c1, "double_position": "Right"}
+                    {"display": "", "b": c2, "e": c1, "double_position": _ring_double_pos(coords[c2], coords[c1], ring_pts_xy)}
                     if is_endo_glycal
                     else {"display": "", "b": c1, "e": c2}
                 ),
@@ -980,24 +1020,24 @@ class PyranoseChairPlugin:
             }
             z_overrides: Dict[Tuple[str, str], int] = {(c5, o5): 10}
         elif is_endo_glycal:
-            # 4H5/5H4 endo-glycal C1=C2: planar sp2 C1=C2 -> plain line with inner double bond
+            # 4H5/5H4 endo-glycal C1=C2: planar sp2 C1=C2 -> plain line with desktop-ChemDraw-exact inner double bond
             bond_styles = {
                 (c4, c3): {"display": "WedgeBegin", "b": c4, "e": c3},
                 (c3, c2): {"display": "Bold", "b": c3, "e": c2},
-                (c2, c1): {"display": "", "b": c2, "e": c1, "double_position": "Left"},
+                (c2, c1): {"display": "", "b": c2, "e": c1, "double_position": _ring_double_pos(coords[c2], coords[c1], ring_pts_xy)},
                 (c1, o5): {"display": "", "b": c1, "e": o5},
                 (o5, c5): {"display": "", "b": o5, "e": c5},
                 (c5, c4): {"display": "", "b": c5, "e": c4},
             }
             z_overrides = {(c3, c2): 10}
         elif is_oxocarbenium:
-            # Fixed canonical 4H3 / 3H4 oxocarbenium half-chair bond styles (matching OXO_HALF_CHAIR_4H3 template):
-            # C4->C3 WedgeBegin, C3-C2 Bold, C2-C1 plain (planar sp2 transition into C1=O5+, zero C2 notch!).
+            # Authentic 60-deg-sidewall 4H3 / 3H4 oxocarbenium half-chair bond styles:
+            # C4->C3 WedgeBegin, C3-C2 Bold, C2->C1 WedgeEnd (flush Bold miter), O5=C1 desktop-ChemDraw-exact inner double bond.
             bond_styles = {
                 (c4, c3): {"display": "WedgeBegin", "b": c4, "e": c3},
                 (c3, c2): {"display": "Bold", "b": c3, "e": c2},
-                (c2, c1): {"display": "", "b": c2, "e": c1},
-                (c1, o5): {"display": "", "b": c1, "e": o5},
+                (c2, c1): {"display": "WedgeEnd", "b": c2, "e": c1},
+                (c1, o5): {"display": "", "b": c1, "e": o5, "double_position": _ring_double_pos(coords[c1], coords[o5], ring_pts_xy)},
                 (o5, c5): {"display": "", "b": o5, "e": c5},
                 (c5, c4): {"display": "", "b": c5, "e": c4},
             }
