@@ -44,6 +44,10 @@ def seg_intersect(
     x2, y2 = p2
     x3, y3 = p3
     x4, y4 = p4
+    if (x1 < x3 and x2 < x3 and x1 < x4 and x2 < x4) or (x1 > x3 and x2 > x3 and x1 > x4 and x2 > x4):
+        return False
+    if (y1 < y3 and y2 < y3 and y1 < y4 and y2 < y4) or (y1 > y3 and y2 > y3 and y1 > y4 and y2 > y4):
+        return False
     denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
     if abs(denom) < 1e-8:
         return False
@@ -100,10 +104,14 @@ def label_hits_graph(
         if x0 <= px <= x1 and y0 <= py <= y1:
             return True
     for u, v in bonds:
-        if owner_id in (u, v) or u not in pts or v not in pts:
+        if owner_id == u or owner_id == v or u not in pts or v not in pts:
             continue
         p1, p2 = pts[u], pts[v]
-        if (x0 <= p1[0] <= x1 and y0 <= p1[1] <= y1) or (x0 <= p2[0] <= x1 and y0 <= p2[1] <= y1):
+        p1x, p1y = p1
+        p2x, p2y = p2
+        if (p1x < x0 and p2x < x0) or (p1x > x1 and p2x > x1) or (p1y < y0 and p2y < y0) or (p1y > y1 and p2y > y1):
+            continue
+        if (x0 <= p1x <= x1 and y0 <= p1y <= y1) or (x0 <= p2x <= x1 and y0 <= p2y <= y1):
             return True
         if any(seg_intersect(p1, p2, e1, e2, eps=0.0) for e1, e2 in edges):
             return True

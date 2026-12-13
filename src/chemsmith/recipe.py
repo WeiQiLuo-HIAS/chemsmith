@@ -40,6 +40,8 @@ _RECIPE_ALLOWED_KEYS = frozenset({
     "width_px",
     "title",
     "subtitle",
+    "yield_note",
+    "product_note",
     "_base_dir",
     *_INTENT_KEYS,
     *_SCENE_TOPLEVEL_OVERRIDE_KEYS,
@@ -53,6 +55,8 @@ _ITEM_ALLOWED_KEYS = frozenset({
     "title",
     "subtitle",
     "yield",
+    "yield_note",
+    "product_note",
     "style_role",
     "style_overrides",
     "scaffolds",
@@ -60,11 +64,13 @@ _ITEM_ALLOWED_KEYS = frozenset({
     "color",
     "balls",
     "substituent_spheres",
+    "markush_protect",
     "oxocarbenium_conformer",
     "conformer",
     "intent",
     "display_intent",
     "panel_label",
+    "panel_header",
     "label",
     "max_box_width_bl",
 })
@@ -145,14 +151,17 @@ def normalize_item_captions(
     *,
     top_title: Optional[str] = None,
     top_subtitle: Optional[str] = None,
+    top_yield_note: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Validate items[] keys and fold item/top-level title/subtitle/yield into scene.titles/subtitles."""
+    """Validate items[] keys and fold item/top-level title/subtitle/yield/yield_note into scene."""
     sc = dict(scene_dict or {})
     item_titles: List[str] = []
     item_subtitles: List[str] = []
+    item_yield_notes: List[str] = []
     item_pmis: List[Dict[str, Any]] = []
     has_it = False
     has_is = False
+    has_yn = False
     has_pmi = False
     for idx, it in enumerate(raw_items):
         if isinstance(it, dict):
@@ -161,6 +170,11 @@ def normalize_item_captions(
             t = it.get("title") if it.get("title") is not None else gh_d.get("title")
             sub = it.get("subtitle") if it.get("subtitle") is not None else gh_d.get("subtitle")
             yld = it.get("yield")
+            yn_raw = it.get("yield_note") if it.get("yield_note") is not None else it.get("product_note")
+            yn_val = str(yn_raw).strip() if yn_raw is not None and str(yn_raw).strip() else ""
+            if yn_val:
+                has_yn = True
+            item_yield_notes.append(yn_val)
             if t is not None and str(t):
                 has_it = True
             if sub is not None and str(sub) and yld is not None and str(yld):
@@ -190,6 +204,7 @@ def normalize_item_captions(
                 "color",
                 "balls",
                 "substituent_spheres",
+                "markush_protect",
                 "oxocarbenium_conformer",
                 "conformer",
             ):
@@ -203,6 +218,7 @@ def normalize_item_captions(
         else:
             item_titles.append("")
             item_subtitles.append("")
+            item_yield_notes.append("")
             item_pmis.append({})
 
     if has_pmi:
@@ -237,6 +253,19 @@ def normalize_item_captions(
                 merged_s.extend(existing_s[len(merged_s):])
             sc["subtitles"] = merged_s
 
+    if has_yn:
+        existing_yn = list(sc.get("yield_notes") or [])
+        if not existing_yn:
+            sc["yield_notes"] = item_yield_notes
+        else:
+            merged_yn = [
+                existing_yn[i] if i < len(existing_yn) and existing_yn[i] else item_yield_notes[i]
+                for i in range(len(item_yield_notes))
+            ]
+            if len(existing_yn) > len(merged_yn):
+                merged_yn.extend(existing_yn[len(merged_yn):])
+            sc["yield_notes"] = merged_yn
+
     if top_title is not None and str(top_title):
         if str(sc.get("kind", "single")).lower() == "text_card":
             sc.setdefault("title", str(top_title))
@@ -245,6 +274,9 @@ def normalize_item_captions(
     if top_subtitle is not None and str(top_subtitle):
         if not sc.get("subtitles"):
             sc["subtitles"] = [str(top_subtitle)]
+    if top_yield_note is not None and str(top_yield_note).strip():
+        if not sc.get("yield_notes") and not sc.get("yield_note") and not sc.get("product_note"):
+            sc["yield_note"] = str(top_yield_note).strip()
     return sc
 
 
@@ -283,6 +315,7 @@ def render_recipe(
     target_out = _resolve_output_path(data, out_cdxml, source_path=source_p)
 
     intent_dict = _extract_intent_dict(data)
+    top_yn = data.get("yield_note") if data.get("yield_note") is not None else data.get("product_note")
     raw_items = data.get("items")
     if isinstance(raw_items, list) and raw_items:
         scene_norm = normalize_item_captions(
@@ -290,6 +323,7 @@ def render_recipe(
             dict(intent_dict.get("scene") or {"kind": "single"}),
             top_title=data.get("title"),
             top_subtitle=data.get("subtitle"),
+            top_yield_note=top_yn,
         )
         intent_dict["scene"] = scene_norm
         irs: List[ChemIR] = [resolve_item_ir(it) for it in raw_items]
@@ -302,6 +336,7 @@ def render_recipe(
             dict(intent_dict.get("scene") or {"kind": "single"}),
             top_title=data.get("title") if data.get("title") is not None else gh_top.get("title"),
             top_subtitle=data.get("subtitle") if data.get("subtitle") is not None else gh_top.get("subtitle"),
+            top_yield_note=top_yn,
         )
         if scene_norm:
             intent_dict["scene"] = scene_norm

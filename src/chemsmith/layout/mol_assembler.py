@@ -2140,7 +2140,7 @@ def _assemble_core(
                 bmol = _branch_to_star_mol(p, r, comp, amap_ns, ir)
                 if bmol is None:
                     continue
-                entry = abbr_registry.match_branch(bmol)
+                entry = abbr_registry.match_branch(bmol, parent_atomic_num=_element_z(amap_ns[p].element))
                 if entry is None:
                     continue
                 if entry.label == "N2" and amap_ns[p].element != "C":

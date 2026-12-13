@@ -9,6 +9,7 @@ allowing SVG and PNG renderers to stay clean, consistent, and 100% independent.
 from __future__ import annotations
 
 import math
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -337,6 +338,168 @@ def _resolve_color_hex(cidx: int, ctable: Dict[int, str], default: str = "#00000
     return ctable.get(int(cidx), default)
 
 
+_FORMULA_SKIP_WORDS = re.compile(
+    r"^(?:sp[123]|SN[12]|E[12](?:cb)?|pH\d+|pKa\d*|Cat\d+|No\d+|Entry\d*|Fig\d*|Scheme\d*|Neu5Ac)$"
+)
+
+_FORMULA_METAL_CATIONS: Set[str] = {
+    "Li", "Na", "K", "Rb", "Cs", "Be", "Mg", "Ca", "Sr", "Ba",
+    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+    "Al", "Ga", "In", "Tl", "Sn", "Pb", "Bi", "Y", "Zr", "Nb",
+    "Mo", "Ru", "Rh", "Pd", "Ag", "Cd", "La", "Ce", "Pr", "Nd",
+    "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu",
+    "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
+}
+
+_FORMULA_CHARGE_END_DELIMS = set(" \t\r\n,;/)]}")
+
+
+def _split_formula_segments(text: str) -> List[Tuple[str, str]]:
+    """Split a ChemDraw Formula (face=96) string into (chunk, script) tuples.
+
+    Implements ChemDraw CDXML DTD Formula mode (`(face & 96) == 96`):
+      - Digits immediately following letters or closing brackets (`)`, `]`, `}`) -> `"sub"`
+      - Markush repeat variable (`n`, `m`, `x`, `k`) right after `)`/`]` -> `"sub"`
+      - `f` in `Rf` -> `"sub"`
+      - Trailing `+`/`-` charge tokens (and metal/bracket multivalent charges like `Cu2+`, `[PdCl4]2-`) -> `"super"`
+    """
+    if not text:
+        return []
+    n = len(text)
+    raw_parts: List[Tuple[str, str]] = []
+    i = 0
+
+    def _tok_word_at(idx: int) -> str:
+        s0 = idx
+        while s0 > 0 and text[s0 - 1].isalnum():
+            s0 -= 1
+        e0 = idx
+        while e0 < n and text[e0].isalnum():
+            e0 += 1
+        return text[s0:e0]
+
+    def _is_charge_end(pos_after: int) -> bool:
+        return pos_after >= n or text[pos_after] in _FORMULA_CHARGE_END_DELIMS
+
+    while i < n:
+        ch = text[i]
+        # 1. Digit sequence: check bracket/metal multivalent charge first, else formula subscript
+        if ch.isdigit():
+            j = i
+            while j < n and text[j].isdigit():
+                j += 1
+            prev_ch = text[i - 1] if i > 0 else ""
+            # 1a. Bracket multivalent charge like [PdCl4]2- or [Fe(CN)6]3-
+            if (
+                prev_ch in ")]}"
+                and j < n
+                and text[j] in "+-\u2212"
+                and _is_charge_end(j + 1)
+            ):
+                raw_parts.append((text[i:j + 1], "super"))
+                i = j + 1
+                continue
+            # 1b. Single metal cation multivalent charge like Cu2+, Fe3+, Mg2+, Pd2+
+            if (
+                prev_ch.isalpha()
+                and j < n
+                and text[j] in "+-\u2212"
+                and _is_charge_end(j + 1)
+            ):
+                w_start = i
+                while w_start > 0 and text[w_start - 1].isalpha():
+                    w_start -= 1
+                prefix_word = text[w_start:i]
+                if (
+                    prefix_word in _FORMULA_METAL_CATIONS
+                    and (w_start == 0 or text[w_start - 1] in " \t\r\n,;/(+-\u2212·\u2022[")
+                ):
+                    raw_parts.append((text[i:j + 1], "super"))
+                    i = j + 1
+                    continue
+            # 1c. Formula subscript digit(s) after letter or closing delimiter
+            if prev_ch and (prev_ch.isalpha() or prev_ch in ")]}"):
+                tok_w = _tok_word_at(i)
+                if not _FORMULA_SKIP_WORDS.match(tok_w):
+                    raw_parts.append((text[i:j], "sub"))
+                    i = j
+                    continue
+            raw_parts.append((text[i:j], "normal"))
+            i = j
+            continue
+
+        # 2. Markush repeat variable after closing paren/bracket: (OR)n, (CH2)m
+        if (
+            ch in "nmxk"
+            and i > 0
+            and text[i - 1] in ")]"
+            and (i + 1 >= n or not text[i + 1].isalpha())
+        ):
+            raw_parts.append((ch, "sub"))
+            i += 1
+            continue
+
+        # 3. Perfluoroalkyl Rf -> R + sub f
+        if (
+            ch == "f"
+            and i > 0
+            and text[i - 1] == "R"
+            and (i < 2 or not text[i - 2].isalpha())
+            and (i + 1 >= n or not text[i + 1].islower())
+        ):
+            raw_parts.append((ch, "sub"))
+            i += 1
+            continue
+
+        # 4. Trailing ionic charge '+' / '-' / '−' (e.g. NH3+, BF4-, H+, OH-, O2-)
+        if ch in "+-\u2212" and i > 0 and (text[i - 1].isalnum() or text[i - 1] in ")]}"):
+            j = i
+            while j < n and text[j] == ch:
+                j += 1
+            if _is_charge_end(j):
+                raw_parts.append((text[i:j], "super"))
+                i = j
+                continue
+
+        raw_parts.append((ch, "normal"))
+        i += 1
+
+    # Coalesce adjacent segments with identical script
+    merged: List[Tuple[str, str]] = []
+    for chunk, scr in raw_parts:
+        if merged and merged[-1][1] == scr:
+            merged[-1] = (merged[-1][0] + chunk, scr)
+        else:
+            merged.append((chunk, scr))
+    return merged
+
+
+def _expand_formula_run(r: VTextRun) -> List[VTextRun]:
+    """Expand a ChemDraw Formula (face=96) VTextRun into clean sub/super/normal runs.
+
+    Preserves font_family, size, color, bold (face & 1), italic (face & 2) while
+    ensuring the formula flag is never treated as both sub and super.
+    """
+    if r.is_symbol or r.script != "normal" or not r.text:
+        return [r]
+    segs = _split_formula_segments(r.text)
+    if not segs or (len(segs) == 1 and segs[0][1] == "normal"):
+        return [r]
+    return [
+        VTextRun(
+            text=chunk,
+            font_family=r.font_family,
+            size=r.size,
+            color=r.color,
+            bold=r.bold,
+            italic=r.italic,
+            script=scr,
+            is_symbol=r.is_symbol,
+        )
+        for chunk, scr in segs
+    ]
+
+
 def _runs_from_spans(
     spans: List[Dict[str, Any]],
     ctable: Dict[int, str],
@@ -355,7 +518,10 @@ def _runs_from_spans(
         col = _resolve_color_hex(int(sp.get("color_idx", 3)), ctable)
         bold = bool(fc & 1)
         italic = bool(fc & 2)
-        if fc & 64:
+        is_formula = (fc & 96) == 96
+        if is_formula:
+            script = "normal"
+        elif fc & 64:
             script = "super"
         elif fc & 32:
             script = "sub"
@@ -368,18 +534,20 @@ def _runs_from_spans(
             if idx_p > 0:
                 lines.append([])
             if part:
-                lines[-1].append(
-                    VTextRun(
-                        text=part,
-                        font_family=ffam,
-                        size=sz,
-                        color=col,
-                        bold=bold,
-                        italic=italic,
-                        script=script,
-                        is_symbol=is_sym,
-                    )
+                run_obj = VTextRun(
+                    text=part,
+                    font_family=ffam,
+                    size=sz,
+                    color=col,
+                    bold=bold,
+                    italic=italic,
+                    script=script,
+                    is_symbol=is_sym,
                 )
+                if is_formula and not is_sym:
+                    lines[-1].extend(_expand_formula_run(run_obj))
+                else:
+                    lines[-1].append(run_obj)
     return tuple(tuple(ln) for ln in lines)
 
 
@@ -388,6 +556,7 @@ def _seg_intersect_param(
     p2: Tuple[float, float],
     p3: Tuple[float, float],
     p4: Tuple[float, float],
+    margin: float = 0.08,
 ) -> Optional[Tuple[float, float]]:
     x1, y1 = p1
     x2, y2 = p2
@@ -398,7 +567,8 @@ def _seg_intersect_param(
         return None
     t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den
     u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / den
-    if 0.08 < t < 0.92 and 0.08 < u < 0.92:
+    hi = 1.0 - margin
+    if margin < t < hi and margin < u < hi:
         return (t, u)
     return None
 
@@ -2113,25 +2283,31 @@ def _render_cdxml_page_into(
     raw_xs: List[float] = []
     raw_ys: List[float] = []
 
-    def _iter_visible_bbox_elems(parent: ET.Element):
+    def _iter_visible_bbox_elems(parent: ET.Element, parent_tag: str = ""):
         for ch in parent:
-            yield ch
+            yield ch, parent_tag
             if ch.tag == "n" and ch.attrib.get("NodeType") == "Fragment":
                 # Folded superatoms display only their <t> label, not their hidden inner <fragment> atoms
                 for sub_ch in ch:
                     if sub_ch.tag != "fragment":
-                        yield sub_ch
-                        yield from _iter_visible_bbox_elems(sub_ch)
+                        yield sub_ch, "n"
+                        yield from _iter_visible_bbox_elems(sub_ch, sub_ch.tag)
             else:
-                yield from _iter_visible_bbox_elems(ch)
+                yield from _iter_visible_bbox_elems(ch, ch.tag)
 
-    for elem in _iter_visible_bbox_elems(page):
+    for elem, p_tag in _iter_visible_bbox_elems(page):
         if "p" in elem.attrib:
             px, py = _parse_xy_str(elem.attrib["p"])
             raw_xs.append(px)
             raw_ys.append(py)
             if elem.tag == "t":
-                t_just = elem.attrib.get("Justification", elem.attrib.get("LabelJustification", "Left")).lower()
+                raw_tj = (
+                    elem.attrib.get("Justification")
+                    or elem.attrib.get("LabelJustification")
+                    or elem.attrib.get("LabelAlignment")
+                    or ""
+                ).strip().lower()
+                t_just = raw_tj if raw_tj in ("left", "right", "center") else ""
                 line_ws: List[float] = [0.0]
                 max_sz_t = 0.0
                 for s_el in elem.findall(".//s"):
@@ -2151,10 +2327,15 @@ def _render_cdxml_page_into(
                         raw_xs.append(px - tw_t)
                     elif t_just == "center":
                         raw_xs.extend([px - 0.5 * tw_t, px + 0.5 * tw_t])
+                    elif not t_just and p_tag == "n":
+                        # Node <t> without explicit justification may infer Right or Left from incident bond
+                        raw_xs.extend([px - tw_t, px + tw_t])
                     else:
                         raw_xs.append(px + tw_t)
                 if max_sz_t > 0.0:
                     raw_ys.append(py - 0.80 * max_sz_t)
+                    if p_tag == "n":
+                        raw_ys.append(py + 0.50 * max_sz_t)
                     if len(line_ws) > 1:
                         raw_ys.append(py + (len(line_ws) - 1) * 1.24 * max_sz_t + 0.25 * max_sz_t)
         if "BoundingBox" in elem.attrib:
@@ -2238,6 +2419,10 @@ def _render_cdxml_page_into(
             )
         return out_r or [r]
 
+    def _norm_just(val: Optional[str]) -> str:
+        s = str(val or "").strip().lower()
+        return s if s in ("left", "right", "center") else ""
+
     def _parse_t(
         t_el: ET.Element,
         fallback_col: int = 3,
@@ -2266,18 +2451,18 @@ def _render_cdxml_page_into(
                         bold=bool(fc & 1), italic=bool(fc & 2), script=script, is_symbol=is_sym,
                     )
                     if expand_formula_flag and is_formula and not is_sym:
-                        lines[-1].extend(_expand_chem_run(run_obj))
+                        lines[-1].extend(_expand_formula_run(run_obj))
                     else:
                         lines[-1].append(run_obj)
         non_empty_lines = tuple(tuple(ln) for ln in lines if ln)
         plain_txt = "".join(r.text for ln in non_empty_lines for r in ln).strip()
         eff_sz = max((r.size for ln in non_empty_lines for r in ln), default=label_size)
-        explicit_just = str(
-            t_el.attrib.get("Justification")
-            or t_el.attrib.get("LabelJustification")
-            or fallback_just
-            or ""
-        ).strip().lower()
+        explicit_just = (
+            _norm_just(t_el.attrib.get("Justification"))
+            or _norm_just(t_el.attrib.get("LabelJustification"))
+            or _norm_just(t_el.attrib.get("LabelAlignment"))
+            or _norm_just(fallback_just)
+        )
         has_p = bool((t_el.attrib.get("p") or "").strip())
         if has_p:
             tx, ty = _parse_xy_str(t_el.attrib.get("p"))
@@ -2314,13 +2499,93 @@ def _render_cdxml_page_into(
                 yield ch
 
     page_children = list(_iter_page_children(page))
-    global_cdxml_bond_z: Dict[str, float] = {}
+    # Pre-collect all fragment bonds on the page so intra- and cross-fragment CrossingBonds resolve
+    # with guaranteed z(under) < z(halo) < z(over) even when Z attributes are missing or identical!
+    global_bond_info: Dict[str, Dict[str, Any]] = {}
+    bond_seq_counter = 0
     for pc in page_children:
         if pc.tag == "fragment":
+            pc_nxy: Dict[str, Tuple[float, float]] = {}
+            for fc_n in pc.findall("n"):
+                nid_p = fc_n.attrib.get("id")
+                if nid_p and "p" in fc_n.attrib:
+                    nx_g, ny_g = _parse_xy_str(fc_n.attrib.get("p"))
+                    pc_nxy[nid_p] = (sx(nx_g), sy(ny_g))
             for b_el in pc.findall("b"):
-                bid = b_el.attrib.get("id")
-                if bid:
-                    global_cdxml_bond_z[bid] = float(b_el.attrib.get("Z", "1"))
+                bid = b_el.attrib.get("id", "")
+                b_nid = b_el.attrib.get("B", "")
+                e_nid = b_el.attrib.get("E", "")
+                if bid and b_nid in pc_nxy and e_nid in pc_nxy:
+                    b_ord_g, _ = _parse_order_val(b_el.attrib.get("Order"))
+                    global_bond_info[bid] = {
+                        "id": bid,
+                        "p1": pc_nxy[b_nid],
+                        "p2": pc_nxy[e_nid],
+                        "z": float(b_el.attrib.get("Z", "1")),
+                        "cb": set((b_el.attrib.get("CrossingBonds") or "").split()),
+                        "order": b_ord_g,
+                        "display": str(b_el.attrib.get("Display", "") or "").strip().lower(),
+                        "seq": bond_seq_counter,
+                    }
+                    bond_seq_counter += 1
+
+    resolved_crossings: List[Tuple[str, str, float, float]] = []
+    seen_cross_pairs: Set[Tuple[str, str]] = set()
+    for id_a, info_a in global_bond_info.items():
+        for id_b in info_a["cb"]:
+            if id_b not in global_bond_info or id_b == id_a:
+                continue
+            pair_key = (id_a, id_b) if id_a < id_b else (id_b, id_a)
+            if pair_key in seen_cross_pairs:
+                continue
+            seen_cross_pairs.add(pair_key)
+            info_b = global_bond_info[id_b]
+            hit = _seg_intersect_param(info_a["p1"], info_a["p2"], info_b["p1"], info_b["p2"], margin=0.02)
+            if hit is None:
+                continue
+            t_hit, _ = hit
+            px_hit = info_a["p1"][0] + t_hit * (info_a["p2"][0] - info_a["p1"][0])
+            py_hit = info_a["p1"][1] + t_hit * (info_a["p2"][1] - info_a["p1"][1])
+            a_lists_b = id_b in info_a["cb"]
+            b_lists_a = id_a in info_b["cb"]
+            if info_a["z"] != info_b["z"]:
+                over_id, under_id = (id_a, id_b) if info_a["z"] > info_b["z"] else (id_b, id_a)
+            elif a_lists_b and not b_lists_a:
+                over_id, under_id = id_a, id_b
+            elif b_lists_a and not a_lists_b:
+                over_id, under_id = id_b, id_a
+            else:
+                heavy_disp = ("bold", "wedgebegin", "wedgeend", "hollowwedgebegin")
+                a_heavy = info_a["display"] in heavy_disp
+                b_heavy = info_b["display"] in heavy_disp
+                if a_heavy != b_heavy:
+                    over_id, under_id = (id_a, id_b) if a_heavy else (id_b, id_a)
+                else:
+                    over_id, under_id = (id_a, id_b) if info_a["seq"] > info_b["seq"] else (id_b, id_a)
+            resolved_crossings.append((over_id, under_id, px_hit, py_hit))
+
+    cross_layer: Dict[str, int] = {}
+    if resolved_crossings:
+        for _ in range(min(16, len(resolved_crossings) + 1)):
+            changed_cl = False
+            for over_id, under_id, _, _ in resolved_crossings:
+                if cross_layer.get(over_id, 0) <= cross_layer.get(under_id, 0):
+                    cross_layer[over_id] = cross_layer.get(under_id, 0) + 1
+                    changed_cl = True
+            if not changed_cl:
+                break
+
+    sorted_global_bids = sorted(
+        global_bond_info.keys(),
+        key=lambda bid_k: (global_bond_info[bid_k]["z"], global_bond_info[bid_k]["seq"]),
+    )
+    n_global_bids = max(1, len(sorted_global_bids))
+    bond_eff_z: Dict[str, float] = {
+        bid_k: 20.0 + min(8, cross_layer.get(bid_k, 0)) * 1.0 + 0.40 * (rank_k / float(n_global_bids))
+        for rank_k, bid_k in enumerate(sorted_global_bids)
+    }
+    bond_trimmed_seg: Dict[str, Tuple[Tuple[float, float], Tuple[float, float]]] = {}
+    bond_dbl_hint: Dict[str, float] = {}
 
     explicit_electron_pts: List[Tuple[float, float]] = []
     explicit_circle_charge_pts: List[Tuple[float, float]] = []
@@ -2562,7 +2827,7 @@ def _render_cdxml_page_into(
                         "radical": _parse_radical_val(fc.attrib.get("Radical")),
                         "color_idx": int(fc.attrib.get("color", "3")),
                         "node_type": nt,
-                        "label_just": fc.attrib.get("LabelJustification", ""),
+                        "label_just": fc.attrib.get("LabelJustification") or fc.attrib.get("LabelAlignment") or "",
                         "t_elem": fc.find("t"),
                     }
                 elif fc.tag == "b":
@@ -2619,28 +2884,93 @@ def _render_cdxml_page_into(
                         nd["suppress_inline_charge"] = True
                 handled_explicit_t = False
                 if nd["t_elem"] is not None:
-                    s_elems_n = nd["t_elem"].findall(".//s")
+                    t_el_n = nd["t_elem"]
+                    s_elems_n = t_el_n.findall(".//s")
                     has_explicit_script_n = any(
                         (int(se.attrib.get("face", "0")) & 96) in (32, 64)
                         for se in s_elems_n
                     )
+                    has_formula_n = any(
+                        (int(se.attrib.get("face", "0")) & 96) == 96
+                        for se in s_elems_n
+                    )
+                    has_explicit_just_n = bool(
+                        _norm_just(t_el_n.attrib.get("Justification"))
+                        or _norm_just(t_el_n.attrib.get("LabelJustification"))
+                        or _norm_just(t_el_n.attrib.get("LabelAlignment"))
+                        or _norm_just(nd.get("label_just"))
+                    )
                     nb_ids_n = [x for x in adj_f.get(nid, []) if x in fnodes]
                     left_geom_n = False
+                    inferred_just_n: Optional[str] = None
                     if len(nb_ids_n) == 1:
                         nb_n = fnodes[nb_ids_n[0]]
                         dx_n = float(nd["x"]) - float(nb_n["x"])
                         dy_n = float(nd["y"]) - float(nb_n["y"])
                         len_n = math.hypot(dx_n, dy_n)
-                        if len_n > 1e-4 and dx_n < -0.35 * len_n:
-                            left_geom_n = True
+                        if len_n > 1e-4:
+                            dx_in = dx_n / len_n
+                            if dx_in < -0.35:
+                                left_geom_n = True
+                                inferred_just_n = "right"
+                            elif dx_in > 0.35:
+                                inferred_just_n = "left"
+                            else:
+                                inferred_just_n = "center"
                     lines_n, just_n, ntx, nty = _parse_t(
-                        nd["t_elem"],
+                        t_el_n,
                         fallback_col=nd["color_idx"],
                         expand_formula_flag=has_explicit_script_n,
                         fallback_xy=(float(nd["x"]), float(nd["y"])),
-                        fallback_just=str(nd.get("label_just") or ""),
+                        fallback_just=str(nd.get("label_just") or inferred_just_n or ""),
                     )
-                    is_left_node = (nd.get("label_just") or just_n).lower() == "right" or left_geom_n
+                    nx_w, ny_w = float(nd["x"]), float(nd["y"])
+                    plain_txt_n = "".join(r.text for ln in lines_n for r in ln).strip()
+                    eff_sz_n = max((r.size for ln in lines_n for r in ln), default=label_size)
+                    has_p_n = bool((t_el_n.attrib.get("p") or "").strip())
+                    if has_p_n:
+                        raw_tx_n, raw_ty_n = _parse_xy_str(t_el_n.attrib.get("p"))
+                        is_near_node_n = (
+                            abs(raw_tx_n - nx_w) < 1.2 * eff_sz_n
+                            and abs(raw_ty_n - ny_w) < 1.2 * eff_sz_n
+                        )
+                    else:
+                        raw_tx_n, raw_ty_n = nx_w, ny_w
+                        is_near_node_n = True
+
+                    # Unified alignment & baseline centering for GenericNickname / Nickname / atom labels
+                    if lines_n and is_near_node_n:
+                        is_single_or_paren_n = (
+                            len(plain_txt_n) == 1
+                            or (plain_txt_n.startswith("(") and plain_txt_n.endswith(")"))
+                        )
+                        if not has_explicit_just_n:
+                            if is_single_or_paren_n:
+                                just_n = "center"
+                                ntx = sx(nx_w)
+                                nty = sy(ny_w + 0.35 * eff_sz_n)
+                            elif inferred_just_n is not None:
+                                just_n = inferred_just_n
+                                nty = sy(ny_w + 0.35 * eff_sz_n)
+                                if just_n == "right":
+                                    ntx = sx(nx_w + 0.36 * eff_sz_n)
+                                elif just_n == "left":
+                                    ntx = sx(nx_w - 0.36 * eff_sz_n)
+                                else:
+                                    ntx = sx(nx_w)
+                            elif len(lines_n) == 1:
+                                nty = sy(ny_w + 0.35 * eff_sz_n)
+                        elif len(lines_n) == 1:
+                            # Normalize vertical midline when explicit <t p> omits ChemDraw baseline offset
+                            if abs(raw_ty_n - (ny_w + 0.35 * eff_sz_n)) > 0.15 * eff_sz_n:
+                                nty = sy(ny_w + 0.35 * eff_sz_n)
+                            if abs(raw_tx_n - nx_w) < 0.05 * eff_sz_n and not is_single_or_paren_n:
+                                if just_n == "right":
+                                    ntx = sx(nx_w + 0.36 * eff_sz_n)
+                                elif just_n == "left":
+                                    ntx = sx(nx_w - 0.36 * eff_sz_n)
+
+                    is_left_node = (_norm_just(nd.get("label_just")) or just_n) == "right" or left_geom_n
                     did_flip_n = False
                     if (
                         nd["node_type"] in ("Fragment", "GenericNickname", "Nickname")
@@ -2661,14 +2991,16 @@ def _render_cdxml_page_into(
                                 script=r0.script,
                                 is_symbol=r0.is_symbol,
                             )
-                            lines_n = (tuple(_expand_chem_run(flipped_run)),)
+                            expand_fn_n = _expand_formula_run if has_formula_n else _expand_chem_run
+                            lines_n = (tuple(expand_fn_n(flipped_run)),)
                             did_flip_n = True
                             if left_geom_n and just_n != "right":
                                 just_n = "right"
-                                ntx = sx(float(nd["x"]) + 0.36 * r0.size)
+                                ntx = sx(nx_w + 0.36 * r0.size)
                     if not did_flip_n and not has_explicit_script_n and lines_n:
+                        expand_fn_n = _expand_formula_run if has_formula_n else _expand_chem_run
                         lines_n = tuple(
-                            tuple(er for r_i in ln_i for er in _expand_chem_run(r_i))
+                            tuple(er for r_i in ln_i for er in expand_fn_n(r_i))
                             for ln_i in lines_n
                         )
                     if lines_n:
@@ -2699,15 +3031,15 @@ def _render_cdxml_page_into(
                             elif align_hf == "right":
                                 h_dir_f[nid] = -1
 
-            # Crossing bonds gap under-stroke
-            sorted_fb = sorted(fbonds, key=lambda d: d["z"])
+            # Emit bonds with guaranteed CrossingBonds Z separation (localized knockout halos emitted after page loop)
+            sorted_fb = sorted(fbonds, key=lambda d: bond_eff_z.get(d["id"], 20.0 + min(0.4, d["z"] * 1e-4)))
             fnodes_elems = {k_e: int(v_e.get("element", 6)) for k_e, v_e in fnodes.items()}
             for bd in sorted_fb:
                 if bd["b"] not in fnodes or bd["e"] not in fnodes:
                     continue
                 p1 = (sx(fnodes[bd["b"]]["x"]), sy(fnodes[bd["b"]]["y"]))
                 p2 = (sx(fnodes[bd["e"]]["x"]), sy(fnodes[bd["e"]]["y"]))
-                z_b = 20.0 + min(9.5, bd["z"] * 1e-3)
+                z_b = bond_eff_z.get(bd["id"], 20.0 + min(0.4, bd["z"] * 1e-4))
                 dbl_h = _compute_double_side_hint(
                     bd["order"],
                     bd.get("double_position", ""),
@@ -2735,29 +3067,9 @@ def _render_cdxml_page_into(
                     end_box=label_boxes_f.get(bd["e"]),
                     line_width=line_width,
                 )
-                # If this bond has higher Z than a crossing neighbor (intra-mol or cross-fragment), emit background halo underneath
-                for cb_id in bd["cb"]:
-                    other_z = global_cdxml_bond_z.get(cb_id)
-                    if other_z is not None and bd["z"] > other_z:
-                        gap_bg = _bg_fill_at(0.5 * (tp1[0] + tp2[0]), 0.5 * (tp1[1] + tp2[1]), items, bg_hex)
-                        gdx, gdy = tp2[0] - tp1[0], tp2[1] - tp1[1]
-                        glen = math.hypot(gdx, gdy)
-                        if glen > 1e-4:
-                            gtrim = min(0.16 * glen, max(bold_width * 1.25, 4.5))
-                            gux, guy = gdx / glen, gdy / glen
-                            items.append(
-                                VLine(
-                                    tp1[0] + gux * gtrim,
-                                    tp1[1] + guy * gtrim,
-                                    tp2[0] - gux * gtrim,
-                                    tp2[1] - guy * gtrim,
-                                    stroke=gap_bg,
-                                    width=max(line_width * 3.6, bold_width * 1.45),
-                                    cap="butt",
-                                    z=z_b - 4e-4,
-                                )
-                            )
-                        break
+                if bd["id"]:
+                    bond_trimmed_seg[bd["id"]] = (tp1, tp2)
+                    bond_dbl_hint[bd["id"]] = dbl_h
 
                 wide_end_bold_f = (
                     (disp_f_low == "wedgebegin" and bd["e"] in bold_atoms_f)
@@ -2819,5 +3131,62 @@ def _render_cdxml_page_into(
                                 items.append(VDot(cx=rx_f + sd * tx_pf, cy=ry_f + sd * ty_pf, r=2.0, fill=rcol_f, z=42.0))
                         else:
                             items.append(VDot(cx=rx_f, cy=ry_f, r=2.0, fill=rcol_f, z=42.0))
+
+    # Emit localized CrossingBonds white knockout halos strictly layered z(under) < z(halo) < z(over)
+    heavy_disp_set = ("bold", "wedgebegin", "wedgeend", "hollowwedgebegin")
+    for over_id, under_id, px_hit, py_hit in resolved_crossings:
+        info_o = global_bond_info[over_id]
+        info_u = global_bond_info[under_id]
+        u1, u2 = bond_trimmed_seg.get(under_id, (info_u["p1"], info_u["p2"]))
+        o1, o2 = bond_trimmed_seg.get(over_id, (info_o["p1"], info_o["p2"]))
+        udx, udy = u2[0] - u1[0], u2[1] - u1[1]
+        ulen = math.hypot(udx, udy)
+        odx, ody = o2[0] - o1[0], o2[1] - o1[1]
+        olen = math.hypot(odx, ody)
+        if ulen < 1e-4 or olen < 1e-4:
+            continue
+        uux, uuy = udx / ulen, udy / ulen
+        oux, ouy = odx / olen, ody / olen
+        sin_ang = abs(oux * uuy - ouy * uux)
+        w_over = bold_width if info_o["display"] in heavy_disp_set else line_width
+        w_under = bold_width if info_u["display"] in heavy_disp_set else line_width
+        gap_len = max(5.6, w_over / max(sin_ang, 0.45) + 3.8)
+        if w_over <= line_width + 0.2:
+            gap_len = min(gap_len, 6.0 if sin_ang >= 0.70 else 7.2)
+        half_gap = 0.5 * gap_len
+        s_p = (px_hit - u1[0]) * uux + (py_hit - u1[1]) * uuy
+        h1 = min(half_gap, max(0.0, s_p - 0.8))
+        h2 = min(half_gap, max(0.0, (ulen - s_p) - 0.8))
+        if h1 + h2 < 0.5:
+            continue
+        z_u = bond_eff_z.get(under_id, 20.0)
+        z_o = bond_eff_z.get(over_id, 21.0)
+        z_halo = z_u + min(0.05, 0.5 * max(0.002, z_o - z_u))
+        gap_bg = _bg_fill_at(px_hit, py_hit, items, bg_hex)
+        cx_h, cy_h = px_hit, py_hit
+        if abs(info_u["order"] - 2.0) < 0.2 or abs(info_u["order"] - 1.5) < 0.2:
+            sep_u = 3.2 if abs(info_u["order"] - 1.5) < 0.2 else max(2.2, (bond_spacing / 100.0) * 25.2 if bond_spacing > 5 else 3.8)
+            dh_u = bond_dbl_hint.get(under_id, 0.0)
+            if abs(dh_u) >= 1e-4:
+                side_u = 1.0 if dh_u >= 0.0 else -1.0
+                cx_h += (-uuy) * side_u * 0.5 * sep_u
+                cy_h += uux * side_u * 0.5 * sep_u
+            halo_w = sep_u + line_width + 2.2
+        elif abs(info_u["order"] - 3.0) < 0.2:
+            halo_w = 2.0 * 3.8 + line_width + 2.2
+        else:
+            halo_w = w_under + 2.2
+        items.append(
+            VLine(
+                cx_h - uux * h1,
+                cy_h - uuy * h1,
+                cx_h + uux * h2,
+                cy_h + uuy * h2,
+                stroke=gap_bg,
+                width=halo_w,
+                cap="butt",
+                z=z_halo,
+            )
+        )
 
     return doc_w, doc_h

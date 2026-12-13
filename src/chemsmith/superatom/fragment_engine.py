@@ -9,8 +9,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from rdkit import Chem
 from rdkit.Chem import rdDepictor
 
-from ..core.ir import AtomIR, BondIR, ChemIR, _perm_parity
+from ..core.ir import AtomIR, BondIR, ChemIR, _element_z, _perm_parity
 from ..packs import PackBundle, load_packs
+
+# Acyl protecting groups that are ONLY valid abbreviations on heteroatoms (N, O, S),
+# NEVER on carbon atoms (prevents carbon ketones like -CH2-C(=O)Ph / acetophenone folding to "-Bz" / "-Ac").
+_HETEROATOM_ONLY_ACYL_ABBRS: Set[str] = {"Bz", "Ac"}
+_ACYL_ALLOWED_PARENT_Z: Set[int] = {7, 8, 16}  # N, O, S
 
 
 @dataclass
@@ -57,7 +62,12 @@ class AbbreviationRegistry:
     def get(self, label: str) -> Optional[AbbreviationEntry]:
         return self.by_label.get(label)
 
-    def match_branch(self, branch_mol_with_star: Chem.Mol) -> Optional[AbbreviationEntry]:
+    def match_branch(
+        self,
+        branch_mol_with_star: Chem.Mol,
+        *,
+        parent_atomic_num: Optional[int] = None,
+    ) -> Optional[AbbreviationEntry]:
         """Return highest-priority AbbreviationEntry whose graph equals branch_mol_with_star."""
         # Exact canonical SMILES matching with [*] dummy atom guarantees 100% lossless folding!
         target_heavy = sum(1 for a in branch_mol_with_star.GetAtoms() if a.GetAtomicNum() > 0)
@@ -66,6 +76,12 @@ class AbbreviationRegistry:
 
         for entry in self.entries:
             if entry.heavy_count != target_heavy:
+                continue
+            if (
+                parent_atomic_num is not None
+                and entry.label in _HETEROATOM_ONLY_ACYL_ABBRS
+                and parent_atomic_num not in _ACYL_ALLOWED_PARENT_Z
+            ):
                 continue
             if not hasattr(entry, "_canon_smi"):
                 setattr(entry, "_canon_smi", Chem.MolToSmiles(entry.frag_mol, isomericSmiles=True))
@@ -288,7 +304,8 @@ def fold_superatoms(
         bmol = _branch_to_star_mol(p, r, comp, amap, ir)
         if bmol is None:
             continue
-        entry = registry.match_branch(bmol)
+        parent_z = _element_z(amap[p].element)
+        entry = registry.match_branch(bmol, parent_atomic_num=parent_z)
         if entry is None:
             continue
         if allowed_labels is not None and entry.label not in allowed_labels:

@@ -339,6 +339,7 @@ class FuranoseHaworthPlugin:
     ) -> LockedSubgraph:
         options = options or {}
         view = str(options.get("view", match.params.get("view", "default"))).lower()
+        projection = str(options.get("projection", match.params.get("projection", ""))).lower()
         conformer = str(options.get("conformer", match.params.get("conformer", ""))).lower()
         if view in ("envelope_330", "bicyclic_330") or conformer in ("envelope_330", "bicyclic_330"):
             return self._layout_envelope_330(ir, match, bond_len, self._exo_up_map(ir, match), options=options)
@@ -366,9 +367,9 @@ class FuranoseHaworthPlugin:
 
         use_flat_pentagon = has_23_acetal and c2_up and c3_up
 
-        if is_oxo_ring and use_flat_pentagon and view not in ("haworth", "left_anomer", "e3", "3e", "flat_pentagon"):
+        if is_oxo_ring and use_flat_pentagon and projection != "haworth" and view not in ("haworth", "left_anomer", "e3", "3e", "flat_pentagon"):
             return self._layout_envelope_330(ir, match, bond_len, exo_up, options=options)
-        if use_flat_pentagon and view not in ("haworth", "left_anomer", "e3", "3e"):
+        if use_flat_pentagon and projection != "haworth" and view not in ("haworth", "left_anomer", "e3", "3e"):
             return self._layout_flat_pentagon(ir, match, bond_len, exo_up, options=options)
         return self._layout_haworth(ir, match, bond_len, exo_up, options=options)
 
@@ -574,11 +575,23 @@ class FuranoseHaworthPlugin:
                         )
                         if c3_same_face:
                             ang_c5 = math.radians(
-                                (-66.0 if vis_up else +66.0) if is_left else (-114.0 if vis_up else +114.0)
+                                (-58.0 if vis_up else +66.0) if is_left else (-122.0 if vis_up else +114.0)
                             )
                             uv_n = (math.cos(ang_c5), math.sin(ang_c5))
                         else:
                             uv_n = (0.0, -1.0 if vis_up else +1.0)
+                    elif role == "C1" and len(nbs) == 1 and vis_up is True:
+                        c2_same_up = any(
+                            (((not exo_up.get(x, False)) if is_left else exo_up.get(x, False)) is True)
+                            for x in ir.neighbor_ids(c2)
+                            if x not in ring_ids
+                        )
+                        if c2_same_up:
+                            # Mirror C4-C5 outward tilt so beta-C1-OR clears elevated C2-UP crossing group cleanly
+                            ang_c1_up = math.radians(-114.0 if is_left else -66.0)
+                            uv_n = (math.cos(ang_c1_up), math.sin(ang_c1_up))
+                        else:
+                            uv_n = (0.0, -1.0)
                     elif role in ("C2", "C3") and (not has_cis_down_23_h) and vis_up is False:
                         # Subtle 4-deg outward splay on downward C2/C3 keeps left-vertex C3-BnO left-facing
                         # and right-vertex C2-OBn right-facing with crisp spacing under the C3-C2 bold edge,
@@ -586,6 +599,11 @@ class FuranoseHaworthPlugin:
                         x_out = -1.0 if cx < 0.0 else +1.0
                         tilt_rad = math.radians(4.0)
                         uv_n = (x_out * math.sin(tilt_rad), math.cos(tilt_rad))
+                    elif role == "C3" and vis_up is True and (not is_dbl) and not spiro_pair:
+                        # Subtle 1.5-deg outward lean selects Right-justified BnO/BzO cleanly away from O4
+                        # while staying visually vertical and clearing the -122 deg C4-C5 elbow arm.
+                        ang_c3_u = math.radians(-88.5 if is_left else -91.5)
+                        uv_n = (math.cos(ang_c3_u), math.sin(ang_c3_u))
                     else:
                         uv_n = (0.0, -1.0 if vis_up else +1.0)
                 cross_key = None
@@ -623,7 +641,8 @@ class FuranoseHaworthPlugin:
                 if is_3e_env and cross_key is not None:
                     exo_len_bl = 1.52 if role == "C2" else 1.25
                 else:
-                    exo_len_bl = (1.42 if is_oxo_ring else 1.14) if cross_key is not None else 1.0
+                    # Clear O4 & C4-C5 cleanly when C3-UP / C2-UP crosses rear O4-C4 / O4-C1
+                    exo_len_bl = (1.42 if is_oxo_ring else 1.52) if cross_key is not None else 1.0
                 sxy = (cx + uv_n[0] * bond_len * exo_len_bl, cy + uv_n[1] * bond_len * exo_len_bl)
                 coords[nb] = sxy
                 exo_disp = ""

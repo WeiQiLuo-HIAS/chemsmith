@@ -4,6 +4,26 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-14
+
+### Added
+- **Multi-Row Literature Review Column Alignment, Citations & Regular Yield Notes (`core/ir.py`, `recipe.py`, `layout/scene_layout.py`)**:
+  - Added `align_columns: true` on vertical `composite` scenes: runs a two-pass alignment lock across single-step reaction rows (`+` connector `x`, arrow `x0`/`x1`, and donor/acceptor/product slots align at `0.0 pt` drift), flushes multi-step cascade rows cleanly to column 1, and aligns right-hand `citation` captions onto one shared left `x` axis across every row.
+  - Added first-class `yield_note` (alias `product_note`, plus list form `yield_notes`) rendering centered regular-weight (`face="0"`) product yield/selectivity notes beneath products alongside optional bold compound titles.
+- **First-Class `markush_protect` Shorthand & Reaction-Grid Row Arrow Alignment (`core/ir.py`, `recipe.py`, `layout/scene_primitives.py`, `layout/scene_layout.py`)**:
+  - Added first-class `markush_protect` (string shorthand such as `"(OR)n"` or dict with `label`/`side`/`bond`/`length_bl`/`color`/`dy_bl`) across `DisplayIntent`, `items[]`, and subblocks, automatically pre-attached before reaction spacing so reaction arrowheads maintain `>= 16.0 pt` true ink-to-ink clearance from protruding `(OR)n` labels.
+  - Added `align_row_arrows` (default `true` on `grid` layouts) snapping primary reaction arrows across peer panels in the same row to exact collinearity (`|dy| == 0.0 pt`), plus explicit `panel_header` (e.g. `"a) Activation Strategy"` or `{tag, title}`) rendering a bold tag followed by a regular-weight title that is preserved cleanly even under `thesis_minimal`.
+
+### Fixed
+- **Native External CDXML `<b CrossingBonds>`, Explicit `<t p>` GenericNicknames & Universal Formula `face="96"` Subscripts (`canvas/vector_doc.py`)**:
+  - Upgraded `cdxml_to_vector_doc` to resolve intra- and cross-fragment `<b CrossingBonds="..."/>` with localized `~5.5–6.0 pt` background knockout halos strictly layered `z(under) < z(halo) < z(over)` without splitting intact bonds.
+  - Centered external `GenericNickname` labels (`BnO`, `OABz`, etc.) carrying explicit `<t p>` coordinates vertically onto their bond midline (`<= 1.0 pt`) with directional `~2.0 pt` ink-to-ink bond trimming (zero glyph piercing).
+  - Implemented universal ChemDraw Formula mode (`(face & 96) == 96`) expansion across standalone `<t>` captions, `<n><t>` atom labels, and rich-text runs (`NH2`, `CH2Cl2`, `BF3·OEt2`, `(OR)2`, `BF4-`, `NH3+`, `Cu2+`), preserving bold/italic bits (`face & 1`, `face & 2`) while clearing the `96` flag so SVG and PNG never misread it as both sub and super.
+- **Carbon-Ketone Acyl Guard for `Bz` / `Ac` Folding (`superatom/fragment_engine.py`, `layout/mol_assembler.py`)**:
+  - Restricted automatic `Bz` and `Ac` superatom folding strictly to heteroatom parents (`N`, `O`, `S`) so carbon ketones such as phenacyl *C*-glycosides (`-CH2-C(=O)Ph`) and acetophenone remain expanded while `OBz`, `NHBz`, and `NHAc` continue to fold cleanly.
+- **Haworth Pentofuranose Clearance & Automatic `CrossingBonds` (`scaffolds/furanose_haworth.py`)**:
+  - Refined `D-xylofuranose`, `D-ribofuranose`, and `D-arabinofuranose` (`projection="haworth"`) exocyclic `C3-UP` / `C2-UP` / `C1-UP` clearance and automatic `CrossingBonds` over the rear `O4–C4` / `O4–C1` edges, passing Gate 1 and Gate 2 with zero errors.
+
 ## [0.4.4] - 2026-12-14
 
 ### Added

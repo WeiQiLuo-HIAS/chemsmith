@@ -317,6 +317,7 @@ _INTENT_ALLOWED_KEYS = frozenset({
     "abbreviate",
     "balls",
     "substituent_spheres",
+    "markush_protect",
     "orientations",
     "oxocarbenium_conformer",
     "conformer",
@@ -496,8 +497,29 @@ _OPT_TABLE_ALLOWED_KEYS = frozenset({
     "table_width_pt",
 })
 
+_MARKUSH_PROTECT_ALLOWED_KEYS = frozenset({
+    "label",
+    "side",
+    "bond",
+    "length_bl",
+    "color",
+    "dy_bl",
+    "mol",
+})
+
+_PANEL_HEADER_ALLOWED_KEYS = frozenset({
+    "tag",
+    "label",
+    "title",
+    "text",
+    "color",
+    "size",
+})
+
 _SCENE_ALLOWED_KEYS = frozenset({
-    "kind", "titles", "subtitles", "per_row", "gap_bl", "col_gap_bl", "row_gap_bl", "align",
+    "kind", "titles", "subtitles", "yield_notes", "yield_note", "product_note", "citation",
+    "align_columns", "align_row_arrows", "panel_header",
+    "per_row", "gap_bl", "col_gap_bl", "row_gap_bl", "align",
     "align_common_core", "reference_mol", "equal_width", "equal_height",
     "per_molecule_intents", "card", "slide_header", "slide_frame",
     "arrows", "connectors", "items", "top_continuum", "optimization_table",
@@ -532,15 +554,17 @@ _CYCLE_NODE_ALLOWED_KEYS = frozenset({
     "mol", "text", "label", "title", "subtitle",
     "size", "face", "color", "subtitle_color",
     "box", "box_color", "bg_color", "max_box_width_bl",
-    "style_role", "balls", "substituent_spheres", "oxocarbenium_conformer", "conformer",
+    "style_role", "balls", "substituent_spheres", "markush_protect", "oxocarbenium_conformer", "conformer",
     "style_overrides", "scaffolds", "alkyne_dir",
     "intent", "display_intent", "angle_deg",
 })
 
 _SUBBLOCK_ALLOWED_KEYS = frozenset({
-    "mol_indices", "scene", "card", "balls", "substituent_spheres", "highlights", "annotations", "face_toward", "orientations", "children",
+    "mol_indices", "scene", "card", "balls", "substituent_spheres", "markush_protect",
+    "highlights", "annotations", "face_toward", "orientations", "children",
     "style_role", "style_overrides", "scaffolds", "alkyne_dir",
-    "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
+    "color", "intent", "display_intent", "panel_label", "panel_header", "label", "title", "max_box_width_bl",
+    "citation", "yield_note", "product_note", "align_columns", "align_row_arrows",
     "oxocarbenium_conformer", "conformer",
     "panel_label_style", "boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations",
     "commentary",
@@ -600,16 +624,17 @@ def normalize_style_pack_value(raw: Optional[str], scene: Optional[Dict[str, Any
 
 _TOP_RXN_ALLOWED_KEYS = frozenset({
     "items", "reactants", "products", "smiles", "arrows", "connectors",
-    "titles", "subtitles", "align", "gap_bl", "reagent", "condition",
+    "titles", "subtitles", "yield_notes", "yield_note", "product_note", "citation",
+    "align", "gap_bl", "reagent", "condition",
     "failed", "cross", "per_molecule_intents",
 })
 
 _SCOPE_NESTED_ITEM_ALLOWED_KEYS = frozenset({
-    "smiles", "sugar_spec", "ir", "generic_haworth", "title", "subtitle", "yield",
+    "smiles", "sugar_spec", "ir", "generic_haworth", "title", "subtitle", "yield", "yield_note", "product_note",
     "mol", "text", "size", "face", "color", "style_role",
-    "balls", "substituent_spheres", "oxocarbenium_conformer", "conformer",
+    "balls", "substituent_spheres", "markush_protect", "oxocarbenium_conformer", "conformer",
     "style_overrides", "scaffolds", "alkyne_dir",
-    "intent", "display_intent", "panel_label", "label", "max_box_width_bl",
+    "intent", "display_intent", "panel_label", "panel_header", "label", "max_box_width_bl",
 })
 
 _CANVAS_BLOCK_ALLOWED_KEYS = _SUBBLOCK_ALLOWED_KEYS | _SCOPE_NESTED_ITEM_ALLOWED_KEYS | frozenset({
@@ -742,6 +767,65 @@ def _validate_alkyne_dir_value(val: Any, *, path: str = "alkyne_dir") -> Optiona
     return s
 
 
+def _validate_markush_protect(val: Any, *, path: str = "markush_protect") -> Optional[Any]:
+    """Validate first-class markush_protect shorthand (str like '(OR)n' or dict)."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        return s if s else None
+    if isinstance(val, dict):
+        reject_unknown_keys(val, _MARKUSH_PROTECT_ALLOWED_KEYS, path)
+        out = dict(val)
+        if "label" in out and out["label"] is not None:
+            if not isinstance(out["label"], str):
+                raise ValueError(f"Field '{path}.label' must be a string.")
+            out["label"] = out["label"].strip()
+        if "side" in out and out["side"] is not None:
+            sd = str(out["side"]).strip().lower()
+            if sd not in ("left", "right"):
+                raise ValueError(f"Invalid side {out['side']!r} in '{path}.side'; expected 'left' or 'right'.")
+            out["side"] = sd
+        if "bond" in out and out["bond"] is not None:
+            bd = out["bond"]
+            if not isinstance(bd, (list, tuple)) or len(bd) != 2 or not all(isinstance(x, str) and x.strip() for x in bd):
+                raise ValueError(f"Field '{path}.bond' must be a 2-element list/tuple of atom role strings.")
+            out["bond"] = [str(bd[0]).strip(), str(bd[1]).strip()]
+        for nk in ("length_bl", "dy_bl"):
+            if nk in out and out[nk] is not None:
+                if isinstance(out[nk], bool) or not isinstance(out[nk], (int, float)):
+                    raise ValueError(f"Field '{path}.{nk}' must be a number.")
+                out[nk] = float(out[nk])
+        if "mol" in out and out["mol"] is not None:
+            if isinstance(out["mol"], bool) or not isinstance(out["mol"], int) or out["mol"] < 0:
+                raise ValueError(f"Field '{path}.mol' must be a non-negative integer.")
+        return out
+    raise ValueError(f"Field '{path}' must be a string or dict.")
+
+
+def _validate_panel_header(val: Any, *, path: str = "panel_header") -> Optional[Any]:
+    """Validate panel_header (str like 'a) 1,2-cis glycosylation' or dict with tag/title)."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        return s if s else None
+    if isinstance(val, dict):
+        reject_unknown_keys(val, _PANEL_HEADER_ALLOWED_KEYS, path)
+        out = dict(val)
+        for sk in ("tag", "label", "title", "text"):
+            if sk in out and out[sk] is not None:
+                if not isinstance(out[sk], str):
+                    raise ValueError(f"Field '{path}.{sk}' must be a string.")
+                out[sk] = out[sk].strip()
+        if "size" in out and out["size"] is not None:
+            if isinstance(out["size"], bool) or not isinstance(out["size"], (int, float)) or float(out["size"]) <= 0.0:
+                raise ValueError(f"Field '{path}.size' must be a positive number.")
+            out["size"] = float(out["size"])
+        return out
+    raise ValueError(f"Field '{path}' must be a string or dict.")
+
+
 def validate_generic_haworth_spec(spec: Any, *, path: str = "generic_haworth") -> Dict[str, Any]:
     """Validate and normalize a generic 5/6-ring truncated Haworth specification dict."""
     if not isinstance(spec, dict):
@@ -826,6 +910,13 @@ def _validate_nested_smiles_item(item: Any, path: str) -> None:
         _validate_scaffolds_value(item["scaffolds"], path=f"{path}.scaffolds")
     if item.get("alkyne_dir") is not None:
         _validate_alkyne_dir_value(item["alkyne_dir"], path=f"{path}.alkyne_dir")
+    if item.get("markush_protect") is not None:
+        _validate_markush_protect(item["markush_protect"], path=f"{path}.markush_protect")
+    if item.get("panel_header") is not None:
+        _validate_panel_header(item["panel_header"], path=f"{path}.panel_header")
+    for yn_k in ("yield_note", "product_note"):
+        if item.get(yn_k) is not None and not isinstance(item[yn_k], str):
+            raise ValueError(f"Field '{path}.{yn_k}' must be a string.")
 
 
 def _validate_convergent_branch(cb: Any, path: str) -> None:
@@ -1071,9 +1162,22 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
         "cycle_box_nodes",
         "show_center_title",
         "suppress_decorations",
+        "align_columns",
+        "align_row_arrows",
     ):
         if bkey in sc and sc[bkey] is not None and not isinstance(sc[bkey], bool):
             raise ValueError(f"Field '{path}.{bkey}' must be a bool.")
+
+    for skey in ("citation", "yield_note", "product_note"):
+        if skey in sc and sc[skey] is not None:
+            if not isinstance(sc[skey], str):
+                raise ValueError(f"Field '{path}.{skey}' must be a string.")
+            sc[skey] = sc[skey].strip()
+    if "yield_notes" in sc and sc["yield_notes"] is not None:
+        if not isinstance(sc["yield_notes"], list) or not all(x is None or isinstance(x, str) for x in sc["yield_notes"]):
+            raise ValueError(f"Field '{path}.yield_notes' must be a list of strings.")
+    if "panel_header" in sc and sc["panel_header"] is not None:
+        sc["panel_header"] = _validate_panel_header(sc["panel_header"], path=f"{path}.panel_header")
 
     if "panel_label_style" in sc and sc["panel_label_style"] is not None:
         pls = str(sc["panel_label_style"]).strip().lower()
@@ -1102,6 +1206,8 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
                     _validate_scaffolds_value(cn["scaffolds"], path=f"{path}.cycle_nodes[{idx}].scaffolds")
                 if cn.get("alkyne_dir") is not None:
                     _validate_alkyne_dir_value(cn["alkyne_dir"], path=f"{path}.cycle_nodes[{idx}].alkyne_dir")
+                if cn.get("markush_protect") is not None:
+                    _validate_markush_protect(cn["markush_protect"], path=f"{path}.cycle_nodes[{idx}].markush_protect")
             elif isinstance(cn, bool) or not isinstance(cn, (int, str)):
                 raise ValueError(f"Entry '{path}.cycle_nodes[{idx}]' must be an int, str, or dict.")
 
@@ -1151,9 +1257,20 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
         reject_unknown_keys(opt_tbl, _OPT_TABLE_ALLOWED_KEYS, f"{path}.optimization_table")
 
     def _normalize_subblock_extras(b_dict: Dict[str, Any], b_path: str, *, allow_canvas_fields: bool = False) -> None:
-        for bkey in ("boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations"):
+        for bkey in ("boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations", "align_columns", "align_row_arrows"):
             if bkey in b_dict and b_dict[bkey] is not None and not isinstance(b_dict[bkey], bool):
                 raise ValueError(f"Field '{b_path}.{bkey}' must be a bool.")
+        for skey in ("citation", "yield_note", "product_note"):
+            if skey in b_dict and b_dict[skey] is not None:
+                if not isinstance(b_dict[skey], str):
+                    raise ValueError(f"Field '{b_path}.{skey}' must be a string.")
+                b_dict[skey] = b_dict[skey].strip()
+        if b_dict.get("panel_header") is not None:
+            b_dict["panel_header"] = _validate_panel_header(b_dict["panel_header"], path=f"{b_path}.panel_header")
+        if b_dict.get("markush_protect") is not None:
+            b_dict["markush_protect"] = _validate_markush_protect(
+                b_dict["markush_protect"], path=f"{b_path}.markush_protect"
+            )
         if "panel_label_style" in b_dict and b_dict["panel_label_style"] is not None:
             pls_b = str(b_dict["panel_label_style"]).strip().lower()
             if pls_b not in _ALLOWED_PANEL_LABEL_STYLES:
@@ -1328,6 +1445,10 @@ def normalize_and_validate_intent(data: Optional[Dict[str, Any]], *, path: str =
         out["substituent_spheres"] = _validate_substituent_spheres(
             out["substituent_spheres"], path=f"{path}.substituent_spheres"
         )
+    if "markush_protect" in out and out["markush_protect"] is not None:
+        out["markush_protect"] = _validate_markush_protect(
+            out["markush_protect"], path=f"{path}.markush_protect"
+        )
     if "orientations" in out:
         out["orientations"] = _validate_orientations(out["orientations"], path=f"{path}.orientations")
     if "oxocarbenium_conformer" in out and out["oxocarbenium_conformer"] is not None:
@@ -1365,6 +1486,7 @@ class DisplayIntent:
     )
     balls: List[Dict[str, Any]] = field(default_factory=list)
     substituent_spheres: List[Dict[str, Any]] = field(default_factory=list)
+    markush_protect: Optional[Any] = None
     orientations: Dict[str, Any] = field(default_factory=dict)
     oxocarbenium_conformer: Optional[str] = None
     conformer: Optional[str] = None
@@ -1395,6 +1517,7 @@ class DisplayIntent:
             abbreviate=dict(clean.get("abbreviate", {"auto_fold": True, "expand": [], "force_abbreviate": {}})),
             balls=list(clean.get("balls", [])),
             substituent_spheres=list(clean.get("substituent_spheres", [])),
+            markush_protect=clean.get("markush_protect"),
             orientations=dict(clean.get("orientations", {})),
             oxocarbenium_conformer=clean.get("oxocarbenium_conformer"),
             conformer=clean.get("conformer"),

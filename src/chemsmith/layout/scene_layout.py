@@ -56,6 +56,7 @@ from .scene_primitives import (
     build_text_card as _build_text_card,
     layout_catalytic_cycle as _layout_catalytic_cycle,
     layout_three_line_scope as _layout_three_line_scope,
+    markush_protect_to_annotation as _markush_protect_to_annotation,
     scene_bbox as _scene_bbox,
     scene_heteroatom_label_bounds as _scene_heteroatom_label_bounds,
     translate_scene as _translate_scene,
@@ -463,6 +464,8 @@ def _extract_item_style_overrides(item: Any, *, allow_direct_color: bool = True)
     if item.get("substituent_spheres") is not None and "substituent_spheres" not in out:
         raw_ss = item["substituent_spheres"]
         out["substituent_spheres"] = [raw_ss] if isinstance(raw_ss, dict) else list(raw_ss)
+    if item.get("markush_protect") is not None and "markush_protect" not in out:
+        out["markush_protect"] = item["markush_protect"]
     if item.get("oxocarbenium_conformer") is not None and "oxocarbenium_conformer" not in out:
         out["oxocarbenium_conformer"] = item["oxocarbenium_conformer"]
     if item.get("conformer") is not None and "conformer" not in out:
@@ -488,6 +491,7 @@ def _build_display_intent(
     style_role: Optional[str] = None,
     color: Optional[Any] = None,
     substituent_spheres: Optional[List[Dict[str, Any]]] = None,
+    markush_protect: Optional[Any] = None,
     oxocarbenium_conformer: Optional[str] = None,
     conformer: Optional[str] = None,
     scaffolds: Optional[Any] = None,
@@ -502,6 +506,7 @@ def _build_display_intent(
         abbreviate=abbreviate,
         balls=balls,
         substituent_spheres=list(substituent_spheres or []),
+        markush_protect=markush_protect,
         orientations=orientations,
         oxocarbenium_conformer=oxocarbenium_conformer,
         conformer=eff_conf,
@@ -532,6 +537,7 @@ def _sub_intent(
         eff_conf = eff_oxo_conf
     eff_scaffolds = override.get("scaffolds", getattr(parent, "scaffolds", None))
     eff_alkyne_dir = override.get("alkyne_dir", getattr(parent, "alkyne_dir", None))
+    eff_markush = override.get("markush_protect", getattr(parent, "markush_protect", None))
     raw_sp = override.get("substituent_spheres")
     if raw_sp is not None:
         eff_spheres = [raw_sp] if isinstance(raw_sp, dict) else list(raw_sp)
@@ -552,6 +558,7 @@ def _sub_intent(
         style_role=eff_style_role,
         color=eff_color,
         substituent_spheres=eff_spheres,
+        markush_protect=eff_markush,
         oxocarbenium_conformer=eff_oxo_conf,
         conformer=eff_conf,
         scaffolds=eff_scaffolds,
@@ -638,6 +645,10 @@ def _layout_reaction_row(
     *,
     intent: Optional[DisplayIntent] = None,
     bundle: Optional[PackBundle] = None,
+    all_annotations: Optional[List[Dict[str, Any]]] = None,
+    column_spec: Optional[Dict[str, Any]] = None,
+    defer_citation: bool = False,
+    no_auto_wrap: bool = False,
 ) -> Dict[str, Any]:
     """Place molecules/text-slots left-to-right (with optional multi-row wrapping) and connectors/captions."""
     connectors = list(scene_spec.get("connectors", []))
@@ -645,7 +656,7 @@ def _layout_reaction_row(
     steps_specs = list(scene_spec.get("steps", []))
     subtitles = list(scene_spec.get("subtitles", []))
     titles = list(scene_spec.get("titles", []))
-    gap = float(scene_spec.get("gap_bl", 1.25)) * bond_len
+    raw_yield_notes = list(scene_spec.get("yield_notes", []))
 
     raw_items = list(scene_spec.get("items", []))
     if not raw_items:
@@ -662,7 +673,22 @@ def _layout_reaction_row(
             "min_row_y": 0.0,
             "max_row_x": 0.0,
             "max_row_y": 0.0,
+            "reaction_metrics": None,
         }
+
+    # Resolve per-item yield_notes (supporting scene.yield_notes[], item.yield_note/product_note, and scene.yield_note/product_note)
+    yield_notes: List[str] = [
+        str(raw_yield_notes[i]).strip() if i < len(raw_yield_notes) and raw_yield_notes[i] is not None else ""
+        for i in range(len(raw_items))
+    ]
+    for idx_yn, it_sp_yn in enumerate(raw_items):
+        if isinstance(it_sp_yn, dict) and not yield_notes[idx_yn]:
+            yn_it = it_sp_yn.get("yield_note") if it_sp_yn.get("yield_note") is not None else it_sp_yn.get("product_note")
+            if yn_it is not None and str(yn_it).strip():
+                yield_notes[idx_yn] = str(yn_it).strip()
+    sc_yn = scene_spec.get("yield_note") if scene_spec.get("yield_note") is not None else scene_spec.get("product_note")
+    if sc_yn is not None and str(sc_yn).strip() and not yield_notes[-1]:
+        yield_notes[-1] = str(sc_yn).strip()
 
     # Resolve connector specs between adjacent items
     conn_between: List[Dict[str, Any]] = []
@@ -693,6 +719,69 @@ def _layout_reaction_row(
         else:
             step_arrows.append(conn)
             blocks.append([(idx + 1, raw_items[idx + 1])])
+
+    num_steps = len(step_arrows)
+    default_gap_bl = 0.85 if (no_auto_wrap and num_steps >= 2) else 1.25
+    gap = float(scene_spec.get("gap_bl", default_gap_bl)) * bond_len
+    if column_spec is not None and column_spec.get("arrow_gap") is not None:
+        gap = float(column_spec["arrow_gap"])
+    min_ink_gap = 16.5
+
+    # Precompute molecule-attached bracket / circled_charge annotation padding so arrows never collide with them
+    eff_anns = list(all_annotations or [])
+    if not eff_anns:
+        if intent is not None and getattr(intent, "annotations", None):
+            eff_anns.extend(intent.annotations)
+        if scene_spec.get("annotations"):
+            eff_anns.extend(scene_spec["annotations"])
+    mol_bracket_pad: Dict[int, float] = {}
+    mol_cc_anns: Dict[int, List[Dict[str, Any]]] = {}
+    for ann in eff_anns:
+        if not isinstance(ann, dict):
+            continue
+        ak = ann.get("kind", "")
+        if ak in ("bracket", "pair_bracket") and "bbox" not in ann:
+            bpad = float(ann.get("pad_pt", 10.0)) + 2.0
+            if "mols" in ann and isinstance(ann["mols"], (list, tuple)):
+                for m_bi in ann["mols"]:
+                    mi_b = int(m_bi)
+                    mol_bracket_pad[mi_b] = max(mol_bracket_pad.get(mi_b, 0.0), bpad)
+            else:
+                mi_b = int(ann.get("mol", 0))
+                mol_bracket_pad[mi_b] = max(mol_bracket_pad.get(mi_b, 0.0), bpad)
+        elif ak == "circled_charge":
+            mi_c = int(ann.get("mol", 0))
+            mol_cc_anns.setdefault(mi_c, []).append(ann)
+
+    def _mol_full_vis_bbox(mi_r: int, mol_asm: AssembledMolecule) -> Tuple[float, float, float, float]:
+        vx0, vy0, vx1, vy1 = _mol_visual_bbox(mol_asm, 0.0, label_size, bond_len=bond_len)
+        for cc_ann in mol_cc_anns.get(mi_r, ()):
+            from .scene_primitives import _find_atom_id as _find_aid_sp
+            aid_c = _find_aid_sp(mol_asm, str(cc_ann.get("atom", "O5")))
+            if aid_c and aid_c in mol_asm.nodes:
+                nd_c = mol_asm.nodes[aid_c]
+                cx_c = float(nd_c["x"]) + float(cc_ann.get("dx_bl", 0.45)) * bond_len
+                cy_c = float(nd_c["y"]) + float(cc_ann.get("dy_bl", -0.45)) * bond_len
+                rad_c = float(cc_ann.get("radius", 10.5))
+                vx0 = min(vx0, cx_c - rad_c)
+                vx1 = max(vx1, cx_c + rad_c)
+                vy0 = min(vy0, cy_c - rad_c)
+                vy1 = max(vy1, cy_c + rad_c)
+        bpad = mol_bracket_pad.get(mi_r, 0.0)
+        if bpad > 0.0:
+            vx0 -= bpad
+            vx1 += bpad
+            vy0 -= bpad
+            vy1 += bpad
+        return (vx0, vy0, vx1, vy1)
+
+    def _mol_layout_hbounds(mi_r: int, mol_asm: AssembledMolecule) -> Tuple[float, float, Tuple[float, float, float, float]]:
+        """Return (lay_x0, lay_x1, full_vis_bbox) guaranteeing >= min_ink_gap true ink clearance without bloating normal molecules."""
+        sb = mol_asm.bbox(pad=0.35 * bond_len)
+        vb = _mol_full_vis_bbox(mi_r, mol_asm)
+        lay_x0 = min(sb[0], vb[0] + gap - min_ink_gap)
+        lay_x1 = max(sb[2], vb[2] - gap + min_ink_gap)
+        return (lay_x0, lay_x1, vb)
 
     # Detect shared sugar scaffold across reactant/product blocks so sugar chairs stay level on arrow_y
     # while non-sugar co-reactants (e.g. 1-Adamantanol, Ph2P(O)H) align by their visual bbox center.
@@ -755,13 +844,12 @@ def _layout_reaction_row(
             if sr_atoms:
                 return sum(float(mol_asm.nodes[a]["y"]) for a in sr_atoms) / float(len(sr_atoms))
             if align_mode == "sugar_center" or has_shared_sugar:
-                vb_c = _mol_visual_bbox(mol_asm, 0.0, label_size)
+                vb_c = _mol_visual_bbox(mol_asm, 0.0, label_size, bond_len=bond_len)
                 return 0.5 * (vb_c[1] + vb_c[3])
             return _mol_ring_center_y(mol_asm, scaffold_registry=scaffold_registry)
-        b_raw = mol_asm.bbox(pad=0.35 * bond_len)
-        return 0.5 * (b_raw[1] + b_raw[3])
+        vb_raw = _mol_visual_bbox(mol_asm, 0.0, label_size, bond_len=bond_len)
+        return 0.5 * (vb_raw[1] + vb_raw[3])
 
-    num_steps = len(step_arrows)
     plus_gap = 1.35 * bond_len
 
     # Collect & pre-assemble any convergent vertical T-branches keyed by 0-based step index
@@ -822,39 +910,53 @@ def _layout_reaction_row(
         else:
             mi_r = int(it_spec.get("mol", idx)) if isinstance(it_spec, dict) else int(it_spec)
             mol_asm = asms[mi_r]
-            b = mol_asm.bbox(pad=0.35 * bond_len)
-            vb = _mol_visual_bbox(mol_asm, 0.35 * bond_len, label_size)
+            lx0, lx1, vb = _mol_layout_hbounds(mi_r, mol_asm)
+            b_v = mol_asm.bbox(pad=0.35 * bond_len)
             cy_ref = _item_align_cy(mi_r, mol_asm)
-            w = b[2] - b[0]
-            rel_min_y = min(b[1], vb[1]) - cy_ref
-            rel_max_y = max(b[3], vb[3]) - cy_ref
+            w = lx1 - lx0
+            rel_min_y = min(b_v[1], vb[1]) - cy_ref
+            rel_max_y = max(b_v[3], vb[3]) - cy_ref
         title_txt = titles[idx] if (idx < len(titles) and titles[idx]) else ""
         sub_txt = subtitles[idx] if (idx < len(subtitles) and subtitles[idx]) else ""
-        title_h = 0.0
-        sub_h = 0.0
+        yn_txt = yield_notes[idx] if (idx < len(yield_notes) and yield_notes[idx]) else ""
+        title_w = title_h = 0.0
+        sub_w = sub_h = 0.0
+        yn_w = yn_h = 0.0
         cap_bot = rel_max_y
         next_y_rel = rel_max_y + 1.15 * label_size
         if title_txt:
             sp_t = parse_rich_text(title_txt, default_size=label_size, default_face=1, style=style)
-            _, title_h = estimate_spans_width_height(sp_t, default_size=label_size)
+            title_w, title_h = estimate_spans_width_height(sp_t, default_size=label_size)
             next_y_rel += title_h + 0.35 * label_size
             cap_bot = max(cap_bot, next_y_rel)
         if sub_txt:
             sp_s = parse_rich_text(sub_txt, default_size=label_size, style=style)
-            _, sub_h = estimate_spans_width_height(sp_s, default_size=label_size)
-            cap_bot = max(cap_bot, next_y_rel + sub_h)
+            sub_w, sub_h = estimate_spans_width_height(sp_s, default_size=label_size)
+            next_y_rel += sub_h + 0.30 * label_size
+            cap_bot = max(cap_bot, next_y_rel)
+        if yn_txt:
+            sp_yn = parse_rich_text(yn_txt, default_size=label_size, default_face=0, style=style)
+            yn_w, yn_h = estimate_spans_width_height(sp_yn, default_size=label_size)
+            cap_bot = max(cap_bot, next_y_rel + yn_h)
+        cap_max_w = max(title_w, sub_w, yn_w)
         return {
             "idx": idx,
             "spec": it_spec,
             "w": w,
+            "cap_max_w": cap_max_w,
             "rel_min_y": rel_min_y,
             "rel_max_y": rel_max_y,
             "cap_bot": cap_bot,
             "cy_ref": cy_ref,
             "title": title_txt,
+            "title_w": title_w,
             "title_h": title_h,
             "subtitle": sub_txt,
+            "sub_w": sub_w,
             "sub_h": sub_h,
+            "yield_note": yn_txt,
+            "yn_w": yn_w,
+            "yn_h": yn_h,
         }
 
     def _measure_block(blk: List[Tuple[int, Any]]) -> Tuple[float, float, float, List[Dict[str, Any]]]:
@@ -873,9 +975,12 @@ def _layout_reaction_row(
         if a_style == "retro":
             a_style = "retrosynthetic"
         is_no_go = _is_no_go_conn(conn)
-        min_arrow_len = float(conn.get("length_bl", 3.2)) * bond_len + (16.0 if is_no_go else 0.0)
+        default_arr_bl = 2.6 if (no_auto_wrap and num_steps >= 2) else 3.2
+        min_arrow_len = float(conn.get("length_bl", default_arr_bl)) * bond_len + (16.0 if is_no_go else 0.0)
         lbl_pad_x = 40.0 if is_no_go else 16.0
         arrow_len = max(min_arrow_len, rw + lbl_pad_x, cw + lbl_pad_x)
+        if column_spec is not None and num_steps == 1 and step_k == 0:
+            arrow_len = max(arrow_len, float(column_spec["arrow_x1"]) - float(column_spec["arrow_x0"]))
 
         br = preassembled_branches.get(step_k)
         stem_x_frac: Optional[float] = None
@@ -949,6 +1054,8 @@ def _layout_reaction_row(
     wrap_after = int(wrap_after_raw) if wrap_after_raw is not None else None
     if scene_spec.get("max_width_pt") is not None:
         max_width_pt: Optional[float] = float(scene_spec["max_width_pt"])
+    elif no_auto_wrap or column_spec is not None:
+        max_width_pt = None
     elif _is_thesis_style(style) and num_steps >= 2:
         max_width_pt = float(style.get("max_content_width_pt", 520.0))
     else:
@@ -984,10 +1091,20 @@ def _layout_reaction_row(
             cur_row_w += added_w
             blocks_in_row += 1
 
+    use_col_spec = (
+        column_spec is not None
+        and len(rows_plan) == 1
+        and num_steps == 1
+        and len(blocks) == 2
+    )
+
     min_row_x: Optional[float] = None
     min_row_y = 0.0
     max_row_x = 0.0
     max_row_y = 0.0
+    content_x0: Optional[float] = None
+    content_x1 = 0.0
+    row0_arrow_y = 0.0
     arrows: List[Dict[str, Any]] = []
     captions: List[Dict[str, Any]] = []
     dividers: List[Dict[str, Any]] = []
@@ -1018,23 +1135,37 @@ def _layout_reaction_row(
                 am = _measure_arrow(step_k, arr_conn)
                 rel_min_r = min(rel_min_r, am["rel_min_y"])
                 rel_max_r = max(rel_max_r, am["rel_max_y"])
-                row_elems.append((sim_x, sim_x + am["arrow_len"], am["rel_min_y"]))
-                row_arrow_x[op_i] = (sim_x, am)
-                sim_x += am["arrow_len"] + gap
+                a_sim_x = float(column_spec["arrow_x0"]) if (use_col_spec and column_spec is not None) else sim_x
+                row_elems.append((a_sim_x, a_sim_x + am["arrow_len"], am["rel_min_y"]))
+                row_arrow_x[op_i] = (a_sim_x, am)
+                sim_x = a_sim_x + am["arrow_len"] + gap
 
-        # Shared horizontal title/subtitle baseline metrics for this row (zero wasted space if untitled)
+        # Shared horizontal title/subtitle/yield_note baseline metrics for this row (zero wasted space if untitled)
         row_max_mol_rel_y = max((m["rel_max_y"] for m in row_items_all), default=0.0)
         row_has_title = any(bool(m["title"]) for m in row_items_all)
         row_has_sub = any(bool(m["subtitle"]) for m in row_items_all)
+        row_has_yn = any(bool(m["yield_note"]) for m in row_items_all)
         row_max_title_h = max((m["title_h"] for m in row_items_all if m["title"]), default=0.0)
         row_max_sub_h = max((m["sub_h"] for m in row_items_all if m["subtitle"]), default=0.0)
+        row_max_yn_h = max((m["yn_h"] for m in row_items_all if m["yield_note"]), default=0.0)
         row_title_y_rel = row_max_mol_rel_y + 1.15 * label_size
         row_sub_y_rel = (
             row_title_y_rel + row_max_title_h + 0.35 * label_size
             if row_has_title
-            else row_max_mol_rel_y + 1.15 * label_size
+            else row_title_y_rel
         )
         if row_has_sub:
+            row_yn_y_rel = row_sub_y_rel + row_max_sub_h + 0.30 * label_size
+        elif row_has_title:
+            row_yn_y_rel = row_title_y_rel + row_max_title_h + 0.35 * label_size
+        else:
+            row_yn_y_rel = row_title_y_rel
+        if row_has_yn:
+            row_cap_bot_rel = max(
+                row_max_mol_rel_y,
+                row_yn_y_rel - 0.72 * label_size + row_max_yn_h + 0.35 * label_size,
+            )
+        elif row_has_sub:
             row_cap_bot_rel = max(
                 row_max_mol_rel_y,
                 row_sub_y_rel - 0.72 * label_size + row_max_sub_h + 0.35 * label_size,
@@ -1105,17 +1236,65 @@ def _layout_reaction_row(
             }
 
         row_cy = 0.0 if r_idx == 0 else (prev_row_bot + row_gap_y - rel_min_r)
+        if r_idx == 0:
+            row0_arrow_y = row_cy
         cur_x = 0.0
         row_max_y_actual = row_cy
         row_actual_mol_bottom: Optional[float] = None
-        row_placed_slots: List[Tuple[int, float, str, str]] = []
+        row_placed_slots: List[Tuple[int, float, str, str, str, float, float, float]] = []
+        block_op_counter = 0
 
         for op_i, (op_kind, op_val) in enumerate(row_ops):
             if op_kind == "block":
-                _, _, _, items_m = _measure_block(op_val)
+                w_b_act, _, _, items_m = _measure_block(op_val)
+                is_reactant_blk = (block_op_counter == 0)
+                is_product_blk = (block_op_counter == 1)
+                block_op_counter += 1
+
+                # Precompute explicit target x positions when aligned under column_spec
+                slot_x_targets: Optional[List[float]] = None
+                explicit_plus_x: Optional[float] = None
+                if use_col_spec and column_spec is not None:
+                    if is_reactant_blk:
+                        if len(items_m) == 2 and column_spec.get("has_plus"):
+                            d_x0 = float(column_spec["col_donor_x0"])
+                            d_w = float(column_spec["col_donor_w"])
+                            a_x0 = float(column_spec["col_acc_x0"])
+                            a_w = float(column_spec["col_acc_w"])
+                            slot_x_targets = [
+                                d_x0 + 0.5 * (d_w - items_m[0]["w"]),
+                                a_x0 + 0.5 * (a_w - items_m[1]["w"]),
+                            ]
+                            explicit_plus_x = float(column_spec["plus_x"])
+                        elif len(items_m) == 1:
+                            d_x0 = float(column_spec["col_donor_x0"])
+                            left_end = float(column_spec["arrow_x0"]) - gap
+                            slot_x_targets = [d_x0 + 0.5 * ((left_end - d_x0) - items_m[0]["w"])]
+                        else:
+                            # >= 3 reactants: right-align block cleanly before arrow_x0 - gap
+                            start_x = float(column_spec["arrow_x0"]) - gap - w_b_act
+                            slot_x_targets = []
+                            tx_acc = start_x
+                            for m_it in items_m:
+                                slot_x_targets.append(tx_acc)
+                                tx_acc += m_it["w"] + plus_gap
+                    elif is_product_blk:
+                        p_x0 = float(column_spec["prod_x0"])
+                        p_w = float(column_spec["col_prod_w"])
+                        if len(items_m) == 1:
+                            slot_x_targets = [p_x0 + 0.5 * (p_w - items_m[0]["w"])]
+                        else:
+                            start_p = p_x0 + 0.5 * (p_w - w_b_act)
+                            slot_x_targets = []
+                            tx_acc = start_p
+                            for m_it in items_m:
+                                slot_x_targets.append(tx_acc)
+                                tx_acc += m_it["w"] + plus_gap
+
                 for sub_j, m in enumerate(items_m):
                     idx = m["idx"]
                     it_spec = m["spec"]
+                    place_x = slot_x_targets[sub_j] if slot_x_targets is not None else cur_x
                     if isinstance(it_spec, dict) and "text" in it_spec:
                         txt_slot = str(it_spec["text"])
                         tsz_s = float(it_spec.get("size", label_size))
@@ -1123,7 +1302,7 @@ def _layout_reaction_row(
                         tcol_s = _resolve_color_idx(it_spec.get("color", "fg"), style, default=3)
                         sp_sl = parse_rich_text(txt_slot, default_size=tsz_s, default_face=tfc_s, style=style)
                         tw_sl, th_sl = estimate_spans_width_height(sp_sl, default_size=tsz_s)
-                        nb = (cur_x, row_cy - 0.5 * th_sl - 0.15 * bond_len, cur_x + tw_sl, row_cy + 0.5 * th_sl + 0.15 * bond_len)
+                        nb = (place_x, row_cy - 0.5 * th_sl - 0.15 * bond_len, place_x + tw_sl, row_cy + 0.5 * th_sl + 0.15 * bond_len)
                         item_top_y = nb[1]
                         item_bot_y = nb[3]
                         captions.append({
@@ -1138,35 +1317,45 @@ def _layout_reaction_row(
                     else:
                         mi_r = int(it_spec.get("mol", idx)) if isinstance(it_spec, dict) else int(it_spec)
                         mol_asm = asms[mi_r]
-                        b = mol_asm.bbox(pad=0.35 * bond_len)
+                        lx0, _, _ = _mol_layout_hbounds(mi_r, mol_asm)
                         cy = _item_align_cy(mi_r, mol_asm)
-                        mol_asm.translate(cur_x - b[0], row_cy - cy)
-                        nb = mol_asm.bbox(pad=0.35 * bond_len)
-                        nvb = _mol_visual_bbox(mol_asm, 0.35 * bond_len, label_size)
-                        item_top_y = min(nb[1], nvb[1])
-                        item_bot_y = max(nb[3], nvb[3])
+                        mol_asm.translate(place_x - lx0, row_cy - cy)
+                        nlx0, nlx1, nvb = _mol_layout_hbounds(mi_r, mol_asm)
+                        nb_s = mol_asm.bbox(pad=0.35 * bond_len)
+                        nb = (nlx0, min(nb_s[1], nvb[1]), nlx1, max(nb_s[3], nvb[3]))
+                        item_top_y = nb[1]
+                        item_bot_y = nb[3]
 
-                    item_cx = 0.5 * (nb[0] + nb[2])
+                    item_cx = (
+                        0.5 * (nvb[0] + nvb[2])
+                        if not (isinstance(it_spec, dict) and "text" in it_spec)
+                        else 0.5 * (nb[0] + nb[2])
+                    )
                     last_item_cx = item_cx
-                    if min_row_x is None:
-                        min_row_x = nb[0]
-                    else:
-                        min_row_x = min(min_row_x, nb[0])
+                    vis_l_x = min(nb[0], nvb[0]) if not (isinstance(it_spec, dict) and "text" in it_spec) else nb[0]
+                    vis_r_x = max(nb[2], nvb[2]) if not (isinstance(it_spec, dict) and "text" in it_spec) else nb[2]
+                    min_row_x = nb[0] if min_row_x is None else min(min_row_x, nb[0])
+                    content_x0 = vis_l_x if content_x0 is None else min(content_x0, vis_l_x)
                     min_row_y = min(min_row_y, item_top_y)
                     max_row_x = max(max_row_x, nb[2])
+                    content_x1 = max(content_x1, vis_r_x)
                     max_row_y = max(max_row_y, item_bot_y)
                     row_max_y_actual = max(row_max_y_actual, item_bot_y)
                     row_actual_mol_bottom = (
                         item_bot_y if row_actual_mol_bottom is None else max(row_actual_mol_bottom, item_bot_y)
                     )
-                    row_placed_slots.append((idx, item_cx, m["title"], m["subtitle"]))
+                    row_placed_slots.append((
+                        idx, item_cx, m["title"], m["subtitle"], m["yield_note"],
+                        m["title_w"], m["sub_w"], m["yn_w"],
+                    ))
 
                     if sub_j < len(items_m) - 1:
                         # Plus connector between items inside same block
                         p_conn = conn_between[idx]
+                        px_pos = explicit_plus_x if explicit_plus_x is not None else (nb[2] + 0.5 * plus_gap)
                         captions.append({
                             "text": "+",
-                            "x": nb[2] + 0.5 * plus_gap,
+                            "x": px_pos,
                             "y": row_cy + 0.35 * label_size,
                             "justification": "Center",
                             "color_idx": _resolve_color_idx(p_conn.get("color", "fg"), style, default=3),
@@ -1179,18 +1368,20 @@ def _layout_reaction_row(
             else:
                 step_k, arr_conn = op_val
                 am = _measure_arrow(step_k, arr_conn)
-                x_tail = cur_x
-                x_head = x_tail + am["arrow_len"]
-                if min_row_x is None:
-                    min_row_x = x_tail
+                if use_col_spec and column_spec is not None:
+                    x_tail = float(column_spec["arrow_x0"])
+                    x_head = float(column_spec["arrow_x1"])
                 else:
-                    min_row_x = min(min_row_x, x_tail)
+                    x_tail = cur_x
+                    x_head = x_tail + am["arrow_len"]
+                min_row_x = x_tail if min_row_x is None else min(min_row_x, x_tail)
+                content_x0 = x_tail if content_x0 is None else min(content_x0, x_tail)
                 arrs_d = build_arrow_dicts(arr_conn, (x_tail, row_cy), (x_head, row_cy), style)
                 arrows.extend(arrs_d)
 
                 plan_br = row_branch_plans.get(op_i)
                 stem_x_act = (
-                    x_tail + (am["stem_x_frac"] if am["stem_x_frac"] is not None else 0.5) * am["arrow_len"]
+                    x_tail + (am["stem_x_frac"] if am["stem_x_frac"] is not None else 0.5) * (x_head - x_tail)
                     if plan_br is not None
                     else 0.5 * (x_tail + x_head)
                 )
@@ -1277,21 +1468,25 @@ def _layout_reaction_row(
                             "color_idx": stem_col,
                         })
                         max_row_x = max(max_row_x, st_x + br["stem_lbl_w"])
+                        content_x1 = max(content_x1, st_x + br["stem_lbl_w"])
 
                     br_tx0 = bx0 + dx_br
                     br_ty0 = by0 + dy_br
                     br_tx1 = bx1 + dx_br
                     br_ty1 = by1 + dy_br
                     min_row_x = min(min_row_x, br_tx0) if min_row_x is not None else br_tx0
+                    content_x0 = min(content_x0, br_tx0) if content_x0 is not None else br_tx0
                     max_row_x = max(max_row_x, br_tx1)
+                    content_x1 = max(content_x1, br_tx1)
                     min_row_y = min(min_row_y, br_ty0)
                     max_row_y = max(max_row_y, br_ty1)
 
                 cur_x = x_head + gap
                 max_row_x = max(max_row_x, x_head)
+                content_x1 = max(content_x1, x_head)
 
-        # Emit all row titles & subtitles on shared horizontal baselines below the lowest molecule in the row
-        if (row_has_title or row_has_sub) and row_placed_slots:
+        # Emit all row titles, subtitles & yield_notes on shared horizontal baselines below the lowest molecule
+        if (row_has_title or row_has_sub or row_has_yn) and row_placed_slots:
             base_mol_bot = row_actual_mol_bottom if row_actual_mol_bottom is not None else row_cy
             y_title_shared = base_mol_bot + 1.15 * label_size
             y_sub_shared = (
@@ -1299,7 +1494,13 @@ def _layout_reaction_row(
                 if row_has_title
                 else y_title_shared
             )
-            for _, item_cx, t_txt, s_txt in row_placed_slots:
+            if row_has_sub:
+                y_yn_shared = y_sub_shared + row_max_sub_h + 0.30 * label_size
+            elif row_has_title:
+                y_yn_shared = y_title_shared + row_max_title_h + 0.35 * label_size
+            else:
+                y_yn_shared = y_title_shared
+            for _, item_cx, t_txt, s_txt, yn_txt, t_w, s_w, yn_w in row_placed_slots:
                 if t_txt:
                     captions.append({
                         "text": t_txt,
@@ -1314,6 +1515,8 @@ def _layout_reaction_row(
                     t_bot = y_title_shared - 0.72 * label_size + th_t + 0.35 * label_size
                     max_row_y = max(max_row_y, t_bot)
                     row_max_y_actual = max(row_max_y_actual, t_bot)
+                    content_x0 = min(content_x0, item_cx - 0.5 * t_w) if content_x0 is not None else (item_cx - 0.5 * t_w)
+                    content_x1 = max(content_x1, item_cx + 0.5 * t_w)
                 if s_txt:
                     captions.append({
                         "text": s_txt,
@@ -1327,8 +1530,77 @@ def _layout_reaction_row(
                     s_bot = y_sub_shared - 0.72 * label_size + sh_s + 0.35 * label_size
                     max_row_y = max(max_row_y, s_bot)
                     row_max_y_actual = max(row_max_y_actual, s_bot)
+                    content_x0 = min(content_x0, item_cx - 0.5 * s_w) if content_x0 is not None else (item_cx - 0.5 * s_w)
+                    content_x1 = max(content_x1, item_cx + 0.5 * s_w)
+                if yn_txt:
+                    captions.append({
+                        "text": yn_txt,
+                        "x": item_cx,
+                        "y": y_yn_shared,
+                        "justification": "Center",
+                        "color_idx": 3,
+                        "face": 0,
+                        "size": label_size,
+                        "_caption_role": "yield_note",
+                    })
+                    sp_yn = parse_rich_text(yn_txt, default_size=label_size, default_face=0, style=style)
+                    _, ynh_s = estimate_spans_width_height(sp_yn, default_size=label_size)
+                    yn_bot = y_yn_shared - 0.72 * label_size + ynh_s + 0.35 * label_size
+                    max_row_y = max(max_row_y, yn_bot)
+                    row_max_y_actual = max(row_max_y_actual, yn_bot)
+                    content_x0 = min(content_x0, item_cx - 0.5 * yn_w) if content_x0 is not None else (item_cx - 0.5 * yn_w)
+                    content_x1 = max(content_x1, item_cx + 0.5 * yn_w)
 
         prev_row_bot = max(row_max_y_actual, row_cy + rel_max_r)
+
+    # Emit standalone right-hand citation when not deferred to an align_columns=True parent
+    cit_txt = str(scene_spec.get("citation") or "").strip()
+    if cit_txt and not defer_citation:
+        sp_cit = parse_rich_text(cit_txt, default_size=label_size, default_face=0, style=style)
+        cit_w, cit_h = estimate_spans_width_height(sp_cit, default_size=label_size)
+        cit_x = max(max_row_x, content_x1) + max(20.0, 0.90 * bond_len)
+        cit_y = row0_arrow_y - 0.5 * cit_h + 0.72 * label_size
+        captions.append({
+            "text": cit_txt,
+            "x": cit_x,
+            "y": cit_y,
+            "justification": "Left",
+            "color_idx": 3,
+            "face": 0,
+            "size": label_size,
+            "_caption_role": "citation",
+        })
+        max_row_x = max(max_row_x, cit_x + cit_w)
+        min_row_y = min(min_row_y, cit_y - 0.72 * label_size)
+        max_row_y = max(max_row_y, cit_y - 0.72 * label_size + cit_h)
+
+    # Structured metrics for parent align_columns / align_row_arrows coordination
+    _, _, _, blk0_ms = _measure_block(blocks[0])
+    prod_blk_w, _, _, blkl_ms = _measure_block(blocks[-1])
+    if len(blkl_ms) == 1:
+        prod_slot_w = max(blkl_ms[0]["w"], blkl_ms[0]["cap_max_w"])
+    else:
+        prod_slot_w = prod_blk_w
+    arr0_len = _measure_arrow(0, step_arrows[0])["arrow_len"] if step_arrows else 0.0
+    reaction_metrics = {
+        "is_single_step": (len(rows_plan) == 1 and num_steps == 1 and len(blocks) == 2),
+        "num_steps": num_steps,
+        "row_arrow_y": row0_arrow_y,
+        "arrow_gap": gap,
+        "plus_gap": plus_gap,
+        "arrow_len": arr0_len,
+        "reactants": [
+            {"w": m["w"], "cap_w": m["cap_max_w"], "slot_w": max(m["w"], m["cap_max_w"])}
+            for m in blk0_ms
+        ],
+        "products": [
+            {"w": m["w"], "cap_w": m["cap_max_w"], "slot_w": max(m["w"], m["cap_max_w"])}
+            for m in blkl_ms
+        ],
+        "prod_block_w": prod_slot_w,
+        "content_x0": content_x0 if content_x0 is not None else 0.0,
+        "content_x1": content_x1,
+    }
 
     return {
         "arrows": arrows,
@@ -1340,6 +1612,7 @@ def _layout_reaction_row(
         "min_row_y": min_row_y,
         "max_row_x": max_row_x,
         "max_row_y": max_row_y,
+        "reaction_metrics": reaction_metrics,
     }
 
 
@@ -1398,6 +1671,7 @@ def _assemble_nested_mol_list(
             scene=intent.scene,
             style_role=getattr(intent, "style_role", None),
             color=getattr(intent, "color", None),
+            markush_protect=getattr(intent, "markush_protect", None),
             conformer=getattr(intent, "conformer", None),
             oxocarbenium_conformer=getattr(intent, "oxocarbenium_conformer", None),
             scaffolds=getattr(intent, "scaffolds", None),
@@ -1425,6 +1699,9 @@ def _assemble_nested_mol_list(
                 float(style.get("bond_length", 25.2)),
                 float(style.get("label_size", 14.0)),
             )
+        mp_ann = _markush_protect_to_annotation(getattr(mi, "markush_protect", None), mol_idx=0)
+        if mp_ann is not None:
+            _preattach_markush_pg([mol_i], [mp_ann], style)
         asms_out.append(mol_i)
     return irs_out, asms_out
 
@@ -2348,6 +2625,100 @@ def _box_visual_top_left(
     return (vx0, vy0)
 
 
+_PANEL_HEADER_SPLIT_RE = re.compile(
+    r"^\s*(?:\*\*|\*)?\s*(\([a-zA-Z0-9]+\)|[a-zA-Z0-9]\))\s*(?:\*\*|\*)?\s*(.*)$"
+)
+
+
+def _format_panel_header(
+    raw_header: Any,
+    style: Dict[str, Any],
+    default_size: float,
+) -> Optional[Tuple[str, int, float, int]]:
+    """Format explicit panel_header into (rich_text, base_face, size, color_idx) with bold tag + regular title.
+
+    Honored cleanly even under thesis_minimal (never stripped to bare 'a)').
+    """
+    if raw_header is None:
+        return None
+    sz = default_size
+    cidx = _resolve_color_idx("fg", style, default=3)
+    tag = ""
+    title = ""
+    if isinstance(raw_header, dict):
+        tag = str(raw_header.get("tag", raw_header.get("label", "")) or "").strip()
+        title = str(raw_header.get("title", raw_header.get("text", "")) or "").strip()
+        if raw_header.get("size") is not None:
+            sz = float(raw_header["size"])
+        if raw_header.get("color") is not None:
+            cidx = _resolve_color_idx(raw_header["color"], style, default=3)
+    elif isinstance(raw_header, str):
+        s_raw = raw_header.strip()
+        if not s_raw:
+            return None
+        m = _PANEL_HEADER_SPLIT_RE.match(s_raw)
+        if m:
+            tag = m.group(1).strip()
+            title = m.group(2).strip()
+        else:
+            title = s_raw
+    else:
+        return None
+    if not tag and not title:
+        return None
+    if tag and title:
+        txt = f"**{tag}** {title}"
+    elif tag:
+        txt = f"**{tag}**"
+    else:
+        txt = title
+    return (txt, 0, sz, cidx)
+
+
+def _extract_block_panel_header(blk: Dict[str, Any]) -> Optional[Any]:
+    if blk.get("panel_header") is not None:
+        return blk["panel_header"]
+    sc_blk = _subblock_scene_dict(blk)
+    if isinstance(sc_blk, dict) and sc_blk.get("panel_header") is not None:
+        return sc_blk["panel_header"]
+    return None
+
+
+def _box_primary_arrow_y(bx: Box) -> Optional[float]:
+    """Return the live y-coordinate of a Box's primary horizontal reaction arrow, or None."""
+    horiz: List[Dict[str, Any]] = []
+    for arr in bx.scene.arrows:
+        if arr.get("angular_size") is not None:
+            continue
+        t = arr.get("tail")
+        h = arr.get("head")
+        if not t or not h:
+            continue
+        if abs(float(h[1]) - float(t[1])) < 1.0 and abs(float(h[0]) - float(t[0])) > 1.0:
+            horiz.append(arr)
+    if not horiz:
+        return None
+    # Prefer single-headed reaction arrows over double-headed top_continuum arrows when both exist
+    rxn_arrs = [
+        a for a in horiz
+        if not (str(a.get("head_type", "")) == "Full" and str(a.get("tail_type", "")) == "Full")
+    ]
+    cands = rxn_arrs if rxn_arrs else horiz
+    first = cands[0]
+    y0 = 0.5 * (float(first["tail"][1]) + float(first["head"][1]))
+    # If first two arrows form a parallel opposing equilibrium pair, return their exact midline
+    if (
+        len(cands) >= 2
+        and str(first.get("head_type", "")) == "HalfLeft"
+        and str(cands[1].get("head_type", "")) == "HalfLeft"
+        and abs(float(first["tail"][0]) - float(cands[1]["head"][0])) < 2.0
+        and abs(float(first["head"][0]) - float(cands[1]["tail"][0])) < 2.0
+    ):
+        y1 = 0.5 * (float(cands[1]["tail"][1]) + float(cands[1]["head"][1]))
+        return 0.5 * (y0 + y1)
+    return y0
+
+
 def _attach_panel_label_caption(
     bx: Box,
     pl_txt: str,
@@ -2357,17 +2728,22 @@ def _attach_panel_label_caption(
     *,
     x_override: Optional[float] = None,
     y_override: Optional[float] = None,
+    face: int = 1,
+    size: Optional[float] = None,
+    color_idx: Optional[int] = None,
 ) -> Dict[str, Any]:
     vx0, vy0 = _box_visual_top_left(bx, style, bond_len, label_size)
-    pl_gap = max(0.55 * bond_len, 0.95 * label_size)
+    eff_sz = float(size) if size is not None else label_size
+    eff_col = int(color_idx) if color_idx is not None else _resolve_color_idx("fg", style, default=3)
+    pl_gap = max(0.55 * bond_len, 0.95 * eff_sz)
     cap_pl = {
         "text": pl_txt,
         "x": float(x_override) if x_override is not None else vx0,
         "y": float(y_override) if y_override is not None else (vy0 - pl_gap),
         "justification": "Left",
-        "color_idx": _resolve_color_idx("fg", style, default=3),
-        "face": 1,
-        "size": label_size,
+        "color_idx": eff_col,
+        "face": int(face),
+        "size": eff_sz,
         "_caption_role": "panel_label",
     }
     bx.scene.captions.append(cap_pl)
@@ -2556,9 +2932,10 @@ def _layout_unframed_grid(
     bond_len: float,
     label_size: float,
     scaffold_registry: Any,
-    panel_labels: Optional[Sequence[Optional[str]]] = None,
+    panel_labels: Optional[Sequence[Optional[Any]]] = None,
+    align_row_arrows: bool = True,
 ) -> List[Tuple[float, float, float, float]]:
-    """Lay out card-less molecule grid with row sugar ring_center_y, col ring_center_x, shared title baselines, and center_last_row."""
+    """Lay out card-less grid with row-collinear reaction arrows, sugar ring alignment, shared baselines, and clean panel headers."""
     n = len(boxes)
     if n == 0:
         return []
@@ -2569,6 +2946,32 @@ def _layout_unframed_grid(
     do_center_last = bool(center_last_row) and last_row_partial
 
     cells = [_measure_box_cell(bx, style, bond_len, label_size, scaffold_registry) for bx in boxes]
+
+    # Normalize panel label / panel_header specs into (txt, face, size, color_idx) tuples
+    norm_pl: List[Optional[Tuple[str, int, float, int]]] = []
+    hdr_ws: List[float] = [0.0] * n
+    fg_cidx = _resolve_color_idx("fg", style, default=3)
+    for i in range(n):
+        raw_pl = panel_labels[i] if (panel_labels and i < len(panel_labels)) else None
+        if raw_pl is None:
+            norm_pl.append(None)
+        elif isinstance(raw_pl, tuple) and len(raw_pl) == 4:
+            norm_pl.append(raw_pl)
+            sp_h = parse_rich_text(raw_pl[0], default_size=float(raw_pl[2]), default_face=int(raw_pl[1]), style=style)
+            hdr_ws[i] = estimate_spans_width_height(sp_h, default_size=float(raw_pl[2]))[0]
+        elif str(raw_pl).strip():
+            pl_s = str(raw_pl).strip()
+            norm_pl.append((pl_s, 1, label_size, fg_cidx))
+            sp_h = parse_rich_text(pl_s, default_size=label_size, default_face=1, style=style)
+            hdr_ws[i] = estimate_spans_width_height(sp_h, default_size=label_size)[0]
+        else:
+            norm_pl.append(None)
+
+    # Include header text width so long panel_header strings never collide across columns
+    cell_eff_ws = [
+        max(cells[i]["full_x1"] - cells[i]["full_x0"], hdr_ws[i])
+        for i in range(n)
+    ]
 
     # Compute column widths and shared sugar ring x-axes BEFORE placing columns
     # so wide right-hand substituents (e.g. TCAI/PTFAI) never shift a column's sugar rings or collide with neighbors.
@@ -2583,12 +2986,13 @@ def _layout_unframed_grid(
             left_ext = max(cells[i]["sugar_xy"][0] - cells[i]["full_x0"] for i in sugar_idxs)
             right_ext = max(cells[i]["full_x1"] - cells[i]["sugar_xy"][0] for i in sugar_idxs)
             sugar_span = left_ext + right_ext
-            ns_max_w = max((cells[i]["full_x1"] - cells[i]["full_x0"] for i in nonsugar_idxs), default=0.0)
-            cw = max(sugar_span, ns_max_w)
+            ns_max_w = max((cell_eff_ws[i] for i in nonsugar_idxs), default=0.0)
+            hdr_max_w = max((hdr_ws[i] for i in c_idxs), default=0.0)
+            cw = max(sugar_span, ns_max_w, hdr_max_w)
             col_ws.append(cw)
             col_ring_off.append(left_ext + 0.5 * (cw - sugar_span))
         else:
-            cw = max((cells[i]["full_x1"] - cells[i]["full_x0"] for i in c_idxs), default=0.0)
+            cw = max((cell_eff_ws[i] for i in c_idxs), default=0.0)
             col_ws.append(cw)
             col_ring_off.append(0.5 * cw)
 
@@ -2605,38 +3009,48 @@ def _layout_unframed_grid(
     grid_x1 = (col_x0s[-1] + col_ws[-1]) if col_ws else 0.0
     grid_cx = 0.5 * grid_x1
 
+    any_pl_in_grid = any(norm_pl)
     cur_y = 0.0
     out_bboxes: List[Tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * n
 
     for r_i, idxs in enumerate(rows_idx):
         row_cells = [cells[i] for i in idxs]
         sugar_in_row = [i for i in idxs if cells[i]["sugar_xy"] is not None]
-        use_sugar_y = len(sugar_in_row) >= 2
+        arrow_ys = {i: _box_primary_arrow_y(boxes[i]) for i in idxs}
+        use_arrow_y = bool(align_row_arrows) and sum(1 for v in arrow_ys.values() if v is not None) >= 2
+        use_sugar_y = (not use_arrow_y) and len(sugar_in_row) >= 2
 
         ref_ys: Dict[int, float] = {}
         up_exts: List[float] = []
         dn_exts: List[float] = []
         for i in idxs:
             bb = cells[i]["body_b"]
-            ry = cells[i]["sugar_xy"][1] if (use_sugar_y and cells[i]["sugar_xy"] is not None) else 0.5 * (bb[1] + bb[3])
+            fb_i = boxes[i].full_bbox(pad=0.0)
+            vis_top_i = min(bb[1], _box_visual_top_left(boxes[i], style, bond_len, label_size)[1])
+            vis_bot_i = max(bb[3], fb_i[3])
+            if use_arrow_y and arrow_ys[i] is not None:
+                ry = float(arrow_ys[i])
+            elif use_sugar_y and cells[i]["sugar_xy"] is not None:
+                ry = cells[i]["sugar_xy"][1]
+            else:
+                ry = 0.5 * (bb[1] + bb[3])
             ref_ys[i] = ry
-            up_exts.append(ry - bb[1])
-            dn_exts.append(bb[3] - ry)
+            up_exts.append(ry - vis_top_i)
+            dn_exts.append(vis_bot_i - ry)
 
         row_up = max(up_exts, default=0.0)
         row_dn = max(dn_exts, default=0.0)
-        row_has_pl = bool(panel_labels) and any(
-            i < len(panel_labels) and bool(panel_labels[i]) for i in idxs
-        )
-        pl_gap_g = max(0.55 * bond_len, 0.95 * label_size)
-        pl_headroom_g = (pl_gap_g + 0.85 * label_size) if row_has_pl else 0.0
+        row_has_pl = any(norm_pl[i] is not None for i in idxs)
+        row_pl_sz = max((norm_pl[i][2] for i in idxs if norm_pl[i] is not None), default=label_size)
+        pl_gap_g = max(0.55 * bond_len, 0.95 * row_pl_sz)
+        pl_headroom_g = (pl_gap_g + 0.85 * row_pl_sz) if row_has_pl else 0.0
         row_cy = cur_y + pl_headroom_g + row_up
         row_mol_bottom = row_cy + row_dn
 
         is_centered_last = do_center_last and (r_i == n_rows - 1)
         if is_centered_last:
             row_item_ws = [
-                max(col_ws) if eq_force else (cells[i]["full_x1"] - cells[i]["full_x0"])
+                max(col_ws) if eq_force else cell_eff_ws[i]
                 for i in idxs
             ]
             last_total_w = sum(row_item_ws) + max(0, len(idxs) - 1) * col_gap
@@ -2653,6 +3067,9 @@ def _layout_unframed_grid(
                 c = cells[i]
                 if c["sugar_xy"] is not None:
                     dx = (col_x0s[c_pos] + col_ring_off[c_pos]) - c["sugar_xy"][0]
+                elif any_pl_in_grid:
+                    # Flush-left multi-panel reaction/sub-scene blocks align cleanly beneath panel_header
+                    dx = col_x0s[c_pos] - c["full_x0"]
                 else:
                     dx = (col_x0s[c_pos] + 0.5 * col_ws[c_pos]) - 0.5 * (c["full_x0"] + c["full_x1"])
                 dy = row_cy - ref_ys[i]
@@ -2660,20 +3077,26 @@ def _layout_unframed_grid(
 
         _unify_row_captions_in_cells(row_cells, label_size=label_size, row_mol_bottom=row_mol_bottom)
 
-        if row_has_pl and panel_labels is not None:
+        if row_has_pl:
             row_vis_top = min(_box_visual_top_left(boxes[i], style, bond_len, label_size)[1] for i in idxs)
             y_pl_row = row_vis_top - pl_gap_g
-            for i in idxs:
-                if i < len(panel_labels) and panel_labels[i]:
+            for c_pos, i in enumerate(idxs):
+                pl_spec = norm_pl[i]
+                if pl_spec is not None:
+                    pl_txt, pl_face, pl_sz, pl_col = pl_spec
                     vx0_i, _ = _box_visual_top_left(boxes[i], style, bond_len, label_size)
+                    x_pl_i = col_x0s[c_pos] if (not is_centered_last and cells[i]["sugar_xy"] is None) else vx0_i
                     _attach_panel_label_caption(
                         boxes[i],
-                        str(panel_labels[i]),
+                        pl_txt,
                         style,
                         bond_len,
                         label_size,
-                        x_override=vx0_i,
+                        x_override=x_pl_i,
                         y_override=y_pl_row,
+                        face=pl_face,
+                        size=pl_sz,
+                        color_idx=pl_col,
                     )
 
         row_bot = row_mol_bottom
@@ -2687,8 +3110,8 @@ def _layout_unframed_grid(
 
 
 def _child_has_panel_label(blk: Dict[str, Any], bx: Box) -> bool:
-    """Return True if a vertical composite child carries a panel label/title such as (a), (b), label, title, or panel_label."""
-    for k in ("panel_label", "label", "title"):
+    """Return True if a vertical composite child carries a panel label/title/header."""
+    for k in ("panel_header", "panel_label", "label", "title"):
         if blk.get(k):
             return True
     card = blk.get("card")
@@ -2696,7 +3119,7 @@ def _child_has_panel_label(blk: Dict[str, Any], bx: Box) -> bool:
         return True
     sc_blk = _subblock_scene_dict(blk)
     if isinstance(sc_blk, dict):
-        for k in ("panel_label", "label", "title", "banner_title", "top_banner", "slide_header"):
+        for k in ("panel_header", "panel_label", "label", "title", "banner_title", "top_banner", "slide_header"):
             if sc_blk.get(k):
                 return True
         for t in (sc_blk.get("titles") or ()):
@@ -2728,6 +3151,7 @@ def _assemble_scene_impl(
     *,
     flatten_affiliated: bool = True,
     target_row_w: Optional[float] = None,
+    _align_ctx: Optional[Dict[str, Any]] = None,
 ) -> AssembledScene:
     if intent is None:
         intent = DisplayIntent()
@@ -2853,6 +3277,7 @@ def _assemble_scene_impl(
         row_target_w: Optional[float] = None,
         fur_offset: int = 0,
         pyr_offset: int = 0,
+        align_ctx: Optional[Dict[str, Any]] = None,
     ) -> Tuple[AssembledScene, int, int]:
         if "children" in bdict and "scene" not in bdict:
             s_sc = dict(bdict)
@@ -2869,24 +3294,33 @@ def _assemble_scene_impl(
                 s_sc[inherit_k] = bdict[inherit_k]
             elif scene_spec.get(inherit_k) is not None and inherit_k not in s_sc:
                 s_sc[inherit_k] = scene_spec[inherit_k]
+        for blk_only_k in ("citation", "yield_note", "product_note", "align_columns", "align_row_arrows"):
+            if bdict.get(blk_only_k) is not None and blk_only_k not in s_sc:
+                s_sc[blk_only_k] = bdict[blk_only_k]
         has_mol_idxs_key = "mol_indices" in bdict
         m_idxs = [int(i) for i in bdict.get("mol_indices", []) if 0 <= int(i) < len(irs)]
         sub_kind = str(s_sc.get("kind", "")).lower()
+        parent_yns = list(scene_spec.get("yield_notes") or [])
         is_text_blk = sub_kind in ZERO_MOLECULE_SCENE_KINDS and not m_idxs
         if is_text_blk:
             s_irs: List[ChemIR] = [] if sub_kind in ("text_card", "generic_haworth", "canvas") else list(irs)
             orig_indices: List[int] = []
             s_pmis: List[Dict[str, Any]] = []
+            s_yns: List[str] = []
         elif m_idxs:
             s_irs = [irs[i] for i in m_idxs]
             orig_indices = m_idxs
             s_pmis = [per_mol_intents[i] if i < len(per_mol_intents) else {} for i in m_idxs]
+            s_yns = [str(parent_yns[i]) if i < len(parent_yns) and parent_yns[i] is not None else "" for i in m_idxs]
         else:
             s_irs = list(irs)
             orig_indices = list(range(len(irs)))
             s_pmis = list(per_mol_intents)
+            s_yns = [str(y) if y is not None else "" for y in parent_yns]
         if s_pmis and "per_molecule_intents" not in s_sc:
             s_sc["per_molecule_intents"] = s_pmis
+        if any(s_yns) and "yield_notes" not in s_sc:
+            s_sc["yield_notes"] = s_yns
 
         sliced_orients, next_fur, next_pyr = _slice_orientations_for_subset(
             intent.orientations,
@@ -2899,7 +3333,7 @@ def _assemble_scene_impl(
         sub_orients = _merge_orientations(sliced_orients, bdict.get("orientations") or {})
 
         sub_anns = list(bdict.get("annotations", []))
-        for ann in (intent.annotations or []):
+        for ann in all_annotations:
             if ann.get("kind") != "markush_pg":
                 continue
             mi_ann = int(ann.get("mol", 0))
@@ -2933,6 +3367,7 @@ def _assemble_scene_impl(
             style_role=blk_ov.get("style_role", getattr(intent, "style_role", None)),
             color=blk_ov.get("color", getattr(intent, "color", None)),
             substituent_spheres=blk_spheres,
+            markush_protect=blk_ov.get("markush_protect", getattr(intent, "markush_protect", None)),
             oxocarbenium_conformer=blk_ov.get("oxocarbenium_conformer", getattr(intent, "oxocarbenium_conformer", None)),
             conformer=blk_ov.get("conformer", getattr(intent, "conformer", None)),
             scaffolds=blk_ov.get("scaffolds", getattr(intent, "scaffolds", None)),
@@ -2944,6 +3379,7 @@ def _assemble_scene_impl(
             bundle=bundle,
             flatten_affiliated=False,
             target_row_w=row_target_w,
+            _align_ctx=align_ctx,
         )
         return sc_res, next_fur, next_pyr
 
@@ -3015,6 +3451,7 @@ def _assemble_scene_impl(
                     style_role=blk_ov_c.get("style_role", getattr(intent, "style_role", None)),
                     color=blk_ov_c.get("color", getattr(intent, "color", None)),
                     substituent_spheres=sp_cb,
+                    markush_protect=blk_ov_c.get("markush_protect", getattr(intent, "markush_protect", None)),
                     oxocarbenium_conformer=blk_ov_c.get("oxocarbenium_conformer", getattr(intent, "oxocarbenium_conformer", None)),
                     conformer=blk_ov_c.get("conformer", getattr(intent, "conformer", None)),
                     scaffolds=blk_ov_c.get("scaffolds", getattr(intent, "scaffolds", None)),
@@ -3496,15 +3933,42 @@ def _assemble_scene_impl(
         blk_suppress_flags: List[bool] = [
             _is_block_suppress_decorations(blk, suppress_decor, style) for blk in blocks
         ]
-        blk_panel_labels: List[Optional[str]] = []
+        fg_cidx_comp = _resolve_color_idx("fg", style, default=3)
+        blk_panel_labels: List[Optional[Tuple[str, int, float, int]]] = []
         for blk, blk_sup in zip(blocks, blk_suppress_flags):
+            raw_ph = _extract_block_panel_header(blk)
+            if raw_ph is not None:
+                fmt_ph = _format_panel_header(raw_ph, style, label_size)
+                blk_panel_labels.append(fmt_ph)
+                continue
             raw_pl = _extract_block_panel_label(blk, suppress_card=blk_sup)
             if raw_pl:
                 eff_pl_style = _resolve_panel_label_style(scene_spec, style, blk=blk)
                 fmt_pl = _format_panel_label(raw_pl, eff_pl_style)
-                blk_panel_labels.append(fmt_pl if fmt_pl else None)
+                blk_panel_labels.append((fmt_pl, 1, label_size, fg_cidx_comp) if fmt_pl else None)
             else:
                 blk_panel_labels.append(None)
+
+        def _attach_pl_spec(
+            bx_t: Box,
+            pl_spec: Tuple[str, int, float, int],
+            *,
+            x_override: Optional[float] = None,
+            y_override: Optional[float] = None,
+        ) -> Dict[str, Any]:
+            pl_txt, pl_face, pl_sz, pl_col = pl_spec
+            return _attach_panel_label_caption(
+                bx_t,
+                pl_txt,
+                style,
+                bond_len,
+                label_size,
+                x_override=x_override,
+                y_override=y_override,
+                face=pl_face,
+                size=pl_sz,
+                color_idx=pl_col,
+            )
 
         def _blk_has_active_card(blk: Dict[str, Any], blk_sup: bool) -> bool:
             return (not blk_sup) and _is_card_block(blk)
@@ -3512,18 +3976,31 @@ def _assemble_scene_impl(
         def _blk_has_active_nested_card_row(blk: Dict[str, Any], blk_sup: bool) -> bool:
             return (not blk_sup) and _is_nested_row_of_cards(blk)
 
+        is_align_cols = (comp_layout not in ("grid", "row")) and bool(scene_spec.get("align_columns", False))
+        pass1_ctx = {"defer_citation": True, "no_auto_wrap": True} if is_align_cols else None
+
         raw_boxes: List[Box] = []
         blk_offsets: List[Tuple[int, int]] = []
         cur_fur, cur_pyr = 0, 0
         for blk in blocks:
             blk_offsets.append((cur_fur, cur_pyr))
-            sc_blk, cur_fur, cur_pyr = _assemble_subblock(blk, fur_offset=cur_fur, pyr_offset=cur_pyr)
+            sc_blk, cur_fur, cur_pyr = _assemble_subblock(
+                blk,
+                fur_offset=cur_fur,
+                pyr_offset=cur_pyr,
+                align_ctx=pass1_ctx,
+            )
             raw_boxes.append(Box(sc_blk, style, meta=blk))
         block_bboxes: List[Tuple[float, float, float, float]] = []
 
         if raw_boxes and comp_layout == "grid":
             n_cols_g = max(1, int(scene_spec.get("cols", 2)))
             center_last_g = bool(scene_spec.get("center_last_row", True))
+            align_row_arrows_g = (
+                bool(scene_spec["align_row_arrows"])
+                if scene_spec.get("align_row_arrows") is not None
+                else True
+            )
             has_grid_cards = any(_blk_has_active_card(blk, bsup) for blk, bsup in zip(blocks, blk_suppress_flags))
             if not has_grid_cards:
                 block_bboxes = _layout_unframed_grid(
@@ -3538,6 +4015,7 @@ def _assemble_scene_impl(
                     label_size=label_size,
                     scaffold_registry=scaffold_registry,
                     panel_labels=blk_panel_labels if any(blk_panel_labels) else None,
+                    align_row_arrows=align_row_arrows_g,
                 )
             else:
                 eff_row_gap_g = max(row_gap, max(0.55 * bond_len, 0.95 * label_size) + 1.35 * label_size) if any(blk_panel_labels) else row_gap
@@ -3566,6 +4044,27 @@ def _assemble_scene_impl(
                                 raw_boxes[idx_l].translate(dx_c, 0.0)
                                 lb = block_bboxes[idx_l]
                                 block_bboxes[idx_l] = (lb[0] + dx_c, lb[1], lb[2] + dx_c, lb[3])
+                # Align row reaction arrows inside equal-height cards when align_row_arrows=True
+                if align_row_arrows_g:
+                    for r_i in range(n_rows_g):
+                        r_idxs = list(range(r_i * n_cols_g, min(len(raw_boxes), (r_i + 1) * n_cols_g)))
+                        arr_ys_r = {i: _box_primary_arrow_y(raw_boxes[i]) for i in r_idxs}
+                        valid_ys = [v for v in arr_ys_r.values() if v is not None]
+                        if len(valid_ys) >= 2:
+                            tgt_ay = sum(valid_ys) / float(len(valid_ys))
+                            for i in r_idxs:
+                                ay_i = arr_ys_r[i]
+                                if ay_i is None or abs(tgt_ay - ay_i) < 1e-6:
+                                    continue
+                                dy_a = tgt_ay - ay_i
+                                sc_i = raw_boxes[i].scene
+                                cb_i = raw_boxes[i].card_bbox()
+                                saved_frames = list(sc_i.frames)
+                                sc_i.frames = []
+                                inner_b = _scene_bbox(sc_i, style, pad=0.0)
+                                if (inner_b[1] + dy_a) >= (cb_i[1] + 4.0) and (inner_b[3] + dy_a) <= (cb_i[3] - 4.0):
+                                    _translate_scene(sc_i, 0.0, dy_a)
+                                sc_i.frames = saved_frames
                 # Unify single-molecule title/subtitle baselines across each horizontal row inside cards
                 for r_i in range(n_rows_g):
                     r_idxs = list(range(r_i * n_cols_g, min(len(raw_boxes), (r_i + 1) * n_cols_g)))
@@ -3578,7 +4077,7 @@ def _assemble_scene_impl(
                         row_mol_bot = max(
                             max(
                                 raw_boxes[i].scene.molecules[0].bbox(pad=0.3 * bond_len)[3],
-                                _mol_visual_bbox(raw_boxes[i].scene.molecules[0], 0.3 * bond_len, label_size)[3],
+                                _mol_visual_bbox(raw_boxes[i].scene.molecules[0], 0.3 * bond_len, label_size, bond_len=bond_len)[3],
                             )
                             for i in r_idxs
                             if len(raw_boxes[i].scene.molecules) == 1
@@ -3594,14 +4093,11 @@ def _assemble_scene_impl(
                         row_vis_top = min(_box_visual_top_left(raw_boxes[i], style, bond_len, label_size)[1] for i in r_idxs)
                         y_pl_r = row_vis_top - max(0.55 * bond_len, 0.95 * label_size)
                         for i in r_idxs:
-                            if blk_panel_labels[i]:
+                            if blk_panel_labels[i] is not None:
                                 vx0_i, _ = _box_visual_top_left(raw_boxes[i], style, bond_len, label_size)
-                                _attach_panel_label_caption(
+                                _attach_pl_spec(
                                     raw_boxes[i],
-                                    str(blk_panel_labels[i]),
-                                    style,
-                                    bond_len,
-                                    label_size,
+                                    blk_panel_labels[i],
                                     x_override=vx0_i,
                                     y_override=y_pl_r,
                                 )
@@ -3657,7 +4153,7 @@ def _assemble_scene_impl(
                     mol_bots = [
                         max(
                             bx.scene.molecules[0].bbox(pad=0.3 * bond_len)[3],
-                            _mol_visual_bbox(bx.scene.molecules[0], 0.3 * bond_len, label_size)[3],
+                            _mol_visual_bbox(bx.scene.molecules[0], 0.3 * bond_len, label_size, bond_len=bond_len)[3],
                         )
                         for bx in raw_boxes
                         if len(bx.scene.molecules) == 1
@@ -3673,19 +4169,139 @@ def _assemble_scene_impl(
             if any(blk_panel_labels):
                 row_vis_top = min(_box_visual_top_left(bx, style, bond_len, label_size)[1] for bx in raw_boxes)
                 y_pl_row = row_vis_top - max(0.55 * bond_len, 0.95 * label_size)
-                for idx_b, (bx, pl_txt) in enumerate(zip(raw_boxes, blk_panel_labels)):
-                    if pl_txt:
+                for idx_b, (bx, pl_spec) in enumerate(zip(raw_boxes, blk_panel_labels)):
+                    if pl_spec is not None:
                         vx0_b, _ = _box_visual_top_left(bx, style, bond_len, label_size)
-                        _attach_panel_label_caption(
+                        _attach_pl_spec(
                             bx,
-                            pl_txt,
-                            style,
-                            bond_len,
-                            label_size,
+                            pl_spec,
                             x_override=vx0_b,
                             y_override=y_pl_row,
                         )
                         block_bboxes[idx_b] = bx.full_bbox(pad=0.0)
+        elif raw_boxes and is_align_cols:
+            # Two-pass column-aligned literature review layout:
+            # 1) Measure single-step rows (donor, '+', acceptor, arrow, product) -> lock shared columns
+            # 2) Re-layout single-step rows with exact locked columns; flush-left cascades to col 1
+            # 3) Stack vertically preserving exact x, and align right-hand citations on exact citation_x!
+            rms = [bx.scene.meta.get("reaction_metrics") for bx in raw_boxes]
+            single_step_idxs = [
+                i for i, rm in enumerate(rms)
+                if isinstance(rm, dict) and rm.get("is_single_step")
+            ]
+            if single_step_idxs:
+                two_r_idxs = [i for i in single_step_idxs if len(rms[i]["reactants"]) == 2]
+                one_r_idxs = [i for i in single_step_idxs if len(rms[i]["reactants"]) == 1]
+                has_plus_ac = bool(two_r_idxs)
+                arrow_gap_sh = max(max(float(rms[i]["arrow_gap"]) for i in single_step_idxs), 16.0)
+                plus_gap_sh = max((float(rms[i]["plus_gap"]) for i in two_r_idxs), default=1.35 * bond_len)
+                if has_plus_ac:
+                    col_donor_w = max(float(rms[i]["reactants"][0]["slot_w"]) for i in two_r_idxs)
+                    col_acc_w = max(float(rms[i]["reactants"][1]["slot_w"]) for i in two_r_idxs)
+                    plus_x_sh = col_donor_w + 0.5 * plus_gap_sh
+                    col_acc_x0 = col_donor_w + plus_gap_sh
+                    left_span = col_acc_x0 + col_acc_w
+                    if one_r_idxs:
+                        max_1r = max(float(rms[i]["reactants"][0]["slot_w"]) for i in one_r_idxs)
+                        if max_1r > left_span:
+                            col_acc_w += max_1r - left_span
+                            left_span = max_1r
+                    arrow_x0_sh = left_span + arrow_gap_sh
+                else:
+                    col_donor_w = max(float(rms[i]["reactants"][0]["slot_w"]) for i in single_step_idxs)
+                    plus_x_sh = 0.0
+                    col_acc_x0 = 0.0
+                    col_acc_w = 0.0
+                    arrow_x0_sh = col_donor_w + arrow_gap_sh
+                arrow_w_sh = max(float(rms[i]["arrow_len"]) for i in single_step_idxs)
+                arrow_x1_sh = arrow_x0_sh + arrow_w_sh
+                prod_x0_sh = arrow_x1_sh + arrow_gap_sh
+                col_prod_w = max(float(rms[i]["prod_block_w"]) for i in single_step_idxs)
+                col_spec = {
+                    "has_plus": has_plus_ac,
+                    "col_donor_x0": 0.0,
+                    "col_donor_w": col_donor_w,
+                    "plus_x": plus_x_sh,
+                    "col_acc_x0": col_acc_x0,
+                    "col_acc_w": col_acc_w,
+                    "arrow_x0": arrow_x0_sh,
+                    "arrow_x1": arrow_x1_sh,
+                    "prod_x0": prod_x0_sh,
+                    "col_prod_w": col_prod_w,
+                    "arrow_gap": arrow_gap_sh,
+                }
+                pass2_ctx = {"column_spec": col_spec, "defer_citation": True, "no_auto_wrap": True}
+                for idx_s in single_step_idxs:
+                    f_off, p_off = blk_offsets[idx_s]
+                    sc_re, _, _ = _assemble_subblock(
+                        blocks[idx_s],
+                        fur_offset=f_off,
+                        pyr_offset=p_off,
+                        align_ctx=pass2_ctx,
+                    )
+                    raw_boxes[idx_s] = Box(sc_re, style, meta=blocks[idx_s])
+
+            # Align non-single-step rows (e.g. multi-step cascades) flush-left with column 1 (x = 0.0)
+            single_set = set(single_step_idxs)
+            for idx_r, bx in enumerate(raw_boxes):
+                if idx_r in single_set:
+                    continue
+                rm_r = bx.scene.meta.get("reaction_metrics")
+                x0_cur = float(rm_r["content_x0"]) if isinstance(rm_r, dict) else bx.full_bbox(pad=0.0)[0]
+                if abs(x0_cur) > 1e-6:
+                    bx.translate(-x0_cur, 0.0)
+
+            for blk, bx, bsup in zip(blocks, raw_boxes, blk_suppress_flags):
+                if (not bsup) and blk.get("card"):
+                    _wrap_card_around_scene(bx.scene, blk["card"], style, bond_len, label_size)
+
+            min_x_all = min((_box_visual_top_left(bx, style, bond_len, label_size)[0] for bx in raw_boxes), default=0.0)
+            for bx, pl_spec in zip(raw_boxes, blk_panel_labels):
+                if pl_spec is not None:
+                    _attach_pl_spec(bx, pl_spec, x_override=min_x_all)
+
+            # Compute global right-hand citation_x strictly past every row's full visual ink right edge
+            row_right_xs: List[float] = []
+            for bx in raw_boxes:
+                fb = bx.full_bbox(pad=0.0)
+                hb = _scene_heteroatom_label_bounds(bx.scene, style)
+                rm_b = bx.scene.meta.get("reaction_metrics")
+                rx1 = max(fb[2], hb[2] if hb is not None else fb[2])
+                if isinstance(rm_b, dict):
+                    rx1 = max(rx1, float(rm_b.get("content_x1", rx1)))
+                row_right_xs.append(rx1)
+            cit_gap = max(20.0, 0.90 * bond_len)
+            citation_x = (max(row_right_xs) if row_right_xs else 0.0) + cit_gap
+
+            # Stack vertically preserving exact column x coordinates!
+            cur_y_ac = 0.0
+            block_bboxes = []
+            for idx_r, (blk, bx) in enumerate(zip(blocks, raw_boxes)):
+                sb = bx.full_bbox(pad=0.0)
+                dy_ac = cur_y_ac - sb[1]
+                bx.translate(0.0, dy_ac)
+                sc_blk_d = _subblock_scene_dict(blk) or {}
+                cit_txt = str(blk.get("citation") or sc_blk_d.get("citation") or "").strip()
+                if cit_txt:
+                    sp_cit = parse_rich_text(cit_txt, default_size=label_size, default_face=0, style=style)
+                    _, cit_h = estimate_spans_width_height(sp_cit, default_size=label_size)
+                    arr_y_live = _box_primary_arrow_y(bx)
+                    if arr_y_live is None:
+                        nb_tmp = bx.full_bbox(pad=0.0)
+                        arr_y_live = 0.5 * (nb_tmp[1] + nb_tmp[3])
+                    bx.scene.captions.append({
+                        "text": cit_txt,
+                        "x": citation_x,
+                        "y": arr_y_live - 0.5 * cit_h + 0.72 * label_size,
+                        "justification": "Left",
+                        "color_idx": fg_cidx_comp,
+                        "face": 0,
+                        "size": label_size,
+                        "_caption_role": "citation",
+                    })
+                nb = bx.full_bbox(pad=0.0)
+                block_bboxes.append(nb)
+                cur_y_ac = nb[3] + gap
         elif raw_boxes:
             has_col_cards = any(
                 _blk_has_active_card(blk, bsup) or _blk_has_active_nested_card_row(blk, bsup)
@@ -3716,9 +4332,9 @@ def _assemble_scene_impl(
                 for blk, bx, bsup in zip(blocks, raw_boxes, blk_suppress_flags):
                     if (not bsup) and blk.get("card"):
                         _wrap_card_around_scene(bx.scene, blk["card"], style, bond_len, label_size)
-            for bx, pl_txt in zip(raw_boxes, blk_panel_labels):
-                if pl_txt:
-                    _attach_panel_label_caption(bx, pl_txt, style, bond_len, label_size)
+            for bx, pl_spec in zip(raw_boxes, blk_panel_labels):
+                if pl_spec is not None:
+                    _attach_pl_spec(bx, pl_spec)
             if scene_spec.get("align") is not None:
                 col_align = str(scene_spec["align"])
             elif any(blk_panel_labels) or any(_child_has_panel_label(blk, bx) for blk, bx in zip(blocks, raw_boxes)):
@@ -3835,6 +4451,7 @@ def _assemble_scene_impl(
                 item_style_overrides_by_mol[mi_ov] = {**item_style_overrides_by_mol.get(mi_ov, {}), **ov}
 
     asms: List[AssembledMolecule] = []
+    mol_markush_specs: List[Optional[Any]] = []
     cur_fur_m, cur_pyr_m = 0, 0
     for idx_m, item_ir in enumerate(irs):
         sliced_m, cur_fur_m, cur_pyr_m = _slice_orientations_for_subset(
@@ -3860,6 +4477,7 @@ def _assemble_scene_impl(
             style_role=getattr(intent, "style_role", None),
             color=getattr(intent, "color", None),
             substituent_spheres=list(getattr(intent, "substituent_spheres", []) or []),
+            markush_protect=getattr(intent, "markush_protect", None),
             oxocarbenium_conformer=getattr(intent, "oxocarbenium_conformer", None),
             conformer=getattr(intent, "conformer", None),
             scaffolds=getattr(intent, "scaffolds", None),
@@ -3869,6 +4487,7 @@ def _assemble_scene_impl(
             mol_intent = _sub_intent(mol_intent, per_mol_intents[idx_m], intent.scene)
         if idx_m in item_style_overrides_by_mol:
             mol_intent = _sub_intent(mol_intent, item_style_overrides_by_mol[idx_m], intent.scene)
+        mol_markush_specs.append(getattr(mol_intent, "markush_protect", None))
         eff_col_m = getattr(mol_intent, "color", None)
         if eff_col_m is not None and "color" not in mol_intent.orientations.get("__molecule__", {}):
             mol_intent.orientations = _merge_orientations(mol_intent.orientations, {"__molecule__": {"color": eff_col_m}})
@@ -3908,12 +4527,21 @@ def _assemble_scene_impl(
 
     align_common_cores_across_molecules(irs, asms, scene_spec, intent, bond_len=bond_len)
 
-    pg_anns: List[Dict[str, Any]] = [a for a in (intent.annotations or []) if a.get("kind") == "markush_pg"]
+    pg_anns: List[Dict[str, Any]] = [a for a in all_annotations if a.get("kind") == "markush_pg"]
     for idx_m, pmi in enumerate(per_mol_intents):
         if isinstance(pmi, dict):
             for ann in pmi.get("annotations", []) or ():
                 if ann.get("kind") == "markush_pg":
-                    pg_anns.append({**ann, "mol": ann.get("mol", idx_m)})
+                    cand = {**ann, "mol": ann.get("mol", idx_m)}
+                    if cand not in pg_anns:
+                        pg_anns.append(cand)
+    existing_pg_mols = {int(a.get("mol", 0)) for a in pg_anns}
+    for idx_m, mp_spec in enumerate(mol_markush_specs):
+        if mp_spec is not None and idx_m not in existing_pg_mols:
+            mp_ann = _markush_protect_to_annotation(mp_spec, mol_idx=idx_m)
+            if mp_ann is not None:
+                pg_anns.append(mp_ann)
+                existing_pg_mols.add(int(mp_ann.get("mol", idx_m)))
     _preattach_markush_pg(asms, pg_anns, style)
 
     arrows: List[Dict[str, Any]] = []
@@ -4032,13 +4660,14 @@ def _assemble_scene_impl(
     ):
         if len(asms) == 1:
             b = asms[0].bbox(pad=0.3 * bond_len)
-            vb_s = _mol_visual_bbox(asms[0], 0.3 * bond_len, label_size)
+            vb_s = _mol_visual_bbox(asms[0], 0.3 * bond_len, label_size, bond_len=bond_len)
             next_y_s = max(b[3], vb_s[3]) + 1.0 * label_size
+            cx_s = 0.5 * (min(b[0], vb_s[0]) + max(b[2], vb_s[2]))
             if scene_spec.get("titles"):
                 t_txt = scene_spec["titles"][0]
                 captions.append({
                     "text": t_txt,
-                    "x": 0.5 * (b[0] + b[2]),
+                    "x": cx_s,
                     "y": next_y_s,
                     "justification": "Center",
                     "color_idx": 3,
@@ -4049,12 +4678,32 @@ def _assemble_scene_impl(
                 _, th_t = estimate_spans_width_height(sp_t, default_size=label_size)
                 next_y_s += th_t + 0.45 * label_size
             if scene_spec.get("subtitles"):
+                s_txt = scene_spec["subtitles"][0]
                 captions.append({
-                    "text": scene_spec["subtitles"][0],
-                    "x": 0.5 * (b[0] + b[2]),
+                    "text": s_txt,
+                    "x": cx_s,
                     "y": next_y_s,
                     "justification": "Center",
                     "color_idx": 3,
+                    "_caption_role": "mol_subtitle",
+                })
+                sp_s = parse_rich_text(s_txt, default_size=label_size, style=style)
+                _, sh_s = estimate_spans_width_height(sp_s, default_size=label_size)
+                next_y_s += sh_s + 0.35 * label_size
+            yn_single = ""
+            if scene_spec.get("yield_notes") and scene_spec["yield_notes"][0]:
+                yn_single = str(scene_spec["yield_notes"][0]).strip()
+            elif scene_spec.get("yield_note") or scene_spec.get("product_note"):
+                yn_single = str(scene_spec.get("yield_note") or scene_spec.get("product_note") or "").strip()
+            if yn_single:
+                captions.append({
+                    "text": yn_single,
+                    "x": cx_s,
+                    "y": next_y_s,
+                    "justification": "Center",
+                    "color_idx": 3,
+                    "face": 0,
+                    "size": label_size,
                     "_caption_role": "mol_subtitle",
                 })
         scene = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
@@ -4064,6 +4713,7 @@ def _assemble_scene_impl(
         return _finalize_scene(scene)
 
     if kind == "reaction":
+        actx = _align_ctx or {}
         row_res = _layout_reaction_row(
             asms,
             scene_spec,
@@ -4072,6 +4722,10 @@ def _assemble_scene_impl(
             label_size,
             intent=intent,
             bundle=bundle,
+            all_annotations=all_annotations,
+            column_spec=actx.get("column_spec"),
+            defer_citation=bool(actx.get("defer_citation", False)),
+            no_auto_wrap=bool(actx.get("no_auto_wrap", False)),
         )
         arrows.extend(row_res["arrows"])
         captions.extend(row_res["captions"])
@@ -4134,6 +4788,8 @@ def _assemble_scene_impl(
             captions.extend(tbl["captions"])
 
         scene = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
+        if row_res.get("reaction_metrics") is not None:
+            scene.meta["reaction_metrics"] = row_res["reaction_metrics"]
         _apply_annotations(scene, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
         _apply_scene_decorations(scene, allow_card=True)

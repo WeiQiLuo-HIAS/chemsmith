@@ -6,7 +6,7 @@ from .io import normalize_external_cdxml
 from .pipeline import draw, draw_from_ir, preview_file, verify_file
 from .recipe import load_recipe, render_recipe
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
 
 __all__ = [
     "__version__",

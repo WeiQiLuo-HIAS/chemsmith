@@ -10,6 +10,7 @@ from ..core.rich_text import (
     _heteroatom_h_on_left,
     estimate_spans_bbox,
     estimate_spans_width_height,
+    flip_left_chem_label,
     parse_atom_label,
     parse_rich_text,
     resolve_atom_label_layout,
@@ -117,12 +118,14 @@ def translate_scene(scene: Any, dx: float, dy: float) -> None:
 def scene_bbox(scene: Any, style: Dict[str, Any], pad: float = 0.0) -> Tuple[float, float, float, float]:
     """Compute full bounding box of all molecules, arrows, graphics, frames, dividers, and captions."""
     label_size = float(style.get("label_size", 14.0))
+    bond_len = float(style.get("bond_length", 25.2))
     xs: List[float] = []
     ys: List[float] = []
     for m in scene.molecules:
         b = m.bbox(pad=8.0)
-        xs.extend([b[0], b[2]])
-        ys.extend([b[1], b[3]])
+        vb = _mol_visual_bbox(m, pad=0.0, label_size=label_size, bond_len=bond_len, include_implicit_h=False)
+        xs.extend([min(b[0], vb[0]), max(b[2], vb[2])])
+        ys.extend([min(b[1], vb[1]), max(b[3], vb[3])])
     for arr in scene.arrows:
         xs.extend([arr["tail"][0], arr["head"][0]])
         ys.extend([arr["tail"][1], arr["head"][1]])
@@ -677,6 +680,110 @@ def _find_atom_id(mol: Any, atom_key: str) -> Optional[str]:
     return None
 
 
+def _find_fallback_oxaring_edge(
+    mol: AssembledMolecule,
+    *,
+    side: str = "left",
+) -> Optional[Tuple[str, str]]:
+    """Fallback for bare THP/glycal/THF rings without scaffold tags: pick the side-most C-C ring edge."""
+    nodes = mol.nodes
+    if not nodes:
+        return None
+    adj: Dict[str, List[str]] = {nid: [] for nid in nodes}
+    for bd in mol.bonds:
+        u, v = bd["b"], bd["e"]
+        if u in adj and v in adj:
+            adj[u].append(v)
+            adj[v].append(u)
+    o_ring_atoms: Optional[List[str]] = None
+    for target_len in (6, 5):
+        for nid in sorted(nodes):
+            if int(nodes[nid].get("element", 6)) != 8:
+                continue
+            stack: List[List[str]] = [[nid]]
+            while stack:
+                path = stack.pop()
+                if len(path) == target_len:
+                    if nid in adj[path[-1]]:
+                        if all(int(nodes[a].get("element", 6)) == 6 for a in path[1:]):
+                            o_ring_atoms = path
+                            break
+                    continue
+                for nxt in adj[path[-1]]:
+                    if nxt not in path and int(nodes[nxt].get("element", 6)) == 6:
+                        stack.append(path + [nxt])
+            if o_ring_atoms:
+                break
+        if o_ring_atoms:
+            break
+    if not o_ring_atoms:
+        return None
+    n_r = len(o_ring_atoms)
+    o_id = o_ring_atoms[0]
+    ring_cx = sum(float(nodes[a]["x"]) for a in o_ring_atoms) / float(n_r)
+    want_right = str(side).lower() == "right"
+    cands: List[Tuple[float, float, Tuple[str, str]]] = []
+    for i in range(1, n_r - 1):
+        u, v = o_ring_atoms[i], o_ring_atoms[i + 1]
+        if u == o_id or v == o_id:
+            continue
+        nu, nv = nodes[u], nodes[v]
+        dx = float(nv["x"]) - float(nu["x"])
+        dy = float(nv["y"]) - float(nu["y"])
+        L = math.hypot(dx, dy)
+        if L < 1e-4:
+            continue
+        vert_frac = abs(dy) / L
+        if vert_frac < 0.25:
+            continue
+        mx = 0.5 * (float(nu["x"]) + float(nv["x"]))
+        # Strictly require edge to lie on the requested exterior side of the ring centroid
+        if want_right and mx <= ring_cx + 1e-3:
+            continue
+        if (not want_right) and mx >= ring_cx - 1e-3:
+            continue
+        adj_o_pen = 1.0 if (o_id in adj[u] or o_id in adj[v]) else 0.0
+        side_key = -mx if want_right else mx
+        cands.append((side_key, adj_o_pen, (u, v)))
+    if not cands:
+        return None
+    cands.sort(key=lambda t: (t[0], t[1]))
+    return cands[0][2]
+
+
+def markush_protect_to_annotation(spec: Any, mol_idx: int = 0) -> Optional[Dict[str, Any]]:
+    """Convert first-class markush_protect (str like '(OR)n' or dict) into a markush_pg annotation dict."""
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        lbl = spec.strip()
+        if not lbl:
+            return None
+        return {
+            "kind": "markush_pg",
+            "mol": int(mol_idx),
+            "label": lbl,
+            "bond": ("C4", "C3"),
+            "side": "left",
+        }
+    if isinstance(spec, dict):
+        lbl = str(spec.get("label", "(OR)n") or "").strip()
+        if not lbl:
+            return None
+        out: Dict[str, Any] = {
+            "kind": "markush_pg",
+            "mol": int(spec.get("mol", mol_idx)),
+            "label": lbl,
+            "bond": tuple(spec.get("bond", ("C4", "C3"))),
+            "side": str(spec.get("side", "left") or "left"),
+        }
+        for opt_k in ("length_bl", "color", "dy_bl"):
+            if opt_k in spec and spec[opt_k] is not None:
+                out[opt_k] = spec[opt_k]
+        return out
+    return None
+
+
 def attach_markush_pg_crossing(
     mol: AssembledMolecule,
     style: Dict[str, Any],
@@ -692,6 +799,13 @@ def attach_markush_pg_crossing(
     """Build a separate crossing Markush protecting-group fragment across a ring bond (e.g. C4-C3) with bidirectional CrossingBonds."""
     u_id = _find_atom_id(mol, str(bond[0]))
     v_id = _find_atom_id(mol, str(bond[1]))
+    if (not u_id or not v_id or u_id not in mol.nodes or v_id not in mol.nodes) and {
+        str(bond[0]),
+        str(bond[1]),
+    } == {"C3", "C4"}:
+        fb = _find_fallback_oxaring_edge(mol, side=side)
+        if fb is not None:
+            u_id, v_id = fb
     if not u_id or not v_id or u_id not in mol.nodes or v_id not in mol.nodes:
         return None
     target_bd = None
@@ -1151,33 +1265,87 @@ def _resolve_anchor_point(
     return (0.0, 0.0)
 
 
-def _mol_visual_bbox(mol: Any, pad: float, label_size: float) -> Tuple[float, float, float, float]:
-    """Compute molecule bbox expanded to cover protruding terminal heteroatom/custom labels, radicals, and circled charges."""
-    bx0, by0, bx1, by1 = mol.bbox(pad=0.0)
+def _estimate_atom_spans_width(spans: List[Dict[str, Any]], default_size: float = 14.0) -> float:
+    """Estimate rendered glyph width (pt) of an atom/superatom label matching vector_doc glyph metrics."""
+    if not spans:
+        return 0.0
+    base_w = estimate_spans_width_height(spans, default_size=default_size)[0]
+    lines_w: List[float] = [0.0]
+    for sp in spans:
+        sz = float(sp.get("size", default_size) or default_size)
+        fc = int(sp.get("face", 0))
+        eff_sz = sz * (0.72 if (fc & 96) else 1.0)
+        parts = str(sp.get("text", "")).split("\n")
+        for idx_p, part in enumerate(parts):
+            if idx_p > 0:
+                lines_w.append(0.0)
+            acc = 0.0
+            for ch in part:
+                if ch in "OQGDMW":
+                    acc += 0.78 * eff_sz
+                elif ch in "NHCBKRUAX":
+                    acc += 0.72 * eff_sz
+                elif ch in "SPEFTVYZ":
+                    acc += 0.66 * eff_sz
+                elif ch in "()[]{}":
+                    acc += 0.42 * eff_sz
+                elif ch in "Ilij1'.,|:; ":
+                    acc += 0.32 * eff_sz
+                elif ch.isupper():
+                    acc += 0.68 * eff_sz
+                else:
+                    acc += 0.54 * eff_sz
+            lines_w[-1] += acc
+    return max(base_w, max(lines_w, default=0.0))
+
+
+def _mol_visual_bbox(
+    mol: Any,
+    pad: float,
+    label_size: float,
+    *,
+    bond_len: float = 25.2,
+    include_implicit_h: bool = True,
+) -> Tuple[float, float, float, float]:
+    """Compute true rendered visual bbox covering atoms, superatoms, left-flipped labels, implicit H, radicals, and Markush PG."""
+    xs: List[float] = []
+    ys: List[float] = []
+    nodes = getattr(mol, "nodes", None) or {}
     nbrs_x: Dict[Any, List[float]] = {}
+    nbrs_pts: Dict[Any, List[Tuple[float, float]]] = {}
     nbrs_ang: Dict[Any, List[float]] = {}
     bo_sum: Dict[Any, float] = {}
-    for bd in getattr(mol, "bonds", []):
+    deg_map: Dict[Any, int] = {}
+    for bd in getattr(mol, "bonds", ()):
         u, v = bd["b"], bd["e"]
-        ord_v = float(bd.get("order", 1.0))
-        if u in mol.nodes and v in mol.nodes:
-            nu, nv = mol.nodes[u], mol.nodes[v]
-            nbrs_x.setdefault(u, []).append(float(nv["x"]))
-            nbrs_x.setdefault(v, []).append(float(nu["x"]))
-            nbrs_ang.setdefault(u, []).append(math.atan2(nv["y"] - nu["y"], nv["x"] - nu["x"]))
-            nbrs_ang.setdefault(v, []).append(math.atan2(nu["y"] - nv["y"], nu["x"] - nv["x"]))
-        bo_sum[u] = bo_sum.get(u, 0.0) + ord_v
-        bo_sum[v] = bo_sum.get(v, 0.0) + ord_v
+        if u in nodes and v in nodes:
+            nu, nv = nodes[u], nodes[v]
+            ux, uy = float(nu["x"]), float(nu["y"])
+            vx, vy = float(nv["x"]), float(nv["y"])
+            nbrs_x.setdefault(u, []).append(vx)
+            nbrs_x.setdefault(v, []).append(ux)
+            nbrs_pts.setdefault(u, []).append((vx, vy))
+            nbrs_pts.setdefault(v, []).append((ux, uy))
+            nbrs_ang.setdefault(u, []).append(math.atan2(vy - uy, vx - ux))
+            nbrs_ang.setdefault(v, []).append(math.atan2(uy - vy, ux - vx))
+            deg_map[u] = deg_map.get(u, 0) + 1
+            deg_map[v] = deg_map.get(v, 0) + 1
+            bk = str(bd.get("kind", "") or "").lower()
+            bdsp = str(bd.get("display", "") or "").lower()
+            if bk not in ("hbond", "dative", "ionic") and bdsp != "dative":
+                ord_v = float(bd.get("order", 1.0) or 1.0)
+                bo_sum[u] = bo_sum.get(u, 0.0) + ord_v
+                bo_sum[v] = bo_sum.get(v, 0.0) + ord_v
 
-    def_val = {5: 3, 7: 3, 8: 2, 9: 1, 14: 4, 15: 3, 16: 2, 17: 1, 35: 1, 53: 1}
-    for nid, nd in getattr(mol, "nodes", {}).items():
+    for nid, nd in nodes.items():
         x, y = float(nd["x"]), float(nd["y"])
+        xs.append(x)
+        ys.append(y)
+
         for dx_c, dy_c, rad_pt in nd.get("_circled_charges", ()):
             rc = float(rad_pt)
-            bx0 = min(bx0, x + float(dx_c) - rc)
-            bx1 = max(bx1, x + float(dx_c) + rc)
-            by0 = min(by0, y + float(dy_c) - rc)
-            by1 = max(by1, y + float(dy_c) + rc)
+            xs.extend([x + float(dx_c) - rc, x + float(dx_c) + rc])
+            ys.extend([y + float(dy_c) - rc, y + float(dy_c) + rc])
 
         rad_v = int(nd.get("radical", 0) or 0)
         if rad_v >= 1 and nd.get("node_type") != "Fragment":
@@ -1197,83 +1365,210 @@ def _mol_visual_bbox(mol: Any, pad: float, label_size: float) -> Tuple[float, fl
                         best_gap = a_next - a_curr
                         open_ang = a_curr + 0.5 * best_gap
             has_lbl_r = bool(nd.get("custom_text") or nd.get("explicit_label") or int(nd.get("element", 6)) != 6)
-            dot_dist = (0.52 if has_lbl_r else 0.34) * 25.2
+            dot_dist = (0.52 if has_lbl_r else 0.34) * bond_len
             rx_d = x + dot_dist * math.cos(open_ang)
             ry_d = y + dot_dist * math.sin(open_ang)
             rad_pad = 0.35 * label_size + (2.1 if rad_v >= 2 else 0.0)
-            bx0 = min(bx0, rx_d - rad_pad)
-            bx1 = max(bx1, rx_d + rad_pad)
-            by0 = min(by0, ry_d - rad_pad, y - 0.35 * label_size)
-            by1 = max(by1, ry_d + rad_pad, y + 0.35 * label_size)
+            xs.extend([rx_d - rad_pad, rx_d + rad_pad])
+            ys.extend([ry_d - rad_pad, ry_d + rad_pad, y - 0.35 * label_size, y + 0.35 * label_size])
 
-        if nd.get("fragment_data") or nd.get("suppress_label"):
+        if nd.get("suppress_label"):
             continue
-        el = int(nd.get("element", 6))
-        shown_lbl = nd.get("custom_text") or nd.get("explicit_label")
+
+        fd = nd.get("fragment_data")
+        if fd:
+            tl = fd["text_layout"]
+            just = str(tl.get("justification") or "Left")
+            tx_f = float(tl["x"])
+            ty_f = float(tl["y"])
+            nb_pts_f = nbrs_pts.get(nid, [])
+            left_geom_f = False
+            right_geom_f = False
+            if len(nb_pts_f) == 1:
+                dx_f = x - nb_pts_f[0][0]
+                dy_f = y - nb_pts_f[0][1]
+                len_f = math.hypot(dx_f, dy_f)
+                if len_f > 1e-4:
+                    left_geom_f = dx_f < -0.35 * len_f
+                    right_geom_f = dx_f > 0.35 * len_f
+            is_rev_f = (not tl.get("preserve_ltr")) and (
+                left_geom_f or (bool(tl.get("reversed_visual")) and not right_geom_f)
+            )
+            if is_rev_f and just != "Right":
+                just = "Right"
+                tx_f = x + 0.39 * label_size
+            frag_disp = flip_left_chem_label(str(fd["label"])) if is_rev_f else str(fd["label"])
+            tw = _estimate_atom_spans_width(
+                parse_atom_label(frag_disp, default_size=label_size),
+                default_size=label_size,
+            )
+            if just == "Right":
+                xs.extend([tx_f - tw, tx_f])
+            else:
+                xs.extend([tx_f, tx_f + tw])
+            ys.extend([ty_f - 0.72 * label_size, ty_f + 0.22 * label_size])
+            continue
+
+        el = int(nd.get("element", 6) or 0)
+        shown_lbl = nd.get("custom_text") or nd.get("explicit_label") or ("H" if el == 1 else None)
         if shown_lbl:
+            lbl_node = nd if (nd.get("custom_text") or nd.get("explicit_label")) else {**nd, "explicit_label": shown_lbl}
             explicit_just_vb = str(nd.get("label_justification") or "").strip().lower()
             if explicit_just_vb == "center":
                 disp_lbl = str(shown_lbl)
-                tw = estimate_spans_width_height(parse_atom_label(disp_lbl, default_size=label_size), default_size=label_size)[0]
-                bx0 = min(bx0, x - 0.5 * tw)
-                bx1 = max(bx1, x + 0.5 * tw)
+                tw = _estimate_atom_spans_width(
+                    parse_atom_label(disp_lbl, default_size=label_size),
+                    default_size=label_size,
+                )
+                xs.extend([x - 0.5 * tw, x + 0.5 * tw])
+            elif explicit_just_vb in ("left", "right"):
+                disp_lbl = str(shown_lbl)
+                just = "Right" if explicit_just_vb == "right" else "Left"
+                tx = x + (0.36 * label_size if just == "Right" else -0.36 * label_size)
+                tw = _estimate_atom_spans_width(
+                    parse_atom_label(disp_lbl, default_size=label_size),
+                    default_size=label_size,
+                )
+                if just == "Right":
+                    xs.extend([tx - tw, tx])
+                else:
+                    xs.extend([tx, tx + tw])
             else:
                 disp_lbl, just, tx, _ = resolve_atom_label_layout(
-                    nd, nbrs_x.get(nid, []), bond_len=25.2, label_size=label_size
+                    lbl_node, nbrs_x.get(nid, []), bond_len=bond_len, label_size=label_size
                 )
-                tw = estimate_spans_width_height(parse_atom_label(disp_lbl, default_size=label_size), default_size=label_size)[0]
+                nb_pts_g = nbrs_pts.get(nid, [])
+                if len(nb_pts_g) == 1:
+                    dx_g = x - nb_pts_g[0][0]
+                    dy_g = y - nb_pts_g[0][1]
+                    len_g = math.hypot(dx_g, dy_g)
+                    if len_g > 1e-4 and dx_g < -0.35 * len_g:
+                        just = "Right"
+                        tx = x + 0.36 * label_size
+                        if disp_lbl == str(shown_lbl):
+                            disp_lbl = flip_left_chem_label(str(shown_lbl))
+                tw = _estimate_atom_spans_width(
+                    parse_atom_label(disp_lbl, default_size=label_size),
+                    default_size=label_size,
+                )
                 if just == "Right":
-                    bx0 = min(bx0, tx - tw)
-                    bx1 = max(bx1, tx)
+                    xs.extend([tx - tw, tx])
                 else:
-                    bx0 = min(bx0, tx)
-                    bx1 = max(bx1, tx + tw)
-            by0 = min(by0, y - 0.62 * label_size)
-            by1 = max(by1, y + 0.55 * label_size)
-        elif el not in (0, 6):
-            atom_hw = 0.48 * label_size
-            val = def_val.get(el, 0)
-            chg = int(nd.get("charge", 0))
-            rad = int(nd.get("radical", 0))
-            imp_h = max(0, int(round(val + chg - bo_sum.get(nid, 0.0) - rad))) if val else 0
-            if imp_h >= 1:
-                h_ext = (0.80 if imp_h == 1 else 1.25) * label_size
-                nx_list = nbrs_x.get(nid, [])
-                if nx_list and (sum(nx_list) / len(nx_list)) > x + 1.5:
-                    bx0 = min(bx0, x - atom_hw - h_ext)
-                    bx1 = max(bx1, x + atom_hw)
-                else:
-                    bx0 = min(bx0, x - atom_hw)
-                    bx1 = max(bx1, x + atom_hw + h_ext)
+                    xs.extend([tx, tx + tw])
+            ys.extend([y - 0.62 * label_size, y + 0.55 * label_size])
+        elif el not in (0, 6) and include_implicit_h:
+            sym = _HETERO_PT_SYMS.get(el)
+            chg = int(nd.get("charge", 0) or 0)
+            rad = int(nd.get("radical", 0) or 0)
+            if nd.get("num_h") is not None:
+                imp_h = max(0, int(nd["num_h"]))
             else:
-                bx0 = min(bx0, x - atom_hw)
-                bx1 = max(bx1, x + atom_hw)
-            by0 = min(by0, y - 0.62 * label_size)
-            by1 = max(by1, y + 0.55 * label_size)
+                sh = _HETERO_VAL_SHELLS.get(el)
+                bo = bo_sum.get(nid, 0.0)
+                if el == 1 and chg > 0:
+                    imp_h = 0
+                elif sh:
+                    if chg > 0 and el in (7, 8, 15, 16, 17, 35, 53):
+                        tgt = sh[0] + chg
+                    elif chg < 0:
+                        tgt = max(0, sh[0] + chg)
+                    else:
+                        tgt = sh[0]
+                        for cand in sh:
+                            tgt = cand
+                            if cand >= bo - 1e-6:
+                                break
+                    imp_h = max(0, int(round(tgt - bo - rad)))
+                else:
+                    imp_h = 0
+            if imp_h >= 1 and sym:
+                h_left = _heteroatom_h_on_left(x, y, nbrs_x.get(nid, []), nbr_pts=nbrs_pts.get(nid, []))
+                if el in (8, 16) and deg_map.get(nid, 0) == 1 and bo_sum.get(nid, 1.0) <= 1.1 and chg == 0:
+                    if h_left:
+                        xs.extend([x - 1.15 * label_size, x + 0.42 * label_size])
+                    else:
+                        xs.extend([x - 0.42 * label_size, x + 1.15 * label_size])
+                else:
+                    h_txt = "H" if imp_h == 1 else f"H{imp_h}"
+                    lbl_h = f"{h_txt}{sym}" if h_left else f"{sym}{h_txt}"
+                    w_h = _estimate_atom_spans_width(
+                        parse_atom_label(lbl_h, default_size=label_size),
+                        default_size=label_size,
+                    )
+                    tx_h = x + 0.36 * label_size if h_left else x - 0.36 * label_size
+                    if h_left:
+                        xs.extend([tx_h - w_h, tx_h])
+                    else:
+                        xs.extend([tx_h, tx_h + w_h])
+            else:
+                lbl_s = (sym or "X") + ("+" if chg > 0 else ("-" if chg < 0 else ""))
+                w_s = max(0.76 * label_size, _estimate_atom_spans_width(
+                    parse_atom_label(lbl_s, default_size=label_size),
+                    default_size=label_size,
+                ))
+                xs.extend([x - 0.5 * w_s, x + 0.5 * w_s])
+            ys.extend([y - 0.62 * label_size, y + 0.55 * label_size])
 
     for sp in getattr(mol, "spheres", ()):
-        bx0 = min(bx0, sp.cx - sp.radius)
-        bx1 = max(bx1, sp.cx + sp.radius)
-        by0 = min(by0, sp.cy - sp.radius)
-        by1 = max(by1, sp.cy + sp.radius)
+        xs.extend([sp.cx - sp.radius, sp.cx + sp.radius])
+        ys.extend([sp.cy - sp.radius, sp.cy + sp.radius])
         if sp.label:
             sp_sz = float(sp.label_size) if sp.label_size is not None else label_size
             sp_w, sp_h = estimate_spans_width_height(
                 parse_rich_text(sp.label, default_size=sp_sz, default_face=1),
                 default_size=sp_sz,
             )
-            bx0 = min(bx0, sp.cx - 0.5 * sp_w)
-            bx1 = max(bx1, sp.cx + 0.5 * sp_w)
-            by0 = min(by0, sp.cy - 0.5 * sp_h)
-            by1 = max(by1, sp.cy + 0.5 * sp_h)
+            xs.extend([sp.cx - 0.5 * sp_w, sp.cx + 0.5 * sp_w])
+            ys.extend([sp.cy - 0.5 * sp_h, sp.cy + 0.5 * sp_h])
+    for bx in getattr(mol, "boxes", ()):
+        xs.extend([bx.x0, bx.x1])
+        ys.extend([bx.y0, bx.y1])
+    for hl in getattr(mol, "halos", ()):
+        xs.extend([hl.cx - hl.radius, hl.cx + hl.radius])
+        ys.extend([hl.cy - hl.radius, hl.cy + hl.radius])
+    for ln in getattr(mol, "extra_lines", ()):
+        xs.extend([ln["p1"][0], ln["p2"][0]])
+        ys.extend([ln["p1"][1], ln["p2"][1]])
+    for gr in getattr(mol, "graphics", ()):
+        if "center" in gr:
+            r_g = float(gr.get("radius", 0.0) or 0.0)
+            xs.extend([gr["center"][0] - r_g, gr["center"][0] + r_g])
+            ys.extend([gr["center"][1] - r_g, gr["center"][1] + r_g])
+        if "tip" in gr:
+            xs.append(gr["tip"][0])
+            ys.append(gr["tip"][1])
+        if "p1" in gr and "p2" in gr:
+            p1_g, p2_g = gr["p1"], gr["p2"]
+            xs.extend([p1_g[0], p2_g[0]])
+            ys.extend([p1_g[1], p2_g[1]])
+            if gr.get("kind") == "bracket":
+                lip_pt = max(4.5, min(10.0, float(gr.get("lip_size", 60.0)) / 9.0))
+                dx_b, dy_b = p2_g[0] - p1_g[0], p2_g[1] - p1_g[1]
+                L_b = math.hypot(dx_b, dy_b)
+                if L_b > 1e-4:
+                    nx_b, ny_b = -dy_b / L_b, dx_b / L_b
+                    xs.extend([p1_g[0] + nx_b * lip_pt, p2_g[0] + nx_b * lip_pt])
+                    ys.extend([p1_g[1] + ny_b * lip_pt, p2_g[1] + ny_b * lip_pt])
+    for cap in getattr(mol, "captions", ()):
+        sz_c = float(cap.get("size", label_size))
+        fc_c = int(cap.get("face", 0))
+        cidx_c = int(cap.get("color_idx", 3))
+        sp_c = parse_rich_text(cap["text"], default_color_idx=cidx_c, default_size=sz_c, default_face=fc_c)
+        cb = estimate_spans_bbox(sp_c, float(cap["x"]), float(cap["y"]), cap.get("justification", "Center"), sz_c)
+        xs.extend([cb[0], cb[2]])
+        ys.extend([cb[1], cb[3]])
 
     for child in getattr(mol, "affiliated_assemblies", ()):
-        cx0, cy0, cx1, cy1 = _mol_visual_bbox(child, 0.0, label_size)
-        bx0 = min(bx0, cx0)
-        by0 = min(by0, cy0)
-        bx1 = max(bx1, cx1)
-        by1 = max(by1, cy1)
-    return (bx0 - pad, by0 - pad, bx1 + pad, by1 + pad)
+        cx0, cy0, cx1, cy1 = _mol_visual_bbox(
+            child, 0.0, label_size, bond_len=bond_len, include_implicit_h=include_implicit_h
+        )
+        xs.extend([cx0, cx1])
+        ys.extend([cy0, cy1])
+
+    if not xs:
+        bx0, by0, bx1, by1 = mol.bbox(pad=0.0)
+        return (bx0 - pad, by0 - pad, bx1 + pad, by1 + pad)
+    return (min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
 
 
 def apply_annotations(
