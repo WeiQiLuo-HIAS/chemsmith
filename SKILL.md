@@ -42,9 +42,9 @@ ChemSmith converts `SMILES`, carbohydrate `sugar_spec`, `ChemIR`, `generic_hawor
 ### Scene Layouts (`scene.kind` — 16 Kinds)
 - **Core**: `single`, `reaction` (`arrows`/`connectors`, `wrap_after`, `failed`/`cross`, `convergent_branch`), `divergent` (`branch_style`: `fork`|`y_fork`|`bracket`).
 - **Tables & Cycles**: `scope_grid`, `three_line_scope`, `condition_optimization`, `catalytic_cycle` (`cycle_nodes`, `steps`, `tangential_io`).
-- **Composition**: `row`, `col`, `grid` (`center_last_row`, `align_row_arrows` default `true`, `panel_header` bold tag + regular title kept in `thesis_minimal`), `composite` (`blocks`/`children`, `block_arrows`, `align_columns: true` locking single-step `+`/arrow columns & shared right-hand `citation` axis plus regular-weight `yield_note`), `panel_grid`, `text_card`.
+- **Composition**: `row`, `col`, `grid` (`center_last_row`, `align_row_arrows` default `true`, `panel_header` bold tag + regular title kept in `thesis_minimal`, `show_divider: true` thin black lines honored in `thesis_minimal`), `composite` (`blocks`/`children`, `block_arrows`, `align_columns: true` locking single-step `+`/arrow columns & shared right-hand `citation` axis plus regular-weight `yield_note`), `panel_grid`, `text_card`.
 - **Carbohydrate & Freeform**: `substituent_legend`, `generic_haworth` (`variant`: `donor`|`product`|`oxocarbenium`, `pg_label`, `anomeric_group`, `anomeric_bond`, `circled_charge`, `counterion`), `canvas`.
-- **First-Class Markush Shorthand**: `markush_protect: "(OR)n"` (or `{label, side, bond, length_bl, color, dy_bl}`) on `intent`/`items[]`/subblocks auto-attaches crossing protecting groups before reaction spacing (`>= 16 pt` arrow clearance).
+- **First-Class Markush Shorthand**: `markush_protect: "(OR)n"` (or `{label, side, bond, length_bl, color, dy_bl}`) on `intent`/`items[]`/subblocks auto-attaches crossing protecting groups before reaction spacing (`>= 16 pt` arrow clearance) and lifts bare 6-membered `O`-rings / sugar δ-lactones into `4C1` chairs.
 
 ### Ring Templates (`29` Registered) & `conformer`
 - Set `conformer` on `intent`, `items[]`, or `orientations.<id>` (`oxocarbenium_conformer` is a backwards-compatible alias). Both shorthand aliases and every canonical `RING_TEMPLATES` key from `chem_catalog(section="templates")` are accepted:

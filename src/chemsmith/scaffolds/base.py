@@ -22,6 +22,7 @@ class ExocyclicSite:
     display: str = ""  # "", "Bold", "WedgeBegin", "WedgedHashBegin", "Wavy"
     z_boost: int = 0
     crossing_bond_key: Optional[Tuple[str, str]] = None  # Core bond crossed by this substituent
+    lock_angle: bool = False
 
 
 @dataclass
@@ -89,12 +90,20 @@ class ScaffoldRegistry:
     def plugins(self) -> List[Any]:
         return list(self._plugins)
 
-    def match_all(self, ir: ChemIR) -> List[Tuple[Any, ScaffoldMatch]]:
+    def match_all(self, ir: ChemIR, *, intent: Optional[Any] = None) -> List[Tuple[Any, ScaffoldMatch]]:
         """Run all plugins by descending priority, avoiding double-claiming the same core atoms."""
+        allow_bare_pyr = False
+        if intent is not None:
+            from .pyranose_chair import intent_allows_bare_pyranose
+            allow_bare_pyr = intent_allows_bare_pyranose(intent)
         claimed: Set[str] = set()
         results: List[Tuple[Any, ScaffoldMatch]] = []
         for plugin in self._plugins:
-            for m in plugin.match(ir):
+            if allow_bare_pyr and getattr(plugin, "name", "") == "pyranose":
+                found = plugin.match(ir, allow_bare=True)
+            else:
+                found = plugin.match(ir)
+            for m in found:
                 if m.core_atom_ids & claimed:
                     continue
                 claimed |= set(m.core_atom_ids)

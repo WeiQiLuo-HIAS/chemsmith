@@ -179,6 +179,21 @@ def _mol_sugar_rings(
                 seen.add(key)
                 found.append((mk, rids))
 
+    for sm in getattr(mol, "scaffold_matches", ()) or ():
+        pk = str(getattr(sm, "plugin_name", "") or "").lower()
+        if pk not in ("pyranose", "furanose"):
+            continue
+        roles = _roles_for(pk)
+        amap = getattr(sm, "atom_map", {}) or {}
+        rids = [amap[r] for r in roles if r in amap and amap[r] in nodes]
+        if len(rids) < len(roles):
+            rids = [aid for aid in getattr(sm, "core_atom_ids", ()) if aid in nodes]
+        if len(rids) >= 5:
+            key = frozenset(rids)
+            if key not in seen:
+                seen.add(key)
+                found.append((pk, rids))
+
     reg = scaffold_registry if scaffold_registry is not None else default_scaffold_registry()
     for _, sm in reg.match_all(mol.ir):
         pk = str(getattr(sm, "plugin_name", "") or "").lower()
@@ -2626,7 +2641,7 @@ def _box_visual_top_left(
 
 
 _PANEL_HEADER_SPLIT_RE = re.compile(
-    r"^\s*(?:\*\*|\*)?\s*(\([a-zA-Z0-9]+\)|[a-zA-Z0-9]\))\s*(?:\*\*|\*)?\s*(.*)$"
+    r"^\s*(?:\*\*|\*)?\s*(\([a-zA-Z0-9]{1,4}\)|[a-zA-Z0-9]{1,4}\))\s*(?:\*\*|\*)?\s*(.*)$"
 )
 
 
@@ -2888,16 +2903,37 @@ def _layout_unframed_row(
     bond_len: float,
     label_size: float,
     scaffold_registry: Any,
+    panel_labels: Optional[Sequence[Optional[Any]]] = None,
 ) -> List[Tuple[float, float, float, float]]:
-    """Lay out card-less row with sugar-ring vertical alignment and shared horizontal title/subtitle baselines."""
+    """Lay out card-less row with sugar-ring vertical alignment, shared title/subtitle baselines, and horizontal panel_header offsets."""
     cells = [_measure_box_cell(bx, style, bond_len, label_size, scaffold_registry) for bx in boxes]
     al = (align or "center").lower()
     sugar_cnt = sum(1 for c in cells if c["sugar_xy"] is not None)
     use_sugar_y = (sugar_cnt >= 2) and (al in ("center", "sugar_center", "ring_center"))
 
+    fg_cidx = _resolve_color_idx("fg", style, default=3)
+    norm_pl: List[Optional[Tuple[str, int, float, int]]] = []
+    hdr_ws: List[float] = [0.0] * len(boxes)
+    for i in range(len(boxes)):
+        raw_pl = panel_labels[i] if (panel_labels and i < len(panel_labels)) else None
+        if raw_pl is None:
+            norm_pl.append(None)
+        elif isinstance(raw_pl, tuple) and len(raw_pl) == 4:
+            norm_pl.append(raw_pl)
+            sp_h = parse_rich_text(raw_pl[0], default_size=float(raw_pl[2]), default_face=int(raw_pl[1]), style=style)
+            hdr_ws[i] = estimate_spans_width_height(sp_h, default_size=float(raw_pl[2]))[0]
+        elif str(raw_pl).strip():
+            pl_s = str(raw_pl).strip()
+            norm_pl.append((pl_s, 1, label_size, fg_cidx))
+            sp_h = parse_rich_text(pl_s, default_size=label_size, default_face=1, style=style)
+            hdr_ws[i] = estimate_spans_width_height(sp_h, default_size=label_size)[0]
+        else:
+            norm_pl.append(None)
+
     cur_x = 0.0
+    slot_x0s: List[float] = []
     row_mol_bottom: Optional[float] = None
-    for c in cells:
+    for i, c in enumerate(cells):
         bb = c["body_b"]
         if al == "top":
             ref_y = bb[1]
@@ -2910,12 +2946,35 @@ def _layout_unframed_row(
         dx = cur_x - c["full_x0"]
         dy = -ref_y
         c["box"].translate(dx, dy)
+        slot_x0s.append(cur_x)
         mol_bot = bb[3] + dy
         row_mol_bottom = mol_bot if row_mol_bottom is None else max(row_mol_bottom, mol_bot)
-        cur_x += (c["full_x1"] - c["full_x0"]) + gap
+        cell_span = max(c["full_x1"] - c["full_x0"], hdr_ws[i])
+        cur_x += cell_span + gap
 
     if row_mol_bottom is not None:
         _unify_row_captions_in_cells(cells, label_size=label_size, row_mol_bottom=row_mol_bottom)
+
+    if any(norm_pl):
+        row_vis_top = min(_box_visual_top_left(bx, style, bond_len, label_size)[1] for bx in boxes)
+        row_pl_sz = max((p[2] for p in norm_pl if p is not None), default=label_size)
+        y_pl_row = row_vis_top - max(0.55 * bond_len, 0.95 * row_pl_sz)
+        for i, (bx, pl_spec) in enumerate(zip(boxes, norm_pl)):
+            if pl_spec is not None:
+                pl_txt, pl_face, pl_sz, pl_col = pl_spec
+                vx0_i, _ = _box_visual_top_left(bx, style, bond_len, label_size)
+                _attach_panel_label_caption(
+                    bx,
+                    pl_txt,
+                    style,
+                    bond_len,
+                    label_size,
+                    x_override=min(vx0_i, slot_x0s[i]),
+                    y_override=y_pl_row,
+                    face=pl_face,
+                    size=pl_sz,
+                    color_idx=pl_col,
+                )
 
     return [bx.full_bbox(pad=0.0) for bx in boxes]
 
@@ -4113,6 +4172,7 @@ def _assemble_scene_impl(
                     bond_len=bond_len,
                     label_size=label_size,
                     scaffold_registry=scaffold_registry,
+                    panel_labels=blk_panel_labels if any(blk_panel_labels) else None,
                 )
             else:
                 eq_h = bool(scene_spec["equal_height"]) if "equal_height" in scene_spec else has_row_cards
@@ -4166,19 +4226,19 @@ def _assemble_scene_impl(
                             row_mol_bottom=max(mol_bots),
                             max_y_clamp=card_bot_lim,
                         )
-            if any(blk_panel_labels):
-                row_vis_top = min(_box_visual_top_left(bx, style, bond_len, label_size)[1] for bx in raw_boxes)
-                y_pl_row = row_vis_top - max(0.55 * bond_len, 0.95 * label_size)
-                for idx_b, (bx, pl_spec) in enumerate(zip(raw_boxes, blk_panel_labels)):
-                    if pl_spec is not None:
-                        vx0_b, _ = _box_visual_top_left(bx, style, bond_len, label_size)
-                        _attach_pl_spec(
-                            bx,
-                            pl_spec,
-                            x_override=vx0_b,
-                            y_override=y_pl_row,
-                        )
-                        block_bboxes[idx_b] = bx.full_bbox(pad=0.0)
+                if any(blk_panel_labels):
+                    row_vis_top = min(_box_visual_top_left(bx, style, bond_len, label_size)[1] for bx in raw_boxes)
+                    y_pl_row = row_vis_top - max(0.55 * bond_len, 0.95 * label_size)
+                    for idx_b, (bx, pl_spec) in enumerate(zip(raw_boxes, blk_panel_labels)):
+                        if pl_spec is not None:
+                            vx0_b, _ = _box_visual_top_left(bx, style, bond_len, label_size)
+                            _attach_pl_spec(
+                                bx,
+                                pl_spec,
+                                x_override=vx0_b,
+                                y_override=y_pl_row,
+                            )
+                            block_bboxes[idx_b] = bx.full_bbox(pad=0.0)
         elif raw_boxes and is_align_cols:
             # Two-pass column-aligned literature review layout:
             # 1) Measure single-step rows (donor, '+', acceptor, arrow, product) -> lock shared columns
@@ -4332,9 +4392,10 @@ def _assemble_scene_impl(
                 for blk, bx, bsup in zip(blocks, raw_boxes, blk_suppress_flags):
                     if (not bsup) and blk.get("card"):
                         _wrap_card_around_scene(bx.scene, blk["card"], style, bond_len, label_size)
+            direct_pl_caps: List[Dict[str, Any]] = []
             for bx, pl_spec in zip(raw_boxes, blk_panel_labels):
                 if pl_spec is not None:
-                    _attach_pl_spec(bx, pl_spec)
+                    direct_pl_caps.append(_attach_pl_spec(bx, pl_spec))
             if scene_spec.get("align") is not None:
                 col_align = str(scene_spec["align"])
             elif any(blk_panel_labels) or any(_child_has_panel_label(blk, bx) for blk, bx in zip(blocks, raw_boxes)):
@@ -4342,14 +4403,69 @@ def _assemble_scene_impl(
             else:
                 col_align = "center"
             block_bboxes = layout_col(raw_boxes, gap=gap, align=col_align)
-            if any(blk_panel_labels) and col_align == "left" and block_bboxes:
+            if direct_pl_caps and col_align == "left" and block_bboxes:
                 flush_x = min(b[0] for b in block_bboxes)
-                for bx in raw_boxes:
-                    for cap in bx.scene.captions:
-                        if cap.get("_caption_role") == "panel_label":
-                            cap["x"] = flush_x
+                for cap in direct_pl_caps:
+                    cap["x"] = flush_x
 
         merged = merge_boxes(raw_boxes, style)
+
+        # Explicitly requested show_divider=True is ALWAYS honored (even under thesis_minimal / suppress_decorations=True)
+        # using crisp thin pure-black lines cleanly bisecting the gap between adjacent children.
+        if bool(scene_spec.get("show_divider", False)) and len(block_bboxes) >= 2:
+            div_col = _resolve_color_idx(scene_spec.get("rule_color", "fg"), style, default=3)
+            div_lw = 0.9
+            if comp_layout == "row" or direction == "row":
+                y0_d = min(b[1] for b in block_bboxes)
+                y1_d = max(b[3] for b in block_bboxes)
+                for idx_d in range(len(block_bboxes) - 1):
+                    mid_x = 0.5 * (block_bboxes[idx_d][2] + block_bboxes[idx_d + 1][0])
+                    merged.dividers.append({
+                        "p1": (mid_x, y0_d),
+                        "p2": (mid_x, y1_d),
+                        "color_idx": div_col,
+                        "line_width": div_lw,
+                    })
+            elif comp_layout == "grid":
+                n_cols_d = max(1, int(scene_spec.get("cols", 2)))
+                n_rows_d = math.ceil(len(block_bboxes) / float(n_cols_d))
+                x0_d = min(b[0] for b in block_bboxes)
+                x1_d = max(b[2] for b in block_bboxes)
+                y0_d = min(b[1] for b in block_bboxes)
+                y1_d = max(b[3] for b in block_bboxes)
+                for r_i in range(n_rows_d - 1):
+                    r_cur = block_bboxes[r_i * n_cols_d : (r_i + 1) * n_cols_d]
+                    r_nxt = block_bboxes[(r_i + 1) * n_cols_d : (r_i + 2) * n_cols_d]
+                    if r_cur and r_nxt:
+                        mid_y = 0.5 * (max(b[3] for b in r_cur) + min(b[1] for b in r_nxt))
+                        merged.dividers.append({
+                            "p1": (x0_d, mid_y),
+                            "p2": (x1_d, mid_y),
+                            "color_idx": div_col,
+                            "line_width": div_lw,
+                        })
+                for c_i in range(n_cols_d - 1):
+                    c_cur = [block_bboxes[r * n_cols_d + c_i] for r in range(n_rows_d) if (r * n_cols_d + c_i) < len(block_bboxes)]
+                    c_nxt = [block_bboxes[r * n_cols_d + c_i + 1] for r in range(n_rows_d) if (r * n_cols_d + c_i + 1) < len(block_bboxes)]
+                    if c_cur and c_nxt:
+                        mid_x = 0.5 * (max(b[2] for b in c_cur) + min(b[0] for b in c_nxt))
+                        merged.dividers.append({
+                            "p1": (mid_x, y0_d),
+                            "p2": (mid_x, y1_d),
+                            "color_idx": div_col,
+                            "line_width": div_lw,
+                        })
+            else:
+                x0_d = min(b[0] for b in block_bboxes)
+                x1_d = max(b[2] for b in block_bboxes)
+                for idx_d in range(len(block_bboxes) - 1):
+                    mid_y = 0.5 * (block_bboxes[idx_d][3] + block_bboxes[idx_d + 1][1])
+                    merged.dividers.append({
+                        "p1": (x0_d, mid_y),
+                        "p2": (x1_d, mid_y),
+                        "color_idx": div_col,
+                        "line_width": div_lw,
+                    })
 
         for ba in scene_spec.get("block_arrows", []):
             fi_raw = int(ba.get("from_block", ba.get("from", 0)))
@@ -4496,7 +4612,7 @@ def _assemble_scene_impl(
         if (eff_oxo_m is not None or eff_conf_m is not None) and not _is_generic_haworth_ir(item_ir):
             or_patch: Dict[str, Any] = {}
             loc_f, loc_p = 0, 0
-            for _, sm_m in scaffold_registry.match_all(item_ir):
+            for _, sm_m in scaffold_registry.match_all(item_ir, intent=mol_intent):
                 if sm_m.plugin_name == "furanose":
                     loc_f += 1
                     sk_m = f"fur_{loc_f}" if _AUTO_SCAFFOLD_ID_RE.match(sm_m.match_id) else sm_m.match_id

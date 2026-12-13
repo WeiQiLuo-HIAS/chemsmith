@@ -88,6 +88,7 @@ class AssembledMolecule:
     ball_stitch_info: Optional[Dict[str, Any]] = None
     energy_report: Optional[Dict[str, Any]] = None
     affiliated_assemblies: List["AssembledMolecule"] = field(default_factory=list)
+    scaffold_matches: List[Any] = field(default_factory=list)
     skip_identity_gate: bool = False
 
     def bbox(self, pad: float = 12.0) -> Tuple[float, float, float, float]:

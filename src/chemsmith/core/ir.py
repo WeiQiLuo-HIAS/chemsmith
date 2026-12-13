@@ -565,7 +565,7 @@ _SUBBLOCK_ALLOWED_KEYS = frozenset({
     "style_role", "style_overrides", "scaffolds", "alkyne_dir",
     "color", "intent", "display_intent", "panel_label", "panel_header", "label", "title", "max_box_width_bl",
     "citation", "yield_note", "product_note", "align_columns", "align_row_arrows",
-    "oxocarbenium_conformer", "conformer",
+    "oxocarbenium_conformer", "conformer", "show_divider",
     "panel_label_style", "boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations",
     "commentary",
 })
@@ -1257,7 +1257,7 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
         reject_unknown_keys(opt_tbl, _OPT_TABLE_ALLOWED_KEYS, f"{path}.optimization_table")
 
     def _normalize_subblock_extras(b_dict: Dict[str, Any], b_path: str, *, allow_canvas_fields: bool = False) -> None:
-        for bkey in ("boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations", "align_columns", "align_row_arrows"):
+        for bkey in ("boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations", "align_columns", "align_row_arrows", "show_divider"):
             if bkey in b_dict and b_dict[bkey] is not None and not isinstance(b_dict[bkey], bool):
                 raise ValueError(f"Field '{b_path}.{bkey}' must be a bool.")
         for skey in ("citation", "yield_note", "product_note"):

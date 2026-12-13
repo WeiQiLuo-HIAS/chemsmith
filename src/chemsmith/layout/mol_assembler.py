@@ -1985,7 +1985,7 @@ def _assemble_core(
 
     # 1. Match all scaffolds (excluding any residue explicitly requested as flat 'mills' projection,
     #    and excluding furanoses residing inside foldable nucleotide superatoms like UDP/GDP/CMP)
-    raw_hits = [] if skip_scaffolds else scaffold_registry.match_all(ir)
+    raw_hits = [] if skip_scaffolds else scaffold_registry.match_all(ir, intent=intent)
     expand_atoms = _expand_subgraph_selector(list(intent.abbreviate.get("expand", [])), ir)
     auto_fold = False if has_explicit_coords else bool(intent.abbreviate.get("auto_fold", True))
     force_abbr = {} if has_explicit_coords else dict(intent.abbreviate.get("force_abbreviate", {}))
@@ -3071,6 +3071,17 @@ def _assemble_core(
                 "color_idx": int(nd_o5.get("color_idx", base_mol_col)),
             })
 
+    # General post-folding collision relief: flip near-vertical flippable superatom labels
+    # (e.g. OBn <-> BnO on acyclic polyols or crowded Haworth sites) when flipping eliminates a label/bond clash.
+    if not has_explicit_coords:
+        _resolve_vertical_label_collisions(
+            nodes_out=nodes_out,
+            bonds_out=bonds_out,
+            style=style,
+            bond_len=bond_len,
+            label_size=label_size,
+        )
+
     # Also auto-detect any accidental crossing segments among placed bonds and verify CrossingBonds / Z separation!
     return AssembledMolecule(
         ir=ir,
@@ -3080,7 +3091,202 @@ def _assemble_core(
         graphics=graphics_out,
         diagnostics=diagnostics,
         energy_report=energy_report,
+        scaffold_matches=[m for _, m in scaffold_hits],
     )
+
+
+def _resolve_vertical_label_collisions(
+    *,
+    nodes_out: Dict[str, Dict[str, Any]],
+    bonds_out: List[Dict[str, Any]],
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+) -> None:
+    """Flip near-vertical flippable superatom labels (e.g. OBn <-> BnO) when doing so clears a label/bond collision."""
+    from ..core.rich_text import (
+        estimate_spans_bbox,
+        flip_left_chem_label,
+        parse_atom_label,
+        resolve_atom_label_layout,
+    )
+
+    adj_n: Dict[str, List[str]] = {nid: [] for nid in nodes_out}
+    bo_sum: Dict[str, float] = {nid: 0.0 for nid in nodes_out}
+    bond_segs: List[Tuple[str, str]] = []
+    for bd in bonds_out:
+        u, v = bd["b"], bd["e"]
+        if u in nodes_out and v in nodes_out:
+            adj_n[u].append(v)
+            adj_n[v].append(u)
+            bo = float(bd.get("order", 1.0) or 1.0)
+            bo_sum[u] = bo_sum.get(u, 0.0) + bo
+            bo_sum[v] = bo_sum.get(v, 0.0) + bo
+            bond_segs.append((u, v))
+
+    _VALENCES = {7: (3,), 8: (2,), 15: (3, 5), 16: (2, 4, 6), 9: (1,), 17: (1,), 35: (1,), 53: (1,), 5: (3,), 14: (4,)}
+    _SYM_BY_Z = {1: "H", 5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 14: "Si", 15: "P", 16: "S", 17: "Cl", 35: "Br", 53: "I"}
+    coords_n = {nid: (float(nd["x"]), float(nd["y"])) for nid, nd in nodes_out.items()}
+
+    def _node_rect(nid: str, tl_override: Optional[Dict[str, Any]] = None) -> Optional[Tuple[float, float, float, float]]:
+        nd = nodes_out[nid]
+        nx, ny = float(nd["x"]), float(nd["y"])
+        if nd.get("node_type") == "Fragment" and nd.get("fragment_data"):
+            fd = nd["fragment_data"]
+            tl = tl_override if tl_override is not None else fd["text_layout"]
+            just = str(tl.get("justification", "Left"))
+            tx_f = float(tl["x"])
+            ty_f = float(tl["y"])
+            nbs = adj_n.get(nid, [])
+            left_g = False
+            right_g = False
+            if len(nbs) == 1:
+                nb_nd = nodes_out[nbs[0]]
+                dx_f = nx - float(nb_nd["x"])
+                dy_f = ny - float(nb_nd["y"])
+                ln_f = math.hypot(dx_f, dy_f)
+                if ln_f > 1e-4:
+                    left_g = dx_f < -0.35 * ln_f
+                    right_g = dx_f > 0.35 * ln_f
+            is_rev = (not tl.get("preserve_ltr")) and (
+                left_g or (bool(tl.get("reversed_visual")) and not right_g)
+            )
+            if is_rev and just != "Right":
+                just = "Right"
+                tx_f = nx + 0.39 * label_size
+            disp = flip_left_chem_label(str(fd["label"])) if is_rev else str(fd["label"])
+            sp = parse_atom_label(disp, default_size=label_size, style=style)
+            return estimate_spans_bbox(sp, tx_f, ty_f, just, label_size)
+        if (nd.get("custom_text") or nd.get("explicit_label")) and not nd.get("suppress_label"):
+            nbr_xs = [float(nodes_out[x]["x"]) for x in adj_n.get(nid, [])]
+            dlbl, just, tx, ty = resolve_atom_label_layout(nd, nbr_xs, bond_len=bond_len, label_size=label_size)
+            sp = parse_atom_label(dlbl, default_size=label_size, style=style)
+            return estimate_spans_bbox(sp, tx, ty, just, label_size)
+        el = int(nd.get("element", 6) or 0)
+        if el <= 0 or el == 6 or nd.get("suppress_label"):
+            return None
+        sym = str(nd.get("symbol") or _SYM_BY_Z.get(el, ""))
+        if not sym:
+            return None
+        nh = nd.get("num_h")
+        if nh is None:
+            vals = _VALENCES.get(el)
+            if vals:
+                chg = int(nd.get("charge", 0) or 0)
+                rad = int(nd.get("radical", 0) or 0)
+                bs = bo_sum.get(nid, 0.0)
+                tgt = vals[0]
+                for v_c in vals:
+                    tgt = v_c
+                    if v_c >= bs - 1e-6:
+                        break
+                nh = max(0, int(round(tgt + chg - bs - rad)))
+            else:
+                nh = 0
+        nh = int(nh)
+        nbs = adj_n.get(nid, [])
+        if nh <= 0:
+            sp = parse_atom_label(sym, default_size=label_size, style=style)
+            return estimate_spans_bbox(sp, nx, ny + 0.35 * label_size, "Center", label_size)
+        h_part = "H" if nh == 1 else f"H{nh}"
+        left_face = bool(nbs) and (sum(float(nodes_out[x]["x"]) for x in nbs) / len(nbs) > nx + 0.5)
+        if left_face:
+            lbl_e = f"{h_part}{sym}"
+            just_e = "Right"
+            tx_e = nx + 0.36 * label_size
+        else:
+            lbl_e = f"{sym}{h_part}"
+            just_e = "Left"
+            tx_e = nx - 0.36 * label_size
+        sp = parse_atom_label(lbl_e, default_size=label_size, style=style)
+        return estimate_spans_bbox(sp, tx_e, ny + 0.39 * label_size, just_e, label_size)
+
+    def _score_rect(nid: str, rect: Tuple[float, float, float, float], all_rects: Dict[str, Tuple[float, float, float, float]]) -> Tuple[int, int, float]:
+        overlaps = 0
+        min_clr = 999.0
+        for oid, orect in all_rects.items():
+            if oid == nid:
+                continue
+            clr = _rects_clearance(rect, orect)
+            if clr < min_clr:
+                min_clr = clr
+            if clr < 1.5:
+                overlaps += 1
+        bond_hits = 1 if _label_hits_graph(rect, nid, coords_n, bond_segs, pad=1.5) else 0
+        return (overlaps, bond_hits, -min(min_clr, 12.0))
+
+    flippable: List[str] = []
+    for nid in sorted(nodes_out):
+        nd = nodes_out[nid]
+        if nd.get("node_type") != "Fragment" or not nd.get("fragment_data"):
+            continue
+        fd = nd["fragment_data"]
+        tl = fd["text_layout"]
+        if tl.get("preserve_ltr"):
+            continue
+        nbs = adj_n.get(nid, [])
+        if len(nbs) != 1:
+            continue
+        par = nodes_out[nbs[0]]
+        dx = float(nd["x"]) - float(par["x"])
+        dy = float(nd["y"]) - float(par["y"])
+        ln = math.hypot(dx, dy)
+        if ln > 1e-4 and abs(dx) <= 0.30 * ln:
+            flippable.append(nid)
+
+    if not flippable:
+        return
+
+    for _ in range(2):
+        rects_now: Dict[str, Tuple[float, float, float, float]] = {}
+        for nid in nodes_out:
+            rc = _node_rect(nid)
+            if rc is not None:
+                rects_now[nid] = rc
+        changed = False
+        for nid in flippable:
+            if nid not in rects_now:
+                continue
+            cur_score = _score_rect(nid, rects_now[nid], rects_now)
+            # Only consider flipping if current placement collides or crowds (< 2.5 pt clearance)
+            if cur_score[0] == 0 and cur_score[1] == 0 and (-cur_score[2]) >= 2.5:
+                continue
+            nd = nodes_out[nid]
+            fd = nd["fragment_data"]
+            tl = fd["text_layout"]
+            lbl = str(fd["label"])
+            nx, ny = float(nd["x"]), float(nd["y"])
+            dy_lbl = 0.39 * label_size
+            if tl.get("justification") == "Right":
+                factor = 0.33 if (lbl and lbl[0] in ("S", "N", "F", "I", "l")) else 0.39
+                alt_tl = {
+                    "justification": "Left",
+                    "x": nx - factor * label_size,
+                    "y": ny + dy_lbl,
+                    "reversed_visual": False,
+                    "preserve_ltr": False,
+                }
+            else:
+                alt_tl = {
+                    "justification": "Right",
+                    "x": nx + 0.39 * label_size,
+                    "y": ny + dy_lbl,
+                    "reversed_visual": True,
+                    "preserve_ltr": False,
+                }
+            alt_rect = _node_rect(nid, tl_override=alt_tl)
+            if alt_rect is None:
+                continue
+            alt_score = _score_rect(nid, alt_rect, rects_now)
+            if (alt_score[0], alt_score[1]) < (cur_score[0], cur_score[1]) or (
+                (alt_score[0], alt_score[1]) == (cur_score[0], cur_score[1])
+                and (-alt_score[2]) > (-cur_score[2]) + 1.5
+            ):
+                fd["text_layout"] = alt_tl
+                rects_now[nid] = alt_rect
+                changed = True
+        if not changed:
+            break
 
 
 def _stitch_external_subgraphs(
@@ -3297,7 +3503,7 @@ def _stitch_external_subgraphs(
                     abs(v_lock[0]) < 0.05 * bond_len
                     and abs(v_lock[1]) > 0.50 * bond_len
                     and any(
-                        lk_s.match.plugin_name == "pyranose" and lk_s.match.atom_map.get("C1") == core_anchor
+                        lk_s.match.plugin_name in ("pyranose", "furanose") and lk_s.match.atom_map.get("C1") == core_anchor
                         for lk_s in locked_list
                     )
                 )

@@ -238,7 +238,7 @@ class TestV033Fixes(unittest.TestCase):
         self.assertFalse(inside_dec, "Decoyinine C4=CH2 must point strictly outside the furanose ring")
         self.assertLess(lk_dec.coords[ch2_id][0], lk_dec.coords[c4_id][0] - 0.5 * bl)
 
-        # (b) 1-C-Aryl Hemiketal on 2,3,5-tri-OBn Ribf: symmetric +-50 deg C1 & spaced C3-BnO / C2-OBn
+        # (b) 1-C-Aryl Hemiketal on 2,3,5-tri-OBn Ribf: strictly vertical -90/+90 deg C1 & spaced C3-BnO / C2-BnO
         smi_hemi = "O[C@@]1(c2ccccc2)O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H]1OCc1ccccc1"
         ir_hemi = ir_from_smiles(smi_hemi)
         ms_hemi = fur.match(ir_hemi)
@@ -250,8 +250,8 @@ class TestV033Fixes(unittest.TestCase):
             for s in lk_hemi.exocyclic_sites if s.core_atom_id == c1_h
         )
         self.assertEqual(len(c1_angs), 2)
-        self.assertAlmostEqual(c1_angs[0], -50.0, delta=3.0)
-        self.assertAlmostEqual(c1_angs[1], +50.0, delta=3.0)
+        self.assertAlmostEqual(c1_angs[0], -90.0, delta=1.0)
+        self.assertAlmostEqual(c1_angs[1], +90.0, delta=1.0)
         rset_h = set(ms_hemi[0].atom_map.values())
         o2_h = next(nb for nb in ir_hemi.neighbor_ids(c2_h) if nb not in rset_h)
         o3_h = next(nb for nb in ir_hemi.neighbor_ids(c3_h) if nb not in rset_h)

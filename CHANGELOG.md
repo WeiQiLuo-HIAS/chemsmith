@@ -4,6 +4,21 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-14
+
+### Fixed
+- **Haworth Furanose Quaternary Anomeric `C1` Strict Verticality (`scaffolds/furanose_haworth.py`, `scaffolds/base.py`, `layout/energy.py`, `layout/mol_assembler.py`)**:
+  - Locked quaternary chiral anomeric `C1` substituents on Haworth furanoses (such as Remdesivir hemiketal `C1-OH` and `C1'-CN` nucleosides, and 1-*C*-aryl hemiketals) strictly vertical at `-90.0°` (β-UP, `dx == 0.0`) and `+90.0°` (α-DOWN, `dx == 0.0`) with `ExocyclicSite.lock_angle=True` so peripheral relaxation never splays them outward into a slanted V.
+  - When `C1` and `C2` both carry DOWN substituents, tilted `C2`-DOWN subtly inward (`2.5°`) so `C2-OBn` right-justifies cleanly LEFT (`BnO`) into the open bay beneath `C3–C2` with zero collision against `C1-OH` / `C1-CN`, while fused nucleobases orient cleanly into the upper-right open space and pass Gate 1 (`lift_3d`) and Gate 2 with zero errors or warnings.
+- **Bare THP / Sugar δ-Lactone `4C1` Chair Recognition Under `markush_protect` or Explicit Chair `conformer` (`scaffolds/pyranose_chair.py`, `scaffolds/base.py`, `layout/models.py`, `layout/mol_assembler.py`, `layout/scene_layout.py`, `layout/scene_primitives.py`)**:
+  - Added intent-gated bare pyranose matching: when `intent.markush_protect` is set OR `intent.conformer` explicitly requests a pyranose chair (`chair`, `chair_4c1`, `4c1`, `chair_1c4`, `1c4`), any 6-membered endocyclic-`O` ring (including δ-valerolactone `O=C1CCCCO1`, wildcard hemiketals `O[C@@]1([*])CCCCO1`, and `C1`-trifluoroethyl hemiketals) renders as a crisp `4C1`/`1C4` chair with `C1` on the right, `O5` at upper-right, and `(OR)n` crossing `C3–C4` on the left (zero `O` vs `(OR)n` collisions), while plain THP solvents and unsubstituted lactones without those flags remain untouched.
+- **Horizontal `composite(layout="row")` `panel_header` X-Offset & Multi-Character Tag Bolding (`layout/scene_layout.py`)**:
+  - Fixed outer vertical `composite(layout="col")` left-flush alignment so it only adjusts direct `col` panel labels and never overwrites nested `row`/`grid` children's horizontal `panel_header` `x` coordinates; also reserved header text width in `_layout_unframed_row` and extended tag bolding to multi-character Roman/numeric markers (`ii)`, `iii)`, `iv)`).
+- **Explicit `composite(show_divider=True)` Under `thesis_minimal` (`layout/scene_layout.py`, `core/ir.py`)**:
+  - Honored explicit `show_divider: true` on `composite` / `col` / `row` / `grid` scenes even under `thesis_minimal` (`suppress_decorations=True`), emitting thin pure-black (`#000000`, `0.9 pt`) horizontal (in `col`) or vertical (in `row`) divider lines cleanly centered between children in both CDXML and SVG/PNG while emitting zero dividers when omitted or `false`.
+- **General Post-Folding Vertical Superatom Label Collision Relief (`layout/mol_assembler.py`)**:
+  - Added `_resolve_vertical_label_collisions` after superatom folding to automatically flip near-vertical flippable superatom labels (`OBn` ↔ `BnO`) when doing so eliminates label-vs-label or label-vs-bond clashes (such as `C3-OBn` vs `C1-HO` on acyclic poly-OBn diols), passing Gate 1 and Gate 2 with zero errors and zero warnings.
+
 ## [0.4.5] - 2026-12-14
 
 ### Added

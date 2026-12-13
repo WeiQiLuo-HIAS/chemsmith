@@ -665,6 +665,10 @@ def _find_atom_id(mol: Any, atom_key: str) -> Optional[str]:
             tid = mt.atom_map.get(role_want)
             if tid and tid in mol.nodes:
                 return tid
+        for sm in getattr(mol, "scaffold_matches", ()) or ():
+            tid = getattr(sm, "atom_map", {}).get(role_want)
+            if tid and tid in mol.nodes:
+                return tid
         if atom_key == "anomeric":
             for k, nd in mol.nodes.items():
                 if nd.get("charge", 0) > 0:

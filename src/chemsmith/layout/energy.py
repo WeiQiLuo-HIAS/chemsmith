@@ -379,7 +379,21 @@ def build_priors_for_locked(
             w_dir = rot_xy(site.dir_vec, rot_rad)
             wn = math.hypot(*w_dir) or 1.0
             w_u = (w_dir[0] / wn, w_dir[1] / wn)
-            if lk.match.plugin_name == "furanose" and site.core_atom_id in corner_ids and site.is_up is not None:
+            if getattr(site, "lock_angle", False):
+                priors.append(
+                    ExoPrior(
+                        core_id=site.core_atom_id,
+                        sub_id=site.sub_atom_id,
+                        lobe_vecs=(w_u,),
+                        opp_vecs=((-w_u[0], -w_u[1]),),
+                        is_axial=True,
+                        ring_ext_degs=(),
+                        base_len_bl=site.length_bl,
+                        lock_angle=True,
+                        rot_rad=rot_rad,
+                    )
+                )
+            elif lk.match.plugin_name == "furanose" and site.core_atom_id in corner_ids and site.is_up is not None:
                 loc_deg = math.degrees(math.atan2(site.dir_vec[1], site.dir_vec[0]))
                 if not is_left_f:
                     if site.dir_vec[1] >= 0:

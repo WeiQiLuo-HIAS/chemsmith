@@ -646,11 +646,51 @@ def _resolve_glycerol_wedge_display(
     return ""
 
 
+_EXPLICIT_CHAIR_CONFORMERS = frozenset({
+    "chair",
+    "chair_4c1",
+    "4c1",
+    "chair_1c4",
+    "1c4",
+    "2c5",
+})
+
+
+def _norm_conf_token(raw: Any) -> str:
+    return str(raw or "").strip().lower().replace(",", "")
+
+
+def intent_allows_bare_pyranose(intent: Optional[Any]) -> bool:
+    """Return True iff DisplayIntent explicitly requests Markush protection or a pyranose chair conformer."""
+    if intent is None:
+        return False
+    mp = getattr(intent, "markush_protect", None)
+    if isinstance(mp, str) and mp.strip():
+        return True
+    if isinstance(mp, dict) and mp:
+        return True
+    for attr in ("conformer", "oxocarbenium_conformer"):
+        if _norm_conf_token(getattr(intent, attr, None)) in _EXPLICIT_CHAIR_CONFORMERS:
+            return True
+    orients = getattr(intent, "orientations", None)
+    if isinstance(orients, dict):
+        for val in orients.values():
+            if isinstance(val, dict):
+                if _norm_conf_token(val.get("conformer")) in _EXPLICIT_CHAIR_CONFORMERS:
+                    return True
+                if _norm_conf_token(val.get("oxocarbenium_conformer")) in _EXPLICIT_CHAIR_CONFORMERS:
+                    return True
+    for ann in getattr(intent, "annotations", None) or ():
+        if isinstance(ann, dict) and ann.get("kind") == "markush_pg":
+            return True
+    return False
+
+
 class PyranoseChairPlugin:
     name = "pyranose"
     priority = 60
 
-    def match(self, ir: ChemIR) -> List[ScaffoldMatch]:
+    def match(self, ir: ChemIR, *, allow_bare: bool = False) -> List[ScaffoldMatch]:
         matches: List[ScaffoldMatch] = []
         claimed: Set[str] = set()
 
@@ -930,7 +970,9 @@ class PyranoseChairPlugin:
                 ("(" in lb and ")" in lb) or lb.strip().lstrip("([").upper().startswith(("OPG", "PGO", "PO", "PG"))
                 for lb in c234_generic_labels
             )
-            if has_poly_pg:
+            if allow_bare:
+                min_het = 0
+            elif has_poly_pg:
                 min_het = 1
             elif (
                 is_endo_glycal
@@ -1074,13 +1116,18 @@ class PyranoseChairPlugin:
             )
         )
         conformer = str(match.params.get("conformer", "4C1") if (not raw_conf or str(raw_conf).lower() == "auto") else raw_conf)
+        conf_norm_in = conformer.strip().lower().replace(",", "")
+        if conf_norm_in in ("chair", "chair_4c1", "4c1"):
+            conformer = "4C1"
+        elif conf_norm_in in ("chair_1c4", "1c4"):
+            conformer = "1C4"
         if conformer.lower() == "auto":
             exo_probe = self._resolve_exo_up_map(ir, match)
             c6_probe = match.atom_map.get("C6")
             conformer = ("4C1" if exo_probe[c6_probe] else "1C4") if (c6_probe and c6_probe in exo_probe) else "4C1"
         view = str(options.get("view", match.params.get("view", "default")))
         is_1c4 = conformer.upper().replace(",", "") in (
-            "1C4", "2C5", "5H4", "3H4",
+            "1C4", "2C5", "5H4", "3H4", "CHAIR_1C4",
             "3H4_GENERIC", "3H4_SCHEMATIC", "3H4_SIDEON", "WOERPEL_3H4",
             "OXO_CHAIR_1C4", "PYRANOSE_OXO_CHAIR_1C4", "PYRANOSE_OXO_3H4_SIDEON",
         )

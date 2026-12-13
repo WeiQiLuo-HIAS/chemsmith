@@ -479,6 +479,28 @@ class FuranoseHaworthPlugin:
         )
         _is_3e_trans_2u_3d = is_3e_env and _c2_vis_up_3e and _c3_vis_down_3e
 
+        # Pre-check whether C1 carries a visually DOWN substituent (e.g. Remdesivir C1-OH / C1-CN,
+        # 1-C-aryl hemiketal, alpha-furanosides) so C2-DOWN flips its label cleanly LEFT (BnO) away from C1-DOWN!
+        _c1_nbs_pre = [nb for nb in ir.neighbor_ids(c1) if nb not in ring_ids]
+        _c1_spiro_pre = len(_c1_nbs_pre) == 2 and _are_spiro_connected(_c1_nbs_pre[0], _c1_nbs_pre[1])
+        _c1_plain_multi_pre = (
+            (not _c1_spiro_pre)
+            and len(_c1_nbs_pre) >= 2
+            and (anom_style == "plain" or is_c1_rad_h or (anom_style == "auto" and not has_c1_tet_h))
+        )
+        _c1_has_vis_down = (
+            (not is_3e_env)
+            and (not is_oxo_ring)
+            and (not _c1_spiro_pre)
+            and (not _c1_plain_multi_pre)
+            and not (len(_c1_nbs_pre) == 1 and anom_style in ("wavy", "plain"))
+            and any(
+                b_ord_map.get((c1, nb), 1.0) < 2.0
+                and (((not exo_up.get(nb, False)) if is_left else exo_up.get(nb, False)) is False)
+                for nb in _c1_nbs_pre
+            )
+        )
+
         for role in ("C1", "C2", "C3", "C4"):
             cid = amap[role]
             cx, cy = coords[cid]
@@ -555,12 +577,9 @@ class FuranoseHaworthPlugin:
                     )
                     uv_n = (math.cos(ang_sp), math.sin(ang_sp))
                 elif is_quat_c1_chiral:
-                    # Symmetrize quaternary chiral C1 UP/DOWN substituents cleanly outward (±50 deg)
-                    # so 1-C-aryl hemiketals & gem-C,C-glycosides stay balanced while preserving 3D UP/DOWN lift!
-                    ang_q1 = math.radians(
-                        (-130.0 if vis_up else +130.0) if is_left else (-50.0 if vis_up else +50.0)
-                    )
-                    uv_n = (math.cos(ang_q1), math.sin(ang_q1))
+                    # Haworth convention: quaternary chiral C1 keeps BOTH substituents strictly vertical:
+                    # UP (beta) at -90.0 deg (dx == 0.0) and DOWN (alpha) at +90.0 deg (dx == 0.0).
+                    uv_n = (0.0, -1.0 if vis_up else +1.0)
                 elif role == "C1" and anom_style in ("wavy", "plain") and len(nbs) == 1:
                     # Canonical Haworth furanose C1 wavy/plain substituent angle
                     ang_w = math.radians(-155.0 if is_left else -25.0)
@@ -593,12 +612,20 @@ class FuranoseHaworthPlugin:
                         else:
                             uv_n = (0.0, -1.0)
                     elif role in ("C2", "C3") and (not has_cis_down_23_h) and vis_up is False:
-                        # Subtle 4-deg outward splay on downward C2/C3 keeps left-vertex C3-BnO left-facing
-                        # and right-vertex C2-OBn right-facing with crisp spacing under the C3-C2 bold edge,
-                        # without pushing upward C3-OH (e.g. D-Manf) into the C4-C5 sidechain!
-                        x_out = -1.0 if cx < 0.0 else +1.0
-                        tilt_rad = math.radians(4.0)
-                        uv_n = (x_out * math.sin(tilt_rad), math.cos(tilt_rad))
+                        if role == "C2" and _c1_has_vis_down:
+                            # When C1 also carries a DOWN substituent (e.g. Remdesivir C1-OH / C1-CN),
+                            # subtle 2.5-deg inward lean on C2-DOWN selects Right-justified BnO/HO cleanly LEFT
+                            # into the open bay under C3-C2 (zero collision with C1-DOWN, preserving o2_x - o3_x > c2_x - c3_x).
+                            x_in = +1.0 if is_left else -1.0
+                            tilt_rad = math.radians(2.5)
+                            uv_n = (x_in * math.sin(tilt_rad), math.cos(tilt_rad))
+                        else:
+                            # Subtle 4-deg outward splay on downward C2/C3 keeps left-vertex C3-BnO left-facing
+                            # and right-vertex C2-OBn right-facing with crisp spacing under the C3-C2 bold edge,
+                            # without pushing upward C3-OH (e.g. D-Manf) into the C4-C5 sidechain!
+                            x_out = -1.0 if cx < 0.0 else +1.0
+                            tilt_rad = math.radians(4.0)
+                            uv_n = (x_out * math.sin(tilt_rad), math.cos(tilt_rad))
                     elif role == "C3" and vis_up is True and (not is_dbl) and not spiro_pair:
                         # Subtle 1.5-deg outward lean selects Right-justified BnO/BzO cleanly away from O4
                         # while staying visually vertical and clearing the -122 deg C4-C5 elbow arm.
@@ -650,6 +677,7 @@ class FuranoseHaworthPlugin:
                     exo_disp = "Wavy" if anom_style == "wavy" else ""
                     bond_styles[(cid, nb)] = {"display": exo_disp, "b": cid, "e": nb}
 
+                lock_site_ang = bool(is_quat_c1_chiral and not is_3e_env and not is_dbl and not is_oxo_ring)
                 exocyclic_sites.append(
                     ExocyclicSite(
                         core_atom_id=cid,
@@ -662,6 +690,7 @@ class FuranoseHaworthPlugin:
                         display=exo_disp,
                         z_boost=z_boost,
                         crossing_bond_key=cross_key,
+                        lock_angle=lock_site_ang,
                     )
                 )
 
