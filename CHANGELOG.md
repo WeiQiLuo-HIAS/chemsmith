@@ -4,6 +4,16 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-13
+
+### Changed
+- **Zero-Crossing Literature `[3.3.0]` Bicyclic & Monocyclic `³E` Furanosyl Oxocarbenium Envelopes (`scaffolds/templates.py`, `scaffolds/furanose_haworth.py`)**:
+  - Rebuilt `furanose_oxo_bicyclic_330` (`envelope_330` / `bicyclic_330`), `furanose_oxo_3E`, and `furanose_oxo_3E_left` to the authentic zero-crossing `³E` envelope perspective (`C4–O4⁺` horizontal back edge, `C2–C1` horizontal front `Bold` edge, `C3→C2` steep `WedgeBegin` flap, `C1=O4⁺` up-right inner double bond, `C1` substituent at `+30°` down-right).
+  - Placed fused cis-`2,3-O-isopropylidene` / dioxolane rings cleanly on the upper-left exterior of `C3–C2` (`C3→O3` straight up, `C2→O2` up-left, `C_ketal` upper-left) and `C4–C5` / `5,6-O-isopropylidene` standing cleanly above `C4` with zero ring-bond crossings.
+  - Extended `FuranoseHaworthPlugin.lift_3d` to verify 3D stereochemistry identically for both classic Haworth/`E₃` (`Bold` `C3–C2`) and `³E`/`[3.3.0]` (`Bold` `C2–C1`) envelopes across right- and left-anomer views.
+- **Flat `2,3-O-Isopropylidene` Furanoside Preservation in Disaccharides (`layout/mol_assembler.py`)**:
+  - Prioritized collision-free flat-pentagon relief poses over `envelope_330` fallbacks for saturated `2,3-O-isopropylidene` furanosides inside disaccharides (such as `(1→6)` `Manf–Galp` diacetonides built from either SMILES or `compile_sugar_spec`), keeping the `2,3-O-isopropylidene` folded cleanly downward below `C3–C2` with zero ring crossings.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

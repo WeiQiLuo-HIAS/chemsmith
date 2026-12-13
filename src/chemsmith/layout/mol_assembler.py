@@ -3965,7 +3965,7 @@ def _assemble_multi_scaffolds(
             cand = _solve_from_root(locked_for_cfg, rr)
             # Bonus -0.8 on total energy when a furanose C1 acceptor adopts textbook horizontal left_anomer view
             fur_bonus = 0.8 if any(v == "left_anomer" for v in vcfg.values()) else 0.0
-            cand_key = (1 if cand[0] else 0, -(cand[1].total - fur_bonus))
+            cand_key = (1 if cand[0] else 0, 1, -(cand[1].total - fur_bonus))
             if best_key is None or cand_key > best_key:
                 best_key = cand_key
                 best_overall = cand
@@ -4047,6 +4047,7 @@ def _assemble_multi_scaffolds(
 
         for rr in relief_root_rots:
             for vcfg, locked_for_cfg, vcfg_plans in locked_by_vcfg:
+                is_env330_fallback = any(v == "envelope_330" for v in vcfg.values()) and (vcfg not in view_configs)
                 for rot_ov, rev_e, use_rel in vcfg_plans:
                     cand = _solve_from_root(
                         locked_for_cfg,
@@ -4056,15 +4057,18 @@ def _assemble_multi_scaffolds(
                         reverse_edges=rev_e,
                     )
                     fur_bonus = 0.8 if any(v == "left_anomer" for v in vcfg.values()) else 0.0
-                    cand_key = (1 if cand[0] else 0, -(cand[1].total - fur_bonus))
+                    # Keep saturated flat 2,3-O-isopropylidene furanosides in flat_pentagon (2,3-acetal
+                    # folded cleanly downward below C3-C2) whenever a collision-free flat relief pose exists;
+                    # only fall back to envelope_330 when no flat_pentagon pose succeeds.
+                    cand_key = (1 if cand[0] else 0, 0 if is_env330_fallback else 1, -(cand[1].total - fur_bonus))
                     if cand_key > best_key:
                         best_key = cand_key
                         best_overall = cand
-                    if cand[0] and (not cand[1].hotspots) and cand[1].total < 10.0:
+                    if (not is_env330_fallback) and cand[0] and (not cand[1].hotspots) and cand[1].total < 10.0:
                         break
-                if best_overall[0] and (not best_overall[1].hotspots) and best_overall[1].total < 10.0:
+                if (best_key is not None and best_key[1] == 1) and best_overall[0] and (not best_overall[1].hotspots) and best_overall[1].total < 10.0:
                     break
-            if best_overall[0] and (not best_overall[1].hotspots) and best_overall[1].total < 10.0:
+            if (best_key is not None and best_key[1] == 1) and best_overall[0] and (not best_overall[1].hotspots) and best_overall[1].total < 10.0:
                 break
 
     chosen_ok, final_rep, c_coords, c_bstyles, c_cross, c_zov, win_h_map = best_overall

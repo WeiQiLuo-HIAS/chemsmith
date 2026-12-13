@@ -1,49 +1,47 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="529.92" height="156.94" viewBox="0 0 529.92 156.94">
+<svg xmlns="http://www.w3.org/2000/svg" width="529.92" height="210.83" viewBox="0 0 529.92 210.83">
 <defs>
   <filter id="chemsmith-shadow" x="-5%" y="-5%" width="115%" height="115%">
     <feDropShadow dx="2.0" dy="2.0" stdDeviation="2.2" flood-color="#94A3B8" flood-opacity="0.35"/>
   </filter>
 </defs>
-<rect x="0" y="0" width="529.92" height="156.94" fill="#FFFFFF"/>
-<line x1="325.79" y1="69.52" x2="297.38" y2="67.86" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="321.96" y1="73.33" x2="300.73" y2="72.10" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="285.06" y1="72.55" x2="264.43" y2="89.45" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<path d="M 325.79 69.52 C 337.30 53.26 333.72 42.32 328.09 43.16 C 322.70 41.36 317.27 51.51 325.79 69.52 Z" fill="#1D4ED8" fill-opacity="0.22" stroke="#1D4ED8" stroke-width="1.20"/>
-<path d="M 325.79 69.52 C 314.27 85.78 317.86 96.71 323.48 95.88 C 328.87 97.68 334.30 87.53 325.79 69.52 Z" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.20"/>
-<line x1="261.31" y1="37.93" x2="284.67" y2="47.37" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="284.67" y1="47.37" x2="298.03" y2="26.00" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="284.67" y1="47.37" x2="276.41" y2="63.03" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<polygon points="325.21,69.18 314.11,84.61 318.41,87.12 326.36,69.85" fill="#000000" stroke="#000000" stroke-width="0.50" stroke-linejoin="round"/>
-<line x1="264.43" y1="89.45" x2="244.31" y2="74.29" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="244.31" y1="74.29" x2="236.52" y2="50.32" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="236.52" y1="50.32" x2="217.48" y2="50.32" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="209.14" y1="57.04" x2="203.53" y2="74.29" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="203.53" y1="74.29" x2="180.17" y2="64.85" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="203.53" y1="74.29" x2="190.18" y2="95.66" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="203.53" y1="74.29" x2="217.76" y2="84.62" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="325.79" y1="69.52" x2="349.75" y2="61.73" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="301.22" y1="55.51" x2="284.67" y2="47.37" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="242.23" y1="77.08" x2="241.01" y2="75.40" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
-<line x1="239.74" y1="79.29" x2="238.14" y2="77.09" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
-<line x1="237.24" y1="81.50" x2="235.27" y2="78.78" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
-<line x1="234.74" y1="83.71" x2="232.39" y2="80.47" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
-<line x1="232.25" y1="85.92" x2="229.52" y2="82.16" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
-<polygon points="264.16,90.06 280.74,99.35 282.75,94.80 264.70,88.84" fill="#000000" stroke="#000000" stroke-width="0.50" stroke-linejoin="round"/>
-<line x1="275.05" y1="76.47" x2="281.75" y2="97.08" stroke="#FFFFFF" stroke-width="5.72" stroke-linecap="butt"/>
-<line x1="316.26" y1="85.86" x2="309.56" y2="65.26" stroke="#FFFFFF" stroke-width="5.72" stroke-linecap="butt"/>
-<line x1="275.05" y1="76.47" x2="281.75" y2="97.08" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<line x1="316.26" y1="85.86" x2="309.56" y2="65.26" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
-<text x="211.32" y="55.22" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan></text>
-<text x="223.92" y="94.00" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan></text>
-<text x="272.87" y="74.65" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan></text>
-<text x="307.38" y="63.44" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan></text>
-<text x="291.22" y="72.40" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan><tspan font-family="Arial, Arial, sans-serif" font-size="10.08" fill="#000000" dy="-4.76">+</tspan></text>
-<line x1="281.75" y1="97.08" x2="316.26" y2="85.86" stroke="#000000" stroke-width="3.66" stroke-linecap="round"/>
-<polyline points="374.93,75.82 373.65,74.19 372.25,72.66 370.74,71.25 369.13,69.96 367.42,68.80 365.62,67.77 363.75,66.88 361.82,66.14 359.83,65.56 357.81,65.12 355.76,64.85 353.70,64.73 351.63,64.77 349.57,64.98 347.53,65.34 345.53,65.86 343.57,66.53 341.67,67.35 339.84,68.31 338.09,69.41 336.43,70.65 334.87,72.00 333.42,73.48 332.09,75.06" fill="none" stroke="#15803D" stroke-width="1.60" stroke-linecap="round" stroke-linejoin="round"/>
-<polygon points="332.09,75.06 339.16,72.39 335.15,71.43 333.51,67.63" fill="#15803D"/>
-<text x="264.96" y="118.64" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000" font-weight="bold">[3.3.0] Bicyclic Furanosyl Canopy</tspan></text>
-<text x="264.96" y="136.98" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">Stereo-locked cis-fused dioxolane envelope + orbital annotation</tspan></text>
-<text x="329.15" y="31.11" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="12.50" fill="#1D4ED8">LUMO (2p)</tspan></text>
-<text x="400.52" y="48.77" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="12.50" fill="#15803D">convex (</tspan><tspan font-family="Arial, Helvetica, sans-serif" font-size="12.50" fill="#15803D">β</tspan><tspan font-family="Arial, Arial, sans-serif" font-size="12.50" fill="#15803D">) approach</tspan></text>
+<rect x="0" y="0" width="529.92" height="210.83" fill="#FFFFFF"/>
+<path d="M 289.36 138.37 C 298.99 123.13 295.24 113.42 290.19 114.44 C 285.24 113.07 280.81 122.50 289.36 138.37 Z" fill="#1D4ED8" fill-opacity="0.22" stroke="#1D4ED8" stroke-width="1.20"/>
+<path d="M 289.36 138.37 C 279.72 153.60 283.48 163.31 288.52 162.29 C 293.48 163.66 297.91 154.24 289.36 138.37 Z" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.20"/>
+<line x1="221.85" y1="82.92" x2="235.21" y2="104.29" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="235.21" y1="104.29" x2="216.48" y2="121.15" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="235.21" y1="104.29" x2="248.42" y2="93.84" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="254.58" y1="95.70" x2="254.58" y2="112.66" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<polygon points="253.96,112.90 262.44,139.01 265.87,137.73 255.21,112.43" fill="#000000" stroke="none" stroke-width="0" stroke-linejoin="round"/>
+<line x1="264.16" y1="138.37" x2="249.85" y2="130.76" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="289.36" y1="138.37" x2="299.04" y2="128.37" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="287.82" y1="134.16" x2="294.78" y2="126.96" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="298.32" y1="122.74" x2="277.26" y2="122.74" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="277.26" y1="122.74" x2="272.89" y2="97.93" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="272.89" y1="97.93" x2="295.62" y2="89.65" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="295.62" y1="89.65" x2="296.23" y2="72.19" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="290.30" y1="60.47" x2="277.69" y2="50.22" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="277.69" y1="50.22" x2="258.96" y2="33.36" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="277.69" y1="50.22" x2="284.63" y2="26.00" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="277.69" y1="50.22" x2="273.65" y2="67.03" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="289.36" y1="138.37" x2="311.18" y2="150.97" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="241.23" y1="120.76" x2="235.21" y2="104.29" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<line x1="271.74" y1="94.67" x2="273.81" y2="94.60" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
+<line x1="271.30" y1="91.39" x2="274.01" y2="91.29" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
+<line x1="270.87" y1="88.10" x2="274.22" y2="87.99" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
+<line x1="270.43" y1="84.82" x2="274.42" y2="84.68" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
+<line x1="269.99" y1="81.54" x2="274.63" y2="81.38" stroke="#000000" stroke-width="1.40" stroke-linecap="butt"/>
+<line x1="277.26" y1="122.74" x2="254.58" y2="112.66" stroke="#000000" stroke-width="1.59" stroke-linecap="round"/>
+<text x="296.46" y="70.37" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan></text>
+<text x="272.04" y="78.65" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan></text>
+<text x="254.58" y="93.88" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan></text>
+<text x="243.69" y="132.38" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan></text>
+<text x="304.48" y="127.64" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">O</tspan><tspan font-family="Arial, Arial, sans-serif" font-size="10.08" fill="#000000" dy="-4.76">+</tspan></text>
+<line x1="264.16" y1="138.37" x2="289.36" y2="138.37" stroke="#000000" stroke-width="3.66" stroke-linecap="round"/>
+<path d="M 341.02 148.45 A 34.99 34.99 0 0 0 299.91 145.46" fill="none" stroke="#15803D" stroke-width="1.60" stroke-linecap="butt"/>
+<polygon points="296.42,147.94 303.87,146.67 300.11,144.96 299.22,140.92" fill="#15803D"/>
+<text x="264.96" y="172.53" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000" font-weight="bold">[3.3.0] Bicyclic Furanosyl Canopy</tspan></text>
+<text x="264.96" y="190.87" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="14.00" fill="#000000">Stereo-locked cis-fused dioxolane envelope + orbital annotation</tspan></text>
+<text x="339.73" y="100.59" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="12.50" fill="#1D4ED8">LUMO (2p)</tspan></text>
+<text x="378.16" y="138.07" text-anchor="middle"><tspan font-family="Arial, Arial, sans-serif" font-size="12.50" fill="#15803D">convex (</tspan><tspan font-family="Arial, Helvetica, sans-serif" font-size="12.50" fill="#15803D">α</tspan><tspan font-family="Arial, Arial, sans-serif" font-size="12.50" fill="#15803D">) approach</tspan></text>
 </svg>

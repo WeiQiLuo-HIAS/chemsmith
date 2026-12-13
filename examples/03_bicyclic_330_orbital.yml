@@ -5,25 +5,26 @@ items:
 orientations:
   fur_1:
     view: envelope_330
-    rotate_deg: -18
 annotations:
   - kind: orbital_2p
     mol: 0
     atom: a8
-    angle_deg: -85
-    lobe_len_bl: 1.05
+    angle_deg: -88
+    lobe_len_bl: 0.95
     top_phase: pFilled
     bottom_phase: lobe
     label: "LUMO (2p)"
-    label_offset_bl: 0.48
+    label_offset_bl: 0.45
+    label_dx_bl: 1.95
+    label_dy_bl: -0.10
     color: accent_blue
   - kind: attack_arrow
-    tail: { mol: 0, atom: a8, dx_bl: 1.95, dy_bl: 0.25 }
-    head: { mol: 0, atom: a8, dx_bl: 0.25, dy_bl: 0.22 }
-    curvature: -0.25
-    label: "convex (β) approach"
-    label_dx_bl: 1.85
-    label_dy_bl: -0.35
+    tail: { mol: 0, atom: a8, dx_bl: 2.05, dy_bl: 0.40 }
+    head: { mol: 0, atom: a8, dx_bl: 0.28, dy_bl: 0.38 }
+    curvature: -0.18
+    label: "convex (α) approach"
+    label_dx_bl: 2.35
+    label_dy_bl: 0.20
     color: accent_green
 scene:
   kind: single

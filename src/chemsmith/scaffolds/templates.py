@@ -118,27 +118,22 @@ _FURANOSE_OXO_E3_LEFT_COORDS: Dict[str, Tuple[float, float]] = {
 }
 
 _FURANOSE_OXO_3E_COORDS: Dict[str, Tuple[float, float]] = {
-    # Canonical furanosyl 3E envelope oxocarbenium (C4-O4+=C1-C2 planar perspective, C3 up-flap,
-    # C4-C3 WedgeBegin, C3-C2 Bold, C2-C1 plain — all 5 edges in 0.85-1.10 BL).
-    "O4": (+0.0200, -0.5800),
-    "C1": (+0.9800, -0.1400),
-    "C2": (+0.5800, +0.6400),
-    "C3": (-0.5000, +0.4400),
-    "C4": (-0.9800, -0.2600),
+    # Literature zero-crossing 3E furanosyl oxocarbenium envelope:
+    # C4-O4+ strictly horizontal rear (1.08 BL), C2-C1 strictly horizontal front Bold (1.00 BL),
+    # C1=O4+ up-right (-46 deg, 0.86 BL, inner double bond), C4-C3 up-left (-156 deg, 0.98 BL),
+    # C3-C2 steep down-right WedgeBegin (+70 deg, 1.09 BL, flush join into C2-C1 Bold).
+    "O4": (+1.0520, -0.1680),
+    "C1": (+0.4520, +0.4520),
+    "C2": (-0.5480, +0.4520),
+    "C3": (-0.9280, -0.5680),
+    "C4": (-0.0280, -0.1680),
 }
 
 _FURANOSE_OXO_3E_LEFT_COORDS: Dict[str, Tuple[float, float]] = {
     k: (-x, y) for k, (x, y) in _FURANOSE_OXO_3E_COORDS.items()
 }
 
-_FURANOSE_OXO_BICYCLIC_330_COORDS: Dict[str, Tuple[float, float]] = {
-    # Bicyclic [3.3.0] side-view folded furanose envelope for cis-2,3-acetal oxocarbenium ions.
-    "O4": (0.0000, -0.1800),
-    "C1": (+1.2600, +0.0400),
-    "C2": (+0.7200, +0.4600),
-    "C3": (-0.7200, +0.4600),
-    "C4": (-1.2600, +0.0400),
-}
+_FURANOSE_OXO_BICYCLIC_330_COORDS: Dict[str, Tuple[float, float]] = dict(_FURANOSE_OXO_3E_COORDS)
 
 _PYR_ROLES = ("O5", "C1", "C2", "C3", "C4", "C5")
 _FUR_ROLES = ("O4", "C1", "C2", "C3", "C4")
@@ -289,27 +284,27 @@ FURANOSE_OXO_3E = RingTemplate(
     ring_size=5,
     role_order=_FUR_ROLES,
     coords=_FURANOSE_OXO_3E_COORDS,
-    bold_edges=(("C3", "C2"),),
-    wedge_edges=(("C4", "C3"),),
-    notes="Right-anomer furanosyl 3E oxocarbenium envelope (C4-O4+=C1-C2 planar, C3 up-flap, plain C2-C1)",
+    bold_edges=(("C2", "C1"),),
+    wedge_edges=(("C3", "C2"),),
+    notes="Right-anomer literature 3E furanosyl oxocarbenium envelope (C4-O4+ horiz, C2-C1 Bold, C3->C2 WedgeBegin)",
 )
 FURANOSE_OXO_3E_LEFT = RingTemplate(
     name="furanose_oxo_3E_left",
     ring_size=5,
     role_order=_FUR_ROLES,
     coords=_FURANOSE_OXO_3E_LEFT_COORDS,
-    bold_edges=(("C3", "C2"),),
-    wedge_edges=(("C4", "C3"),),
-    notes="Left-anomer furanosyl 3E oxocarbenium envelope",
+    bold_edges=(("C1", "C2"),),
+    wedge_edges=(("C3", "C2"),),
+    notes="Left-anomer literature 3E furanosyl oxocarbenium envelope",
 )
 FURANOSE_OXO_BICYCLIC_330 = RingTemplate(
     name="furanose_oxo_bicyclic_330",
     ring_size=5,
     role_order=_FUR_ROLES,
     coords=_FURANOSE_OXO_BICYCLIC_330_COORDS,
-    bold_edges=(("C3", "C2"),),
-    wedge_edges=(("C4", "C3"),),
-    notes="Bicyclic [3.3.0] side-view folded furanose envelope for cis-2,3-acetal oxocarbenium ions",
+    bold_edges=(("C2", "C1"),),
+    wedge_edges=(("C3", "C2"),),
+    notes="Literature zero-crossing [3.3.0] bicyclic 3E furanosyl oxocarbenium envelope for cis-2,3-acetals",
 )
 
 RING_TEMPLATES: Dict[str, RingTemplate] = {}

@@ -130,7 +130,7 @@ class TestV034Fixes(unittest.TestCase):
             self.assertLess(c2_eq_sites[0].dir_vec[0], -0.25, "C2-OBn should lean left clear of C1 axial shaft")
 
     # ------------------------------------------------------------------
-    # 3. [3.3.0] envelope_330 2,3-isopropylidene canopy elevation (2 deg & 3 deg)
+    # 3. [3.3.0] envelope_330 zero-crossing 3E geometry (2 deg & 3 deg)
     # ------------------------------------------------------------------
     def test_03_envelope_330_canopy_elevation_2deg_and_3deg_oxocarbeniums(self) -> None:
         fur = FuranoseHaworthPlugin()
@@ -145,13 +145,18 @@ class TestV034Fixes(unittest.TestCase):
                 fm = fur.match(ir)[0]
                 lk = fur.layout_2d(ir, fm, bl, {"view": "envelope_330"})
                 rset = set(fm.atom_map.values())
-                o4_y = lk.coords[fm.atom_map["O4"]][1]
+                o4_p = lk.coords[fm.atom_map["O4"]]
+                c3_p = lk.coords[fm.atom_map["C3"]]
+                c4_p = lk.coords[fm.atom_map["C4"]]
                 o2 = next(nb for nb in ir.neighbor_ids(fm.atom_map["C2"]) if nb not in rset)
                 o3 = next(nb for nb in ir.neighbor_ids(fm.atom_map["C3"]) if nb not in rset)
-                dy_o2_bl = (o4_y - lk.coords[o2][1]) / bl
-                dy_o3_bl = (o4_y - lk.coords[o3][1]) / bl
-                self.assertGreaterEqual(dy_o2_bl, 0.72, f"{name}: dy(O2,O4+)={dy_o2_bl:.3f} BL (expected >= 0.72 BL)")
-                self.assertGreaterEqual(dy_o3_bl, 0.72, f"{name}: dy(O3,O4+)={dy_o3_bl:.3f} BL (expected >= 0.72 BL)")
+                d_o2_o4 = math.hypot(lk.coords[o2][0] - o4_p[0], lk.coords[o2][1] - o4_p[1]) / bl
+                d_o3_o4 = math.hypot(lk.coords[o3][0] - o4_p[0], lk.coords[o3][1] - o4_p[1]) / bl
+                self.assertGreaterEqual(d_o2_o4, 1.80, f"{name}: d(O2,O4+)={d_o2_o4:.3f} BL (expected >= 1.80 BL)")
+                self.assertGreaterEqual(d_o3_o4, 1.80, f"{name}: d(O3,O4+)={d_o3_o4:.3f} BL (expected >= 1.80 BL)")
+                self.assertLess(lk.coords[o3][1], c3_p[1] - 0.80 * bl, f"{name}: O3 must sit straight above C3")
+                self.assertLess(lk.coords[o2][0], c4_p[0], f"{name}: O2 must sit cleanly left of C4")
+                self.assertEqual(lk.extra_crossing_pairs, [], f"{name}: zero-crossing 3E [3.3.0] must have 0 crossings")
 
                 p = Path(tmp) / f"{name}.cdxml"
                 res = draw_from_ir(

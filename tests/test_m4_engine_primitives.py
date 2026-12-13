@@ -212,8 +212,8 @@ class TestWave1EnginePrimitives(unittest.TestCase):
                     {"kind": "orbital_2p", "mol": 0, "atom": "C1", "angle_deg": -90.0, "color": "accent_purple"},
                     {
                         "kind": "steric_shield",
-                        "p1": {"mol": 0, "atom": "C4", "dx_bl": -0.6, "dy_bl": -1.8},
-                        "p2": {"mol": 0, "atom": "C1", "dx_bl": 0.4, "dy_bl": -1.6},
+                        "p1": {"mol": 0, "atom": "C4", "dx_bl": -0.8, "dy_bl": -3.5},
+                        "p2": {"mol": 0, "atom": "C1", "dx_bl": 0.4, "dy_bl": -3.3},
                         "curvature": 0.25,
                         "label": "concave shield",
                     },
