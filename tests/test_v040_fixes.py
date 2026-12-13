@@ -442,6 +442,19 @@ class TestV040Fixes(unittest.TestCase):
             self.assertFalse(g2_ovf["ok"])
             self.assertIn("text_overflows_page", {e["code"] for e in g2_ovf["errors"]})
 
+            # Implicit wide heteroatom labels (H2N / HO) stay cleanly inside tight_canvas bounds in both presets
+            for spk in ("thesis_clean", "presentation"):
+                for tag_h, smi_h in (("aniline", "Nc1ccccc1"), ("aminophenol", "Oc1ccc(N)cc1")):
+                    p_h = Path(tmp) / f"{tag_h}_{spk}.cdxml"
+                    res_h = draw_from_ir(
+                        ir_from_smiles(smi_h),
+                        p_h,
+                        intent={"style_pack": spk},
+                        emit_svg=True,
+                        emit_png=False,
+                    )
+                    _assert_clean_gates(self, res_h, f"{tag_h}_{spk}")
+
             # (c) NOESY curvature < 0 outside label placement
             ir_noesy = ir_from_smiles("C1CCCCC1")
             sc_n = assemble_scene(

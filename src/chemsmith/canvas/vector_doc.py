@@ -29,7 +29,12 @@ from ..layout.models import (
     ensure_builtin_colors,
     resolve_ring_double_position,
 )
-from ..layout.scene_primitives import ensure_failed_arrow_label_clearance, make_no_go_slashes, scene_bbox
+from ..layout.scene_primitives import (
+    ensure_failed_arrow_label_clearance,
+    make_no_go_slashes,
+    scene_bbox,
+    scene_heteroatom_label_bounds,
+)
 
 
 @dataclass(frozen=True)
@@ -1035,6 +1040,13 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         eff_pad = pad
 
     min_x, min_y, max_x, max_y = scene_bbox(scene, style, pad=eff_pad)
+    hb = scene_heteroatom_label_bounds(scene, style)
+    if hb is not None:
+        lbl_margin = min(eff_pad, 4.0)
+        min_x = min(min_x, hb[0] - lbl_margin)
+        min_y = min(min_y, hb[1] - lbl_margin)
+        max_x = max(max_x, hb[2] + lbl_margin)
+        max_y = max(max_y, hb[3] + lbl_margin)
     ox, oy = min_x, min_y
     doc_w = max(80.0, max_x - min_x)
     doc_h = max(60.0, max_y - min_y)

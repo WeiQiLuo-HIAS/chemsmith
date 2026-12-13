@@ -14,7 +14,11 @@ from ..layout.models import (
     ensure_builtin_colors,
     resolve_ring_double_position,
 )
-from ..layout.scene_primitives import ensure_failed_arrow_label_clearance, scene_bbox
+from ..layout.scene_primitives import (
+    ensure_failed_arrow_label_clearance,
+    scene_bbox,
+    scene_heteroatom_label_bounds,
+)
 
 
 def _hex_to_rgb01(hx: str) -> Tuple[float, float, float]:
@@ -85,6 +89,13 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
         min_x, min_y, max_x, max_y = scene_bbox(scene, style, pad=0.0)
         pad_pt = float(scene_meta.get("canvas_pad_pt", style.get("canvas_pad_pt", 14.0)))
         pad_m = max(6.0, pad_pt - 6.0)
+        hb = scene_heteroatom_label_bounds(scene, style)
+        if hb is not None:
+            lbl_margin = min(pad_m, 4.0)
+            min_x = min(min_x, hb[0] + (pad_m - lbl_margin))
+            min_y = min(min_y, hb[1] + (pad_m - lbl_margin))
+            max_x = max(max_x, hb[2] - (pad_m - lbl_margin))
+            max_y = max(max_y, hb[3] - (pad_m - lbl_margin))
         shift_x = pad_m - min_x
         shift_y = pad_m - min_y
         page_w = max(80.0, (max_x - min_x) + 2.0 * pad_m)

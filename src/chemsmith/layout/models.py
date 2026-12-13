@@ -8,7 +8,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.ir import ChemIR
 from ..core.rich_text import (
-    _heteroatom_h_on_left,
     estimate_spans_bbox,
     estimate_spans_width_height,
     parse_atom_label,
@@ -76,30 +75,15 @@ class AssembledMolecule:
         xs: List[float] = []
         ys: List[float] = []
         nbr_xs_map: Dict[str, List[float]] = {}
-        nbr_pts_map: Dict[str, List[Tuple[float, float]]] = {}
         nbr_angs_map: Dict[str, List[float]] = {}
-        bo_sum_map: Dict[str, float] = {}
         for bd in self.bonds:
             b_id, e_id = bd["b"], bd["e"]
             if b_id in self.nodes and e_id in self.nodes:
                 nb_n, ne_n = self.nodes[b_id], self.nodes[e_id]
                 nbr_xs_map.setdefault(b_id, []).append(float(ne_n["x"]))
                 nbr_xs_map.setdefault(e_id, []).append(float(nb_n["x"]))
-                nbr_pts_map.setdefault(b_id, []).append((float(ne_n["x"]), float(ne_n["y"])))
-                nbr_pts_map.setdefault(e_id, []).append((float(nb_n["x"]), float(nb_n["y"])))
                 nbr_angs_map.setdefault(b_id, []).append(math.atan2(ne_n["y"] - nb_n["y"], ne_n["x"] - nb_n["x"]))
                 nbr_angs_map.setdefault(e_id, []).append(math.atan2(nb_n["y"] - ne_n["y"], nb_n["x"] - ne_n["x"]))
-                b_kind = str(bd.get("kind", "") or "").lower()
-                b_disp = str(bd.get("display", "") or "").lower()
-                if b_kind not in ("hbond", "dative", "ionic") and b_disp != "dative":
-                    ov = float(bd.get("order", 1.0) or 1.0)
-                    bo_sum_map[b_id] = bo_sum_map.get(b_id, 0.0) + ov
-                    bo_sum_map[e_id] = bo_sum_map.get(e_id, 0.0) + ov
-        _PT_SYMS = {1: "H", 5: "B", 7: "N", 8: "O", 9: "F", 14: "Si", 15: "P", 16: "S", 17: "Cl", 35: "Br", 53: "I"}
-        _VAL_SH = {
-            1: (1,), 5: (3,), 6: (4,), 7: (3,), 8: (2,), 9: (1,),
-            14: (4,), 15: (3, 5), 16: (2, 4, 6), 17: (1,), 35: (1,), 53: (1,),
-        }
         for nid, n in self.nodes.items():
             xs.append(n["x"])
             ys.append(n["y"])
@@ -121,49 +105,6 @@ class AssembledMolecule:
                 else:
                     xs.extend([tx, tx + tw])
                 ys.extend([ty - 11.0, ty + 4.0])
-            elif not n.get("suppress_label"):
-                el_n = int(n.get("element", 6) or 0)
-                if el_n in _PT_SYMS:
-                    sym_n = _PT_SYMS[el_n]
-                    chg_n = int(n.get("charge", 0) or 0)
-                    rad_n = int(n.get("radical", 0) or 0)
-                    if n.get("num_h") is not None:
-                        nh_n = max(0, int(n["num_h"]))
-                    else:
-                        sh_n = _VAL_SH.get(el_n)
-                        bo_n = bo_sum_map.get(nid, 0.0)
-                        if el_n == 1 and chg_n > 0:
-                            nh_n = 0
-                        elif sh_n:
-                            if chg_n > 0 and el_n in (7, 8, 15, 16, 17, 35, 53):
-                                tgt_n = sh_n[0] + chg_n
-                            elif chg_n < 0:
-                                tgt_n = max(0, sh_n[0] + chg_n)
-                            else:
-                                tgt_n = sh_n[0]
-                                for cand_n in sh_n:
-                                    tgt_n = cand_n
-                                    if cand_n >= bo_n - 1e-6:
-                                        break
-                            nh_n = max(0, int(round(tgt_n - bo_n - rad_n)))
-                        else:
-                            nh_n = 0
-                    nx_f, ny_f = float(n["x"]), float(n["y"])
-                    sz_h = 14.0
-                    if nh_n > 0:
-                        h_left = _heteroatom_h_on_left(nx_f, ny_f, nbr_xs_map.get(nid, []), nbr_pts=nbr_pts_map.get(nid, []))
-                        h_txt = "H" if nh_n == 1 else f"H{nh_n}"
-                        lbl_h = f"{h_txt}{sym_n}" if h_left else f"{sym_n}{h_txt}"
-                        w_h = max(0.55, len(lbl_h)) * 0.64 * sz_h
-                        tx_h = nx_f + 0.36 * sz_h if h_left else nx_f - 0.36 * sz_h
-                        if h_left:
-                            xs.extend([tx_h - w_h, tx_h])
-                        else:
-                            xs.extend([tx_h, tx_h + w_h])
-                    else:
-                        w_h = max(0.55, len(sym_n) + (1 if chg_n else 0)) * 0.64 * sz_h
-                        xs.extend([nx_f - 0.5 * w_h, nx_f + 0.5 * w_h])
-                    ys.extend([ny_f - 0.5 * sz_h, ny_f + 0.5 * sz_h])
             rad_v = int(n.get("radical", 0) or 0)
             if rad_v >= 1 and n.get("node_type") != "Fragment":
                 n_angs = nbr_angs_map.get(nid, [])

@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..core.ir import AtomIR, BondIR, ChemIR
 from ..core.rich_text import (
+    _heteroatom_h_on_left,
     estimate_spans_bbox,
     estimate_spans_width_height,
     parse_atom_label,
@@ -133,6 +134,112 @@ def scene_bbox(scene: Any, style: Dict[str, Any], pad: float = 0.0) -> Tuple[flo
     if not xs:
         return (0.0, 0.0, 100.0, 100.0)
     return (min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
+
+
+_HETERO_PT_SYMS: Dict[int, str] = {
+    1: "H", 5: "B", 7: "N", 8: "O", 9: "F",
+    14: "Si", 15: "P", 16: "S", 17: "Cl", 35: "Br", 53: "I",
+}
+_HETERO_VAL_SHELLS: Dict[int, Tuple[int, ...]] = {
+    1: (1,), 5: (3,), 6: (4,), 7: (3,), 8: (2,), 9: (1,),
+    14: (4,), 15: (3, 5), 16: (2, 4, 6), 17: (1,), 35: (1,), 53: (1,),
+}
+
+
+def scene_heteroatom_label_bounds(
+    scene: Any,
+    style: Dict[str, Any],
+) -> Optional[Tuple[float, float, float, float]]:
+    """Compute tight world-space bounds of implicit heteroatom text labels (HO, H2N, OH, etc.) at style label_size."""
+    label_size = float(style.get("label_size", 14.0))
+    xs: List[float] = []
+    ys: List[float] = []
+
+    def _collect_mol(mol: Any) -> None:
+        nodes = getattr(mol, "nodes", None) or {}
+        if not nodes:
+            return
+        nbr_xs: Dict[Any, List[float]] = {}
+        nbr_pts: Dict[Any, List[Tuple[float, float]]] = {}
+        bo_sum: Dict[Any, float] = {}
+        deg_map: Dict[Any, int] = {}
+        for bd in getattr(mol, "bonds", ()):
+            u, v = bd["b"], bd["e"]
+            if u in nodes and v in nodes:
+                nu, nv = nodes[u], nodes[v]
+                nbr_xs.setdefault(u, []).append(float(nv["x"]))
+                nbr_xs.setdefault(v, []).append(float(nu["x"]))
+                nbr_pts.setdefault(u, []).append((float(nv["x"]), float(nv["y"])))
+                nbr_pts.setdefault(v, []).append((float(nu["x"]), float(nu["y"])))
+                deg_map[u] = deg_map.get(u, 0) + 1
+                deg_map[v] = deg_map.get(v, 0) + 1
+                bk = str(bd.get("kind", "") or "").lower()
+                bdsp = str(bd.get("display", "") or "").lower()
+                if bk not in ("hbond", "dative", "ionic") and bdsp != "dative":
+                    ov = float(bd.get("order", 1.0) or 1.0)
+                    bo_sum[u] = bo_sum.get(u, 0.0) + ov
+                    bo_sum[v] = bo_sum.get(v, 0.0) + ov
+        for nid, n in nodes.items():
+            if n.get("fragment_data") or n.get("custom_text") or n.get("explicit_label") or n.get("suppress_label"):
+                continue
+            el = int(n.get("element", 6) or 0)
+            sym = _HETERO_PT_SYMS.get(el)
+            if not sym:
+                continue
+            chg = int(n.get("charge", 0) or 0)
+            rad = int(n.get("radical", 0) or 0)
+            if n.get("num_h") is not None:
+                nh = max(0, int(n["num_h"]))
+            else:
+                sh = _HETERO_VAL_SHELLS.get(el)
+                bo = bo_sum.get(nid, 0.0)
+                if el == 1 and chg > 0:
+                    nh = 0
+                elif sh:
+                    if chg > 0 and el in (7, 8, 15, 16, 17, 35, 53):
+                        tgt = sh[0] + chg
+                    elif chg < 0:
+                        tgt = max(0, sh[0] + chg)
+                    else:
+                        tgt = sh[0]
+                        for cand in sh:
+                            tgt = cand
+                            if cand >= bo - 1e-6:
+                                break
+                    nh = max(0, int(round(tgt - bo - rad)))
+                else:
+                    nh = 0
+            nx, ny = float(n["x"]), float(n["y"])
+            if nh > 0:
+                h_left = _heteroatom_h_on_left(nx, ny, nbr_xs.get(nid, []), nbr_pts=nbr_pts.get(nid, []))
+                if el in (8, 16) and deg_map.get(nid, 0) == 1 and bo_sum.get(nid, 1.0) <= 1.1 and chg == 0:
+                    if h_left:
+                        xs.extend([nx - 1.15 * label_size, nx + 0.42 * label_size])
+                    else:
+                        xs.extend([nx - 0.42 * label_size, nx + 1.15 * label_size])
+                    ys.extend([ny - 0.37 * label_size, ny + 0.49 * label_size])
+                else:
+                    h_txt = "H" if nh == 1 else f"H{nh}"
+                    lbl = f"{h_txt}{sym}" if h_left else f"{sym}{h_txt}"
+                    w_h = max(0.55, len(lbl)) * 0.64 * label_size
+                    tx_h = nx + 0.36 * label_size if h_left else nx - 0.36 * label_size
+                    if h_left:
+                        xs.extend([tx_h - w_h, tx_h])
+                    else:
+                        xs.extend([tx_h, tx_h + w_h])
+                    ys.extend([ny - 0.50 * label_size, ny + 0.50 * label_size])
+            else:
+                w_h = max(0.55, len(sym) + (1 if chg else 0)) * 0.64 * (0.9 * label_size)
+                xs.extend([nx - 0.5 * w_h, nx + 0.5 * w_h])
+                ys.extend([ny - 0.45 * label_size, ny + 0.45 * label_size])
+        for ch in getattr(mol, "affiliated_assemblies", ()):
+            _collect_mol(ch)
+
+    for m in getattr(scene, "molecules", ()):
+        _collect_mol(m)
+    if not xs:
+        return None
+    return (min(xs), min(ys), max(xs), max(ys))
 
 
 def _estimate_rich_width_cjk_aware(spans: List[Dict[str, Any]], default_size: float = 14.0) -> float:
@@ -3246,19 +3353,27 @@ def layout_catalytic_cycle(
         if allow_ellipse and (r_circ >= 85.0 or bool(scene_spec.get("elliptical", False))):
             best_area = r_circ * r_circ
             best_pair: Optional[Tuple[float, float]] = None
-            # Enforce near-circular aspect ratio >= 0.85 to avoid stretched pancake cycles
+            # Enforce near-circular aspect ratio >= 0.85 (on both ellipse radii and placed node centers)
+            force_ell = bool(scene_spec.get("elliptical", False))
             for aspect in (0.85, 0.88, 0.92, 0.96, 1.04, 1.10, 1.16):
                 rx_e = _solve_min_rx(aspect, r_circ * 1.15)
                 ry_e = rx_e * aspect
                 if min(rx_e, ry_e) / max(rx_e, ry_e, 1e-6) < 0.85 - 1e-9:
                     continue
+                if not force_ell:
+                    cand_ctrs, _ = _compute_node_placements(rx_e, ry_e)
+                    c_xs = [pt[0] for pt in cand_ctrs]
+                    c_ys = [pt[1] for pt in cand_ctrs]
+                    sp_x = max(c_xs) - min(c_xs)
+                    sp_y = max(c_ys) - min(c_ys)
+                    if sp_x > 1e-3 and sp_y > 1e-3 and (min(sp_x, sp_y) / max(sp_x, sp_y)) < 0.85 - 1e-9:
+                        continue
                 area_e = rx_e * ry_e
                 if area_e < best_area:
                     best_area = area_e
                     best_pair = (rx_e, ry_e)
             if best_pair is not None:
                 rx_e, ry_e = best_pair
-                force_ell = bool(scene_spec.get("elliptical", False))
                 if force_ell or ((abs(rx_e - ry_e) >= 10.0) and (rx_e * ry_e) <= 0.92 * (r_circ * r_circ)):
                     rx, ry = rx_e, ry_e
         if min(rx, ry) / max(rx, ry, 1e-6) < 0.85:
