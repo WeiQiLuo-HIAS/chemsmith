@@ -1774,6 +1774,218 @@ def apply_annotations(
         elif kind == "markush_pg":
             continue
 
+        elif kind in ("text", "line", "box", "arrow"):
+            def _resolve_bl_pt(pt_ref: Any) -> Optional[Tuple[float, float]]:
+                if pt_ref is None:
+                    return None
+                if isinstance(pt_ref, (list, tuple)) and len(pt_ref) >= 2:
+                    return (float(pt_ref[0]) * bond_len, float(pt_ref[1]) * bond_len)
+                if isinstance(pt_ref, dict):
+                    return _resolve_anchor_point(pt_ref, asms, bond_len)
+                if isinstance(pt_ref, int) and not isinstance(pt_ref, bool) and 0 <= pt_ref < len(asms):
+                    mb_p = _mol_visual_bbox(asms[pt_ref], 0.0, label_size)
+                    return (0.5 * (mb_p[0] + mb_p[2]), 0.5 * (mb_p[1] + mb_p[3]))
+                if isinstance(pt_ref, str) and asms:
+                    aid_p = _find_atom_id(asms[0], pt_ref)
+                    if aid_p and aid_p in asms[0].nodes:
+                        nd_p = asms[0].nodes[aid_p]
+                        return (float(nd_p["x"]), float(nd_p["y"]))
+                return None
+
+            if kind == "text":
+                txt_v = str(ann.get("text") or "")
+                if not txt_v:
+                    continue
+                if ann.get("target") is not None:
+                    base_pt = _resolve_bl_pt(ann["target"]) or (0.0, 0.0)
+                    off_raw = ann.get("offset_bl")
+                    if isinstance(off_raw, (list, tuple)) and len(off_raw) >= 2:
+                        dx_t, dy_t = float(off_raw[0]) * bond_len, float(off_raw[1]) * bond_len
+                    else:
+                        dx_t = float(ann.get("dx_bl", 0.0)) * bond_len
+                        dy_t = float(ann.get("dy_bl", 0.0)) * bond_len
+                    tx_g, ty_g = base_pt[0] + dx_t, base_pt[1] + dy_t
+                elif isinstance(ann.get("pos_bl"), (list, tuple)) and len(ann["pos_bl"]) >= 2:
+                    tx_g = float(ann["pos_bl"][0]) * bond_len
+                    ty_g = float(ann["pos_bl"][1]) * bond_len
+                else:
+                    tx_g = float(ann.get("x_bl", 0.0)) * bond_len
+                    ty_g = float(ann.get("y_bl", 0.0)) * bond_len
+                sz_t = float(ann.get("size", label_size))
+                if ann.get("face") is not None:
+                    face_t = int(ann["face"])
+                else:
+                    face_t = (1 if ann.get("bold") else 0) | (2 if ann.get("italic") else 0)
+                al_raw = str(ann.get("align", ann.get("justification", "center")) or "center").strip().lower()
+                just_t = {"left": "Left", "right": "Right", "center": "Center"}.get(al_raw, "Center")
+                col_t = _resolve_col(ann.get("color", "fg"), style, default=3)
+                scene.captions.append({
+                    "text": txt_v,
+                    "x": tx_g,
+                    "y": ty_g,
+                    "justification": just_t,
+                    "color_idx": col_t,
+                    "face": face_t,
+                    "size": sz_t,
+                })
+
+            elif kind == "line":
+                p1_src = ann.get("from_bl") if ann.get("from_bl") is not None else (
+                    ann.get("p1_bl") if ann.get("p1_bl") is not None else ann.get("from", ann.get("p1"))
+                )
+                p2_src = ann.get("to_bl") if ann.get("to_bl") is not None else (
+                    ann.get("p2_bl") if ann.get("p2_bl") is not None else ann.get("to", ann.get("p2"))
+                )
+                p1_l = _resolve_bl_pt(p1_src)
+                p2_l = _resolve_bl_pt(p2_src)
+                if p1_l is None or p2_l is None:
+                    continue
+                col_l = _resolve_col(ann.get("color", "fg"), style, default=3)
+                lw_l = float(ann.get("width", ann.get("line_width", 1.4)))
+                scene.dividers.append({
+                    "p1": p1_l,
+                    "p2": p2_l,
+                    "color_idx": col_l,
+                    "line_width": lw_l,
+                    "line_type": "Dashed" if bool(ann.get("dashed", False)) else "",
+                })
+
+            elif kind == "box":
+                if ann.get("target") is not None:
+                    pad_b = float(ann.get("pad_bl", 0.45)) * bond_len
+                    tgt_b = ann["target"]
+                    if isinstance(tgt_b, int) and not isinstance(tgt_b, bool) and 0 <= tgt_b < len(asms):
+                        bx0, by0, bx1, by1 = _mol_visual_bbox(asms[tgt_b], pad_b, label_size)
+                    elif isinstance(tgt_b, (list, tuple)) and tgt_b and all(
+                        isinstance(i, int) and not isinstance(i, bool) for i in tgt_b
+                    ):
+                        bbs_b = [_mol_visual_bbox(asms[i], pad_b, label_size) for i in tgt_b if 0 <= i < len(asms)]
+                        if not bbs_b:
+                            continue
+                        bx0 = min(b[0] for b in bbs_b)
+                        by0 = min(b[1] for b in bbs_b)
+                        bx1 = max(b[2] for b in bbs_b)
+                        by1 = max(b[3] for b in bbs_b)
+                    elif isinstance(tgt_b, dict) and tgt_b.get("mol") is not None and 0 <= int(tgt_b["mol"]) < len(asms):
+                        bx0, by0, bx1, by1 = _mol_visual_bbox(asms[int(tgt_b["mol"])], pad_b, label_size)
+                    else:
+                        continue
+                else:
+                    w_b = float(ann.get("width_bl", 2.0)) * bond_len
+                    h_b = float(ann.get("height_bl", 1.5)) * bond_len
+                    x_b = float(ann.get("x_bl", 0.0)) * bond_len
+                    y_b = float(ann.get("y_bl", 0.0)) * bond_len
+                    if str(ann.get("anchor", "top_left") or "top_left").strip().lower() == "center":
+                        bx0, by0, bx1, by1 = x_b - 0.5 * w_b, y_b - 0.5 * h_b, x_b + 0.5 * w_b, y_b + 0.5 * h_b
+                    else:
+                        bx0, by0, bx1, by1 = x_b, y_b, x_b + w_b, y_b + h_b
+
+                rnd_raw = ann.get("rounded", False)
+                crad_b = (
+                    int(rnd_raw)
+                    if (isinstance(rnd_raw, (int, float)) and not isinstance(rnd_raw, bool) and float(rnd_raw) > 1.0)
+                    else (450 if rnd_raw else 0)
+                )
+                is_dash_b = bool(ann.get("dashed", False))
+                lw_b = float(ann.get("width", ann.get("line_width", 1.2)))
+                col_b = _resolve_col(ann.get("color", "fg"), style, default=3)
+                if ann.get("fill"):
+                    fill_col_b = _resolve_col(ann["fill"], style, default=21)
+                    scene.frames.append({
+                        "kind": "rect",
+                        "x0": bx0,
+                        "y0": by0,
+                        "x1": bx1,
+                        "y1": by1,
+                        "color_idx": fill_col_b,
+                        "line_width": 0.0,
+                        "fill_solid": True,
+                        "z_layer": -5,
+                        "rect_type": "RoundEdge Filled" if crad_b else "Filled",
+                        "corner_radius": crad_b,
+                    })
+                if lw_b > 0.0:
+                    rt_b: List[str] = []
+                    if crad_b:
+                        rt_b.append("RoundEdge")
+                    if is_dash_b:
+                        rt_b.append("Dashed")
+                    scene.frames.append({
+                        "kind": "rect",
+                        "x0": bx0,
+                        "y0": by0,
+                        "x1": bx1,
+                        "y1": by1,
+                        "color_idx": col_b,
+                        "line_width": lw_b,
+                        "fill_solid": False,
+                        "z_layer": 0,
+                        "rect_type": " ".join(rt_b),
+                        "corner_radius": crad_b,
+                    })
+
+            elif kind == "arrow":
+                p0_src = ann.get("from_bl") if ann.get("from_bl") is not None else (
+                    ann.get("p1_bl") if ann.get("p1_bl") is not None else ann.get("from", ann.get("p1"))
+                )
+                p1_src = ann.get("to_bl") if ann.get("to_bl") is not None else (
+                    ann.get("p2_bl") if ann.get("p2_bl") is not None else ann.get("to", ann.get("p2"))
+                )
+                p0_a = _resolve_bl_pt(p0_src)
+                p1_a = _resolve_bl_pt(p1_src)
+                if p0_a is None or p1_a is None:
+                    continue
+                col_a = _resolve_col(ann.get("color", "fg"), style, default=3)
+                lw_a = float(ann.get("width", ann.get("line_width", 1.5)))
+                is_dash_a = bool(ann.get("dashed", False))
+                is_dbl_a = bool(ann.get("double_headed", False))
+                curv_a = float(ann.get("curvature", 0.0) or 0.0)
+                if abs(curv_a) > 1e-3:
+                    arr_g, apex_a, out_dir_a = build_curved_arrow_spec(
+                        p0_a,
+                        p1_a,
+                        curvature=curv_a,
+                        color_idx=col_a,
+                        double_headed=is_dbl_a,
+                        head_type=str(ann.get("head_type", "Full")),
+                        line_type="Dashed" if is_dash_a else "",
+                        line_width=lw_a,
+                        head_size=int(ann.get("head_size", 900)),
+                    )
+                else:
+                    arr_g = {
+                        "tail": p0_a,
+                        "head": p1_a,
+                        "color_idx": col_a,
+                        "head_type": str(ann.get("head_type", "Full")),
+                        "tail_type": str(ann.get("tail_type", "Full" if is_dbl_a else "")),
+                        "line_type": "Dashed" if is_dash_a else "",
+                        "line_width": lw_a,
+                        "head_size": int(ann.get("head_size", 900)),
+                    }
+                    apex_a = (0.5 * (p0_a[0] + p1_a[0]), 0.5 * (p0_a[1] + p1_a[1]))
+                    dx_a, dy_a = p1_a[0] - p0_a[0], p1_a[1] - p0_a[1]
+                    out_dir_a = (0.0, -1.0) if abs(dx_a) >= abs(dy_a) else (1.0, 0.0)
+                scene.arrows.append(arr_g)
+                if ann.get("label"):
+                    lbl_sz_a = float(ann.get("label_size", max(11.0, label_size - 1.0)))
+                    off_a = float(ann.get("label_offset_bl", 0.42)) * bond_len
+                    just_a = "Left" if out_dir_a[0] > 0.45 else ("Right" if out_dir_a[0] < -0.45 else "Center")
+                    if out_dir_a[1] > 0.25:
+                        y_adj_a = 0.72 * lbl_sz_a
+                    elif out_dir_a[1] < -0.25:
+                        y_adj_a = -0.15 * lbl_sz_a
+                    else:
+                        y_adj_a = 0.34 * lbl_sz_a
+                    scene.captions.append({
+                        "text": str(ann["label"]),
+                        "x": apex_a[0] + out_dir_a[0] * off_a + float(ann.get("label_dx_bl", 0.0)) * bond_len,
+                        "y": apex_a[1] + out_dir_a[1] * off_a + float(ann.get("label_dy_bl", 0.0)) * bond_len + y_adj_a,
+                        "justification": ann.get("label_just", just_a),
+                        "color_idx": col_a,
+                        "size": lbl_sz_a,
+                    })
+
 
 def _resolve_col_align(col_align: Any, headers: List[str], n_cols: int) -> List[str]:
     out = ["Center"] * n_cols
@@ -5065,13 +5277,51 @@ def apply_substituent_spheres(
         return False
 
     def _match_target(sp_spec: Dict[str, Any]) -> Optional[str]:
-        # 1. Explicit atom ID / role
-        explicit_aid = sp_spec.get("atom_id") or sp_spec.get("atom")
+        # 1. Explicit atom ID / role / target / attach_atom / site / position
+        explicit_aid = (
+            sp_spec.get("atom_id")
+            or sp_spec.get("atom")
+            or sp_spec.get("attach_atom_id")
+            or sp_spec.get("attach_atom")
+            or sp_spec.get("target")
+        )
         if explicit_aid is not None and str(explicit_aid).strip():
             found_id = _find_atom_id(mol, str(explicit_aid).strip())
             if found_id and found_id in mol.nodes and found_id not in used_nodes:
                 return found_id
             return None
+
+        site_ref = sp_spec.get("site") or sp_spec.get("position") or sp_spec.get("role")
+        if site_ref is not None and str(site_ref).strip():
+            site_id = _find_atom_id(mol, str(site_ref).strip())
+            if site_id and site_id in mol.nodes:
+                if len(adj.get(site_id, ())) <= 1 and site_id not in used_nodes:
+                    return site_id
+                # Walk short exocyclic branch from site_id to find terminal wildcard/heteroatom leaf
+                q_s = [nb for nb in adj.get(site_id, ()) if nb != site_id]
+                seen_s = {site_id}
+                wild_hits: List[str] = []
+                term_hits: List[str] = []
+                while q_s:
+                    cur_s = q_s.pop(0)
+                    if cur_s in seen_s or cur_s in used_nodes:
+                        continue
+                    seen_s.add(cur_s)
+                    if len(adj.get(cur_s, ())) <= 1:
+                        if _is_wildcard_node(cur_s, mol.nodes[cur_s]):
+                            wild_hits.append(cur_s)
+                        else:
+                            term_hits.append(cur_s)
+                    elif len(adj.get(cur_s, ())) == 2:
+                        for nb2 in adj.get(cur_s, ()):
+                            if nb2 not in seen_s:
+                                q_s.append(nb2)
+                if wild_hits:
+                    return wild_hits[0]
+                if term_hits:
+                    return term_hits[0]
+                if site_id not in used_nodes:
+                    return site_id
 
         # 2. Explicit 0-based atom/node index
         nidx = sp_spec.get("node_idx", sp_spec.get("node_index"))
@@ -5196,8 +5446,14 @@ def apply_substituent_spheres(
             if sp_spec.get("label_size") is not None
             else round(0.554 * bond_len, 1)
         )
-        orb_type = str(sp_spec.get("orbital_type", "sShaded") or "sShaded")
-        sp_style = str(sp_spec.get("sphere_style", "sShaded") or "sShaded")
+        raw_style = sp_spec.get("style", sp_spec.get("sphere_style"))
+        raw_style_low = str(raw_style or "").strip().lower()
+        if raw_style_low == "oval":
+            sp_style = "oval"
+            orb_type = str(sp_spec.get("orbital_type") or "")
+        else:
+            orb_type = str(sp_spec.get("orbital_type", "sShaded") or "sShaded")
+            sp_style = str(raw_style or "sShaded")
 
         mol.spheres.append(
             SphereGraphic(

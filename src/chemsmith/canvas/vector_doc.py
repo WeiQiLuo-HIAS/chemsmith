@@ -607,28 +607,33 @@ def _estimate_vtext_glyph_box(
     label_size: float,
 ) -> Optional[Tuple[float, float, float, float]]:
     """Estimate tight screen-space glyph ink bbox (gx0, gy0, gx1, gy1) of an atom/superatom label."""
-    if not lines or not lines[0]:
+    if not lines or not any(lines):
         return None
-    line0 = lines[0]
     w_tot = 0.0
     max_sz = 0.0
-    for r in line0:
-        sz = float(r.size or label_size)
-        max_sz = max(max_sz, sz)
-        eff_sz = sz * (0.72 if r.script in ("sub", "super") else 1.0)
-        for ch in str(r.text or ""):
-            if ch in "OQGDMW":
-                w_tot += 0.78 * eff_sz
-            elif ch in "NHCBKRUAX":
-                w_tot += 0.72 * eff_sz
-            elif ch in "SPEFTVYZ":
-                w_tot += 0.66 * eff_sz
-            elif ch in "Ilij1'.,|:; ":
-                w_tot += 0.32 * eff_sz
-            elif ch.isupper():
-                w_tot += 0.68 * eff_sz
-            else:
-                w_tot += 0.54 * eff_sz
+    for ln in lines:
+        w_ln = 0.0
+        for r in ln:
+            sz = float(r.size or label_size)
+            max_sz = max(max_sz, sz)
+            eff_sz = sz * (0.72 if r.script in ("sub", "super") else 1.0)
+            for ch in str(r.text or ""):
+                if ch in "OQGDMW":
+                    w_ln += 0.78 * eff_sz
+                elif ch in "NHCBKRUAX":
+                    w_ln += 0.72 * eff_sz
+                elif ch in "SPEFTVYZ":
+                    w_ln += 0.66 * eff_sz
+                elif ch in "()[]{}":
+                    w_ln += 0.42 * eff_sz
+                elif ch in "Ilij1'.,|:; ":
+                    w_ln += 0.32 * eff_sz
+                elif ch.isupper():
+                    w_ln += 0.68 * eff_sz
+                else:
+                    w_ln += 0.54 * eff_sz
+        if w_ln > w_tot:
+            w_tot = w_ln
     if w_tot <= 0.1:
         return None
     if max_sz <= 0.1:
@@ -640,8 +645,19 @@ def _estimate_vtext_glyph_box(
         gx0, gx1 = tx - 0.5 * w_tot, tx + 0.5 * w_tot
     else:
         gx0, gx1 = tx, tx + w_tot
-    gy0 = ty - 0.73 * max_sz
-    gy1 = ty + 0.02 * max_sz
+    first_ln = next((ln for ln in lines if ln), ())
+    last_ln = next((ln for ln in reversed(lines) if ln), ())
+    has_asc = any(
+        r.script == "super" or any(ch in "()[]{}" for ch in str(r.text or ""))
+        for r in first_ln
+    )
+    has_desc = any(
+        r.script == "sub" or any(ch in "()[]{}gjpqy," for ch in str(r.text or ""))
+        for r in last_ln
+    )
+    gy0 = ty - (0.78 if has_asc else 0.73) * max_sz
+    last_base = ty + max(0, len(lines) - 1) * 1.24 * max_sz
+    gy1 = last_base + (0.20 if has_desc else 0.04) * max_sz
     return (gx0, gy0, gx1, gy1)
 
 
@@ -659,7 +675,7 @@ def _trim_seg(
     end_box: Optional[Tuple[float, float, float, float]] = None,
     line_width: float = 1.59,
 ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
-    """Trim bond endpoints directionally away from labeled atom centers so bonds never overlap letters."""
+    """Trim bond endpoints directionally away from labeled atom glyph boxes so bonds never pierce letters."""
     if not trim_start and not trim_end:
         return p1, p2
     x1, y1 = p1
@@ -669,59 +685,51 @@ def _trim_seg(
     if L < 1e-4:
         return p1, p2
     ux, uy = dx / L, dy / L
-    if is_wavy:
-        # Target crisp 1.5-2.5 pt visual ink-to-ink gap from the heteroatom/superatom glyph edge
-        pad = max(2.1, 1.75 + 0.5 * float(line_width))
-        max_trim = 0.44 * L
+    # Target crisp ~2.0 pt visual ink-to-ink clearance from glyph bbox edge to stroke cap
+    pad = max(2.1, 1.85 + 0.5 * float(line_width)) if is_wavy else max(2.0, 2.0 + 0.5 * float(line_width))
+    max_trim = 0.45 * L
 
-        def _ray_exit_box(
-            ax: float,
-            ay: float,
-            rx: float,
-            ry: float,
-            box: Optional[Tuple[float, float, float, float]],
-            h_dir: int,
-        ) -> float:
-            if box is not None:
-                bx0, by0, bx1, by1 = box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad
-                ts: List[float] = []
-                if rx > 1e-5:
-                    ts.append((bx1 - ax) / rx)
-                elif rx < -1e-5:
-                    ts.append((bx0 - ax) / rx)
-                if ry > 1e-5:
-                    ts.append((by1 - ay) / ry)
-                elif ry < -1e-5:
-                    ts.append((by0 - ay) / ry)
-                pos_ts = [t for t in ts if t > 0.0]
-                if pos_ts:
-                    return min(min(pos_ts), max_trim)
-            hx = 1.05 * label_size if (h_dir != 0 and rx * h_dir > 0.15) else (0.40 * label_size + pad)
-            hy_w = 0.39 * label_size + pad
-            return min(hx / max(abs(rx), 1e-4), hy_w / max(abs(ry), 1e-4), max_trim)
+    def _ray_exit_box(
+        ax: float,
+        ay: float,
+        rx: float,
+        ry: float,
+        box: Optional[Tuple[float, float, float, float]],
+        h_dir: int,
+    ) -> float:
+        if box is not None:
+            bx0, by0, bx1, by1 = box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad
+            if abs(rx) > 1e-6:
+                tx1 = (bx0 - ax) / rx
+                tx2 = (bx1 - ax) / rx
+                tx_min, tx_max = (tx1, tx2) if tx1 <= tx2 else (tx2, tx1)
+            else:
+                tx_min, tx_max = (-1e9, 1e9) if bx0 <= ax <= bx1 else (1e9, -1e9)
+            if abs(ry) > 1e-6:
+                ty1 = (by0 - ay) / ry
+                ty2 = (by1 - ay) / ry
+                ty_min, ty_max = (ty1, ty2) if ty1 <= ty2 else (ty2, ty1)
+            else:
+                ty_min, ty_max = (-1e9, 1e9) if by0 <= ay <= by1 else (1e9, -1e9)
+            t_enter = max(tx_min, ty_min)
+            t_exit = min(tx_max, ty_max)
+            if t_exit > 0.0 and t_enter <= t_exit and t_enter < max_trim:
+                return min(t_exit, max_trim)
+            return 0.0
+        hx = 1.05 * label_size if (h_dir != 0 and rx * h_dir > 0.15) else (0.40 * label_size + pad)
+        hy_b = 0.39 * label_size + pad
+        return min(hx / max(abs(rx), 1e-4), hy_b / max(abs(ry), 1e-4), max_trim)
 
-        if trim_start:
-            ds = _ray_exit_box(x1, y1, ux, uy, start_box, start_h_dir)
-            x1 += ux * ds
-            y1 += uy * ds
-        if trim_end:
-            de = _ray_exit_box(x2, y2, -ux, -uy, end_box, end_h_dir)
-            x2 -= ux * de
-            y2 -= uy * de
-        return (x1, y1), (x2, y2)
-
-    base_hx = 0.44 * label_size
-    hy = 0.48 * label_size
-    if trim_start:
-        hx_s = 1.05 * label_size if (start_h_dir != 0 and ux * start_h_dir > 0.15) else base_hx
-        cap_s = 0.48 * L if hx_s > base_hx else 0.36 * L
-        ds = min(hx_s / max(abs(ux), 1e-4), hy / max(abs(uy), 1e-4), cap_s)
+    ds = _ray_exit_box(x1, y1, ux, uy, start_box, start_h_dir) if trim_start else 0.0
+    de = _ray_exit_box(x2, y2, -ux, -uy, end_box, end_h_dir) if trim_end else 0.0
+    if ds + de > 0.86 * L and (ds + de) > 1e-6:
+        scale_t = (0.86 * L) / (ds + de)
+        ds *= scale_t
+        de *= scale_t
+    if ds > 0.0:
         x1 += ux * ds
         y1 += uy * ds
-    if trim_end:
-        hx_e = 1.05 * label_size if (end_h_dir != 0 and (-ux) * end_h_dir > 0.15) else base_hx
-        cap_e = 0.48 * L if hx_e > base_hx else 0.36 * L
-        de = min(hx_e / max(abs(ux), 1e-4), hy / max(abs(uy), 1e-4), cap_e)
+    if de > 0.0:
         x2 -= ux * de
         y2 -= uy * de
     return (x1, y1), (x2, y2)
@@ -941,6 +949,7 @@ def _compute_double_side_hint(
     adj_map: Dict[str, List[str]],
     get_sxy: Any,
     bond_orders: Optional[Dict[Tuple[str, str], float]] = None,
+    elements: Optional[Dict[str, int]] = None,
 ) -> float:
     """Resolve inner/offset side (+1/-1 along n=(-uy, ux)) or centered (0) for a double or aromatic bond.
 
@@ -977,16 +986,63 @@ def _compute_double_side_hint(
 
     deg_b = len(adj_map.get(b_id, []))
     deg_e = len(adj_map.get(e_id, []))
-    # Open sp2 vertex (e.g. CH=N2, CH=CH2, CH=O): one end deg==2, other end deg<=1 -> offset cleanly to join vertex!
-    is_open_sp2 = (len(other_pts) == 1) and ((deg_b == 2 and deg_e <= 1) or (deg_e == 2 and deg_b <= 1))
-    if not is_open_sp2 and (deg_b <= 1 or deg_e <= 1):
-        return 0.0
-    if not other_pts:
-        return 0.0
     dx_l, dy_l = p2[0] - p1[0], p2[1] - p1[1]
     ll = math.hypot(dx_l, dy_l) or 1.0
     nx_l, ny_l = -dy_l / ll, dx_l / ll
     mx_l, my_l = 0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])
+
+    # Open sp2 vertex (e.g. CH=N2, CH=CH2, CH=O): one end deg==2, other end deg<=1 -> offset cleanly!
+    is_open_sp2 = (len(other_pts) == 1) and ((deg_b == 2 and deg_e <= 1) or (deg_e == 2 and deg_b <= 1))
+    is_term_cc_branched = (
+        elements is not None
+        and elements.get(b_id) == 6
+        and elements.get(e_id) == 6
+        and ((deg_b == 3 and deg_e == 1) or (deg_e == 3 and deg_b == 1))
+    )
+
+    if is_open_sp2 or is_term_cc_branched:
+        # Folded pseudo-ring terminal C=C (e.g., n-pentenyl forming a 5-7 atom pseudo-ring):
+        # inspect local 2-4 hop neighbor centroid to bias the parallel double-bond stroke toward
+        # the concave interior of the chain bend when 2-4 hop atoms clearly lie on one side.
+        if deg_b > deg_e:
+            int_id, term_id, p_int, p_term = b_id, e_id, p1, p2
+        else:
+            int_id, term_id, p_int, p_term = e_id, b_id, p2, p1
+        u_it = ((p_term[0] - p_int[0]) / ll, (p_term[1] - p_int[1]) / ll)
+        dists_hop: Dict[str, int] = {int_id: 0}
+        q_hop: List[str] = [int_id]
+        while q_hop:
+            cur_h = q_hop.pop(0)
+            cd_h = dists_hop[cur_h]
+            if cd_h >= 4:
+                continue
+            for nb_h in adj_map.get(cur_h, []):
+                if nb_h == term_id or nb_h in dists_hop:
+                    continue
+                dists_hop[nb_h] = cd_h + 1
+                q_hop.append(nb_h)
+        hop24_pts = [get_sxy(nid_h) for nid_h, d_h in dists_hop.items() if 2 <= d_h <= 4]
+        if len(hop24_pts) >= 2:
+            d24 = [(pt[0] - mx_l) * nx_l + (pt[1] - my_l) * ny_l for pt in hop24_pts]
+            mean_d24 = sum(d24) / len(d24)
+            same_side_cnt = sum(1 for v in d24 if (v > 0.12 * ll if mean_d24 > 0.0 else v < -0.12 * ll))
+            same_side_frac = same_side_cnt / len(d24)
+            if is_open_sp2:
+                if abs(mean_d24) >= 0.45 * ll and same_side_frac >= 0.75:
+                    return 1.0 if mean_d24 >= 0.0 else -1.0
+            else:
+                has_fwd_fold = any(
+                    (pt[0] - p_int[0]) * u_it[0] + (pt[1] - p_int[1]) * u_it[1] > 0.25 * ll
+                    for pt in hop24_pts
+                )
+                if abs(mean_d24) >= 0.60 * ll and same_side_frac >= 0.75 and has_fwd_fold:
+                    return 1.0 if mean_d24 >= 0.0 else -1.0
+                return 0.0
+
+    if not is_open_sp2 and (deg_b <= 1 or deg_e <= 1):
+        return 0.0
+    if not other_pts:
+        return 0.0
     score_side = sum((op[0] - mx_l) * nx_l + (op[1] - my_l) * ny_l for op in other_pts)
     return 1.0 if score_side >= 0.0 else -1.0
 
@@ -1476,6 +1532,16 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                             tx = float(nd["x"]) + 0.36 * label_size
                             if disp_lbl == shown_raw:
                                 disp_lbl = _flip_superatom_for_left(shown_raw)
+                        elif (
+                            len_g > 1e-4
+                            and abs(dx_g) <= 0.25 * len_g
+                            and shown_raw.strip().startswith("(")
+                            and shown_raw.strip().endswith(")")
+                        ):
+                            disp_lbl = shown_raw.strip()
+                            just = "Center"
+                            tx = float(nd["x"])
+                            ty = float(nd["y"]) + 0.35 * label_size
                 spans = parse_atom_label(
                     disp_lbl,
                     default_color_idx=int(nd.get("color_idx", 3)),
@@ -1532,7 +1598,15 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                     dist_sp = math.hypot(dx_sp, dy_sp) or 1.0
                     ux_sp, uy_sp = dx_sp / dist_sp, dy_sp / dist_sp
                     p_end_sp = (sx(sp.cx - ux_sp * sp.radius), sy(sp.cy - uy_sp * sp.radius))
-                p_start, p_end_sp = _trim_seg(p_start, p_end_sp, sp.attach_atom_id in labeled_nodes, False, label_size)
+                p_start, p_end_sp = _trim_seg(
+                    p_start,
+                    p_end_sp,
+                    sp.attach_atom_id in labeled_nodes,
+                    False,
+                    label_size,
+                    start_box=label_boxes.get(sp.attach_atom_id),
+                    line_width=line_width,
+                )
                 lcol = _resolve_color_hex(sp.link_color_idx if sp.link_color_idx is not None else 3, ctable)
                 lw_sp = bold_width if sp.display_link == "Bold" else line_width
                 items.append(VLine(p_start[0], p_start[1], p_end_sp[0], p_end_sp[1], stroke=lcol, width=lw_sp, z=24.0))
@@ -1581,6 +1655,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
             z_b = 20.0 + float(bd.get("z_boost", 0)) * 2.5 + rank_b * 0.01
 
             # Determine double-bond inner side (explicit DoublePosition, ring interior, or open sp2 vertex)
+            mol_elems = {k_e: int(v_e.get("element", 6)) for k_e, v_e in mol.nodes.items()}
             dbl_hint = _compute_double_side_hint(
                 ord_v,
                 str(bd.get("double_position") or ""),
@@ -1591,6 +1666,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 adj,
                 lambda xid: (sx(mol.nodes[xid]["x"]), sy(mol.nodes[xid]["y"])),
                 bond_orders=bond_orders_m,
+                elements=mol_elems,
             )
 
             disp_low = disp.strip().lower()
@@ -2167,9 +2243,9 @@ def _render_cdxml_page_into(
         fallback_col: int = 3,
         *,
         expand_formula_flag: bool = True,
+        fallback_xy: Optional[Tuple[float, float]] = None,
+        fallback_just: Optional[str] = None,
     ) -> Tuple[Tuple[Tuple[VTextRun, ...], ...], str, float, float]:
-        tx, ty = _parse_xy_str(t_el.attrib.get("p"))
-        just = t_el.attrib.get("Justification", t_el.attrib.get("LabelJustification", "Left")).lower()
         lines: List[List[VTextRun]] = [[]]
         for s_el in t_el.findall(".//s"):
             txt = s_el.text or ""
@@ -2193,7 +2269,42 @@ def _render_cdxml_page_into(
                         lines[-1].extend(_expand_chem_run(run_obj))
                     else:
                         lines[-1].append(run_obj)
-        return tuple(tuple(ln) for ln in lines if ln or len(lines) == 1), just, sx(tx), sy(ty)
+        non_empty_lines = tuple(tuple(ln) for ln in lines if ln)
+        plain_txt = "".join(r.text for ln in non_empty_lines for r in ln).strip()
+        eff_sz = max((r.size for ln in non_empty_lines for r in ln), default=label_size)
+        explicit_just = str(
+            t_el.attrib.get("Justification")
+            or t_el.attrib.get("LabelJustification")
+            or fallback_just
+            or ""
+        ).strip().lower()
+        has_p = bool((t_el.attrib.get("p") or "").strip())
+        if has_p:
+            tx, ty = _parse_xy_str(t_el.attrib.get("p"))
+            if explicit_just:
+                just = explicit_just
+            elif (
+                fallback_xy is not None
+                and abs(tx - fallback_xy[0]) < 0.15 * eff_sz
+                and (len(plain_txt) == 1 or (plain_txt.startswith("(") and plain_txt.endswith(")")))
+            ):
+                just = "center"
+            else:
+                just = "left"
+        elif fallback_xy is not None:
+            is_short_or_paren = (len(plain_txt) <= 2) or (plain_txt.startswith("(") and plain_txt.endswith(")"))
+            just = explicit_just or ("center" if is_short_or_paren else "left")
+            ty = fallback_xy[1] + 0.35 * eff_sz
+            if just == "center":
+                tx = fallback_xy[0]
+            elif just == "right":
+                tx = fallback_xy[0] + 0.36 * eff_sz
+            else:
+                tx = fallback_xy[0] - 0.36 * eff_sz
+        else:
+            tx, ty = (0.0, 0.0)
+            just = explicit_just or "left"
+        return non_empty_lines, just, sx(tx), sy(ty)
 
     def _iter_page_children(container: ET.Element):
         for ch in container:
@@ -2506,17 +2617,12 @@ def _render_cdxml_page_into(
                     nx_sc, ny_sc = sx(nd["x"]), sy(nd["y"])
                     if any(math.hypot(cx_c - nx_sc, cy_c - ny_sc) < 0.85 * bond_len for cx_c, cy_c in explicit_circle_charge_pts):
                         nd["suppress_inline_charge"] = True
+                handled_explicit_t = False
                 if nd["t_elem"] is not None:
-                    labeled_f.add(nid)
                     s_elems_n = nd["t_elem"].findall(".//s")
                     has_explicit_script_n = any(
                         (int(se.attrib.get("face", "0")) & 96) in (32, 64)
                         for se in s_elems_n
-                    )
-                    lines_n, just_n, ntx, nty = _parse_t(
-                        nd["t_elem"],
-                        fallback_col=nd["color_idx"],
-                        expand_formula_flag=has_explicit_script_n,
                     )
                     nb_ids_n = [x for x in adj_f.get(nid, []) if x in fnodes]
                     left_geom_n = False
@@ -2527,6 +2633,13 @@ def _render_cdxml_page_into(
                         len_n = math.hypot(dx_n, dy_n)
                         if len_n > 1e-4 and dx_n < -0.35 * len_n:
                             left_geom_n = True
+                    lines_n, just_n, ntx, nty = _parse_t(
+                        nd["t_elem"],
+                        fallback_col=nd["color_idx"],
+                        expand_formula_flag=has_explicit_script_n,
+                        fallback_xy=(float(nd["x"]), float(nd["y"])),
+                        fallback_just=str(nd.get("label_just") or ""),
+                    )
                     is_left_node = (nd.get("label_just") or just_n).lower() == "right" or left_geom_n
                     did_flip_n = False
                     if (
@@ -2559,12 +2672,14 @@ def _render_cdxml_page_into(
                             for ln_i in lines_n
                         )
                     if lines_n:
+                        handled_explicit_t = True
+                        labeled_f.add(nid)
                         vt_n = VText(x=ntx, y=nty, lines=lines_n, align=just_n, halo_fill=None, z=36.0)
                         resolved_f_vtexts[nid] = vt_n
                         gbox_f = _estimate_vtext_glyph_box(lines_n, just_n, ntx, nty, label_size)
                         if gbox_f is not None:
                             label_boxes_f[nid] = gbox_f
-                else:
+                if not handled_explicit_t:
                     nbr_xs_f = [fnodes[x]["x"] for x in adj_f.get(nid, []) if x in fnodes]
                     nbr_pts_f = [(fnodes[x]["x"], fnodes[x]["y"]) for x in adj_f.get(nid, []) if x in fnodes]
                     res_chk_f = _heteroatom_display(
@@ -2586,6 +2701,7 @@ def _render_cdxml_page_into(
 
             # Crossing bonds gap under-stroke
             sorted_fb = sorted(fbonds, key=lambda d: d["z"])
+            fnodes_elems = {k_e: int(v_e.get("element", 6)) for k_e, v_e in fnodes.items()}
             for bd in sorted_fb:
                 if bd["b"] not in fnodes or bd["e"] not in fnodes:
                     continue
@@ -2602,6 +2718,7 @@ def _render_cdxml_page_into(
                     adj_f,
                     lambda xid: (sx(fnodes[xid]["x"]), sy(fnodes[xid]["y"])),
                     bond_orders=bond_orders_f,
+                    elements=fnodes_elems,
                 )
 
                 disp_f_low = str(bd["display"] or "").strip().lower()

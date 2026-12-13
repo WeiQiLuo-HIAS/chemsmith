@@ -18,6 +18,10 @@ from typing import Any, Dict, List, Optional
 from .core.ir import (
     ChemIR,
     DisplayIntent,
+    SCENE_CATALOG,
+    SCENE_KINDS,
+    STYLE_PACK_ENUM,
+    ZERO_MOLECULE_SCENE_KINDS,
     ir_from_smiles,
     normalize_style_pack_value,
     verify_ir,
@@ -38,6 +42,7 @@ _CHEM_DRAW_KEYS = frozenset({
     "smiles",
     "sugar_spec",
     "ir",
+    "generic_haworth",
     "items",
     "intent",
     "emit_svg",
@@ -53,6 +58,10 @@ _CHEM_DRAW_KEYS = frozenset({
     "yield",
     "kind",
     "style_pack",
+    "style",
+    "style_overrides",
+    "scaffolds",
+    "alkyne_dir",
 })
 
 _CHEM_VERIFY_KEYS = frozenset({
@@ -107,50 +116,11 @@ _CHEM_CATALOG_SECTIONS = frozenset({
     "playbooks",
 })
 
-_SCENE_KIND_ENUM = [
-    "single",
-    "reaction",
-    "divergent",
-    "scope_grid",
-    "three_line_scope",
-    "condition_optimization",
-    "catalytic_cycle",
-    "panel_grid",
-    "row",
-    "col",
-    "grid",
-    "composite",
-    "text_card",
-]
+_SCENE_KIND_ENUM = list(SCENE_KINDS)
 
-_STYLE_PACK_ENUM = [
-    "standard_acs",
-    "rsc",
-    "angew",
-    "thesis_clean",
-    "thesis_minimal",
-    "presentation",
-    "acs_1996",
-    "angewandte_compact",
-    "ppt_16_9",
-]
+_STYLE_PACK_ENUM = list(STYLE_PACK_ENUM)
 
-
-_SCENE_CATALOG = [
-    {"kind": "single", "description": "Single molecule with optional title/subtitle, card, highlights, and annotations"},
-    {"kind": "reaction", "description": "Sequential reaction scheme with reagent/condition arrows, plus signs, top continuum, and tables"},
-    {"kind": "divergent", "description": "One stem bifurcating into multiple reaction branches (fork or bracket)"},
-    {"kind": "composite", "description": "Nested grid/row/col composite blocks with optional inter-block arrows and top banner"},
-    {"kind": "row", "description": "Composable horizontal row of nested child scenes"},
-    {"kind": "col", "description": "Composable vertical column of nested child scenes"},
-    {"kind": "grid", "description": "Composable N-column grid with uniform or row_col cell sizing"},
-    {"kind": "scope_grid", "description": "Multi-column substrate scope card grid with uniform row/column cell sizing and yield headers"},
-    {"kind": "three_line_scope", "description": "Publication-grade 3-line substrate scope table"},
-    {"kind": "condition_optimization", "description": "Reaction condition screening table with highlighted optimal row"},
-    {"kind": "catalytic_cycle", "description": "Circular catalytic cycle with curved electron/turnover arcs and tangential I/O arrows"},
-    {"kind": "panel_grid", "description": "Multi-panel divided frame layout with section banner title"},
-    {"kind": "text_card", "description": "Rich-text methodology/rationale card with capsule header"},
-]
+_SCENE_CATALOG = [dict(entry) for entry in SCENE_CATALOG]
 
 
 def _json_safe(obj: Any) -> Any:
@@ -235,8 +205,12 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
         scene = dict(intent_dict.get("scene") or {})
         if args.get("kind") is not None:
             scene["kind"] = str(args["kind"])
-        if args.get("style_pack") is not None:
-            intent_dict["style_pack"] = normalize_style_pack_value(str(args["style_pack"]), scene=scene)
+        sp_raw = args.get("style_pack") if args.get("style_pack") is not None else args.get("style")
+        if sp_raw is not None:
+            intent_dict["style_pack"] = normalize_style_pack_value(str(sp_raw), scene=scene)
+        for top_ik in ("style_overrides", "scaffolds", "alkyne_dir"):
+            if args.get(top_ik) is not None and top_ik not in intent_dict:
+                intent_dict[top_ik] = args[top_ik]
 
         raw_items: Optional[List[Any]] = None
         if args.get("reactants") is not None or args.get("products") is not None:
@@ -297,8 +271,8 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                 top_title=args.get("title"),
                 top_subtitle=single_sub,
             )
-            if str(scene.get("kind", "single")).lower() == "text_card" and not any(
-                args.get(k) is not None for k in ("smiles", "sugar_spec", "ir")
+            if str(scene.get("kind", "single")).lower() in ZERO_MOLECULE_SCENE_KINDS and not any(
+                args.get(k) is not None for k in ("smiles", "sugar_spec", "ir", "generic_haworth")
             ):
                 irs = []
             else:
@@ -730,6 +704,7 @@ def create_server():
                     "smiles": {"type": "string", "description": "Input SMILES string for single molecule"},
                     "sugar_spec": {"type": "object", "description": "Carbohydrate SugarSpec dict"},
                     "ir": {"type": "object", "description": "Pre-built ChemIR dict"},
+                    "generic_haworth": {"type": "object", "description": "Truncated generic 5/6-ring Haworth primitive spec"},
                     "items": {"type": "array", "items": {"type": "object"}, "description": "List of molecule items"},
                     "reactants": {
                         "type": "array",
@@ -756,7 +731,25 @@ def create_server():
                         "enum": _STYLE_PACK_ENUM,
                         "description": "Visual style preset",
                     },
-                    "intent": {"type": "object", "description": "Advanced DisplayIntent dict (scene, orientations, highlights, annotations, balls)"},
+                    "style": {
+                        "type": "string",
+                        "enum": _STYLE_PACK_ENUM,
+                        "description": "Alias for style_pack",
+                    },
+                    "style_overrides": {
+                        "type": "object",
+                        "description": "Inline per-figure style overrides (bond_length, label_size, caption_size, line_width, colors, etc.)",
+                    },
+                    "scaffolds": {
+                        "type": ["boolean", "string"],
+                        "description": "Enable/disable automatic scaffold templates (true/false/'none'/'coordgen_only')",
+                    },
+                    "alkyne_dir": {
+                        "type": "string",
+                        "enum": ["auto", "up", "down"],
+                        "description": "Preferred internal alkyne orientation ('auto' | 'up' | 'down')",
+                    },
+                    "intent": {"type": "object", "description": "Advanced DisplayIntent dict (scene, orientations, highlights, annotations, balls, style_overrides)"},
                     "emit_svg": {"type": "boolean", "default": True},
                     "emit_png": {"type": "boolean", "default": True},
                     "emit_cdx": {"type": "boolean", "default": False},
@@ -767,9 +760,11 @@ def create_server():
                     {"required": ["out_cdxml", "smiles"]},
                     {"required": ["out_cdxml", "sugar_spec"]},
                     {"required": ["out_cdxml", "ir"]},
+                    {"required": ["out_cdxml", "generic_haworth"]},
                     {"required": ["out_cdxml", "items"]},
                     {"required": ["out_cdxml", "reactants", "products"]},
                     {"required": ["out_cdxml", "intent"]},
+                    {"required": ["out_cdxml", "kind"]},
                 ],
             },
         ),
@@ -861,6 +856,10 @@ def create_server():
                     "scale_mmol": {
                         "type": "number",
                         "description": "Optional explicit target limiting-reagent scale in mmol",
+                    },
+                    "target_scale_mmol": {
+                        "type": "number",
+                        "description": "Alias for scale_mmol (explicit target limiting-reagent scale in mmol)",
                     },
                 },
                 "anyOf": [

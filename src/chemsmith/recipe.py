@@ -6,36 +6,23 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from .core.ir import ChemIR, DisplayIntent, ir_from_generic_haworth, ir_from_smiles, reject_unknown_keys
+from .core.ir import (
+    ChemIR,
+    DisplayIntent,
+    INTENT_KEYS,
+    SCENE_TOPLEVEL_OVERRIDE_KEYS,
+    ZERO_MOLECULE_SCENE_KINDS,
+    ir_from_generic_haworth,
+    ir_from_smiles,
+    reject_unknown_keys,
+)
 from .core.sugar_truth import compile_sugar_spec
 from .pipeline import draw_from_ir, ir_from_dict
 
 
-_INTENT_KEYS = (
-    "style_pack",
-    "style_role",
-    "color",
-    "abbreviate",
-    "balls",
-    "substituent_spheres",
-    "orientations",
-    "oxocarbenium_conformer",
-    "conformer",
-    "layout_policy",
-    "highlights",
-    "annotations",
-    "face_toward",
-    "align_core",
-    "scene",
-)
+_INTENT_KEYS = INTENT_KEYS
 
-_SCENE_TOPLEVEL_OVERRIDE_KEYS = (
-    "panel_label_style",
-    "boxed_nodes",
-    "cycle_box_nodes",
-    "show_center_title",
-    "suppress_decorations",
-)
+_SCENE_TOPLEVEL_OVERRIDE_KEYS = SCENE_TOPLEVEL_OVERRIDE_KEYS
 
 _RECIPE_ALLOWED_KEYS = frozenset({
     "output",
@@ -67,7 +54,11 @@ _ITEM_ALLOWED_KEYS = frozenset({
     "subtitle",
     "yield",
     "style_role",
+    "style_overrides",
+    "scaffolds",
+    "alkyne_dir",
     "color",
+    "balls",
     "substituent_spheres",
     "oxocarbenium_conformer",
     "conformer",
@@ -191,16 +182,21 @@ def normalize_item_captions(
                     if not isinstance(nested_val, dict):
                         raise ValueError(f"Field 'items[{idx}].{nested_ik}' must be a dict.")
                     pmi_d.update(nested_val)
-            if it.get("style_role") is not None and "style_role" not in pmi_d:
-                pmi_d["style_role"] = it["style_role"]
-            if it.get("color") is not None and "color" not in pmi_d:
-                pmi_d["color"] = it["color"]
-            if it.get("substituent_spheres") is not None and "substituent_spheres" not in pmi_d:
-                pmi_d["substituent_spheres"] = it["substituent_spheres"]
-            if it.get("oxocarbenium_conformer") is not None and "oxocarbenium_conformer" not in pmi_d:
-                pmi_d["oxocarbenium_conformer"] = it["oxocarbenium_conformer"]
-            if it.get("conformer") is not None and "conformer" not in pmi_d:
-                pmi_d["conformer"] = it["conformer"]
+            for item_ik in (
+                "style_role",
+                "style_overrides",
+                "scaffolds",
+                "alkyne_dir",
+                "color",
+                "balls",
+                "substituent_spheres",
+                "oxocarbenium_conformer",
+                "conformer",
+            ):
+                if it.get(item_ik) is not None and item_ik not in pmi_d:
+                    pmi_d[item_ik] = it[item_ik]
+            if pmi_d.get("conformer") is None and pmi_d.get("oxocarbenium_conformer") is not None:
+                pmi_d["conformer"] = pmi_d["oxocarbenium_conformer"]
             if pmi_d:
                 has_pmi = True
             item_pmis.append(pmi_d)
@@ -310,7 +306,7 @@ def render_recipe(
         if scene_norm:
             intent_dict["scene"] = scene_norm
         intent_obj_check = DisplayIntent.from_dict(intent_dict)
-        if str(intent_obj_check.scene.get("kind", "single")).lower() in ("text_card", "substituent_legend", "generic_haworth") and not any(
+        if str(intent_obj_check.scene.get("kind", "single")).lower() in ZERO_MOLECULE_SCENE_KINDS and not any(
             k in data and data[k] is not None for k in ("smiles", "sugar_spec", "ir", "generic_haworth")
         ):
             irs = []

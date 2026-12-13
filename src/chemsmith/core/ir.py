@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import difflib
+import json
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 import re
 
@@ -42,6 +44,47 @@ class AtomIR:
     explicit_h: Optional[int] = None
     label: Optional[str] = None
     role: Optional[str] = None
+    x: Optional[float] = None
+    y: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.x is not None:
+            if isinstance(self.x, bool):
+                raise ValueError("AtomIR.x must be a float or None.")
+            self.x = float(self.x)
+        if self.y is not None:
+            if isinstance(self.y, bool):
+                raise ValueError("AtomIR.y must be a float or None.")
+            self.y = float(self.y)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AtomIR":
+        return cls(
+            id=str(data["id"]),
+            element=str(data["element"]),
+            charge=int(data.get("charge", 0) or 0),
+            radical=int(data.get("radical", 0) or 0),
+            isotope=int(data["isotope"]) if data.get("isotope") is not None else None,
+            explicit_h=int(data["explicit_h"]) if data.get("explicit_h") is not None else None,
+            label=data.get("label"),
+            role=data.get("role"),
+            x=float(data["x"]) if data.get("x") is not None else None,
+            y=float(data["y"]) if data.get("y") is not None else None,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "element": self.element,
+            "charge": self.charge,
+            "radical": self.radical,
+            "isotope": self.isotope,
+            "explicit_h": self.explicit_h,
+            "label": self.label,
+            "role": self.role,
+            "x": self.x,
+            "y": self.y,
+        }
 
 
 _ALLOWED_BOND_DISPLAYS = frozenset({"wavy", "wedge", "hash", "plain", "bold"})
@@ -154,6 +197,82 @@ class ChemIR:
         return False
 
 
+def ir_from_dict(data: Dict[str, Any]) -> ChemIR:
+    """Deserialize a ChemIR dictionary while preserving AtomIR 2D coordinate hints (x, y)."""
+    return ChemIR(
+        atoms=[a if isinstance(a, AtomIR) else AtomIR.from_dict(a) for a in data.get("atoms", [])],
+        bonds=[b if isinstance(b, BondIR) else BondIR(**b) for b in data.get("bonds", [])],
+        stereo=[s if isinstance(s, StereoIR) else StereoIR(**s) for s in data.get("stereo", [])],
+        groups=[g if isinstance(g, GroupBoxIR) else GroupBoxIR(**g) for g in data.get("groups", [])],
+        motifs=[m if isinstance(m, MotifTagIR) else MotifTagIR(**m) for m in data.get("motifs", [])],
+        identity=dict(data.get("identity", {})),
+        issues=list(data.get("issues", [])),
+        provenance=dict(data.get("provenance", {})),
+    )
+
+
+SCENE_CATALOG: Tuple[Dict[str, str], ...] = (
+    {"kind": "single", "description": "Single molecule with optional title/subtitle, card, highlights, and annotations"},
+    {"kind": "reaction", "description": "Sequential reaction scheme with reagent/condition arrows, plus signs, top continuum, and tables"},
+    {"kind": "divergent", "description": "One stem bifurcating into multiple reaction branches (fork or bracket)"},
+    {"kind": "scope_grid", "description": "Multi-column substrate scope card grid with uniform row/column cell sizing and yield headers"},
+    {"kind": "three_line_scope", "description": "Publication-grade 3-line substrate scope table"},
+    {"kind": "condition_optimization", "description": "Reaction condition screening table with highlighted optimal row"},
+    {"kind": "catalytic_cycle", "description": "Circular catalytic cycle with curved electron/turnover arcs and tangential I/O arrows"},
+    {"kind": "panel_grid", "description": "Multi-panel divided frame layout with section banner title"},
+    {"kind": "row", "description": "Composable horizontal row of nested child scenes"},
+    {"kind": "col", "description": "Composable vertical column of nested child scenes"},
+    {"kind": "grid", "description": "Composable N-column grid with uniform or row_col cell sizing"},
+    {"kind": "composite", "description": "Nested grid/row/col composite blocks with optional inter-block arrows and top banner"},
+    {"kind": "text_card", "description": "Rich-text methodology/rationale card with capsule header"},
+    {"kind": "substituent_legend", "description": "Standalone rounded substituent sphere legend box ([sShaded sphere] === [motif + wavy cut])"},
+    {"kind": "generic_haworth", "description": "Truncated generic 5/6-ring Haworth glycosyl donor, product, or oxocarbenium primitive"},
+    {"kind": "canvas", "description": "Freeform BL-coordinate canvas placing blocks at (x_bl, y_bl) with custom arrows and annotations"},
+)
+
+SCENE_KINDS: Tuple[str, ...] = tuple(d["kind"] for d in SCENE_CATALOG)
+
+ZERO_MOLECULE_SCENE_KINDS: Tuple[str, ...] = (
+    "text_card",
+    "substituent_legend",
+    "generic_haworth",
+    "canvas",
+)
+
+SCENE_TOPLEVEL_OVERRIDE_KEYS: Tuple[str, ...] = (
+    "panel_label_style",
+    "boxed_nodes",
+    "cycle_box_nodes",
+    "show_center_title",
+    "suppress_decorations",
+)
+
+
+def _load_builtin_style_pack_names() -> Tuple[str, ...]:
+    """Read built-in style pack names dynamically from assets/standard/styles.json."""
+    styles_path = Path(__file__).resolve().parent.parent / "assets" / "standard" / "styles.json"
+    if styles_path.is_file():
+        try:
+            data = json.loads(styles_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data:
+                return tuple(str(k) for k in data.keys())
+        except Exception:
+            pass
+    return ("standard_acs", "rsc", "angew", "thesis_clean", "presentation", "thesis_minimal")
+
+
+CANONICAL_STYLE_PACKS: Tuple[str, ...] = _load_builtin_style_pack_names()
+
+_PUBLIC_STYLE_PACK_ALIASES: Tuple[str, ...] = (
+    "acs_1996",
+    "angewandte_compact",
+    "ppt_16_9",
+)
+
+STYLE_PACK_ENUM: Tuple[str, ...] = tuple(
+    dict.fromkeys((*CANONICAL_STYLE_PACKS, *_PUBLIC_STYLE_PACK_ALIASES))
+)
+
 _STYLE_PACK_ALIASES: Dict[str, str] = {
     "acs_1996": "standard_acs",
     "angewandte_compact": "angew",
@@ -167,9 +286,32 @@ _STYLE_PACK_ALIASES: Dict[str, str] = {
 }
 
 _ALLOWED_PANEL_LABEL_STYLES = frozenset({"default", "letter_paren", "minimal"})
+_ALLOWED_ALKYNE_DIRS = frozenset({"auto", "up", "down"})
+_ALLOWED_SCAFFOLD_MODES = frozenset({"auto", "default", "all", "true", "none", "off", "false", "coordgen_only"})
+_ALLOWED_SPHERE_STYLES = frozenset({"sshaded", "oval", "orbital", "s", "sfilled", "shaded_orbital"})
+_ALLOWED_LEGEND_KINDS = frozenset({"text_def", "sphere_def"})
+_ALLOWED_CANVAS_ANCHORS = frozenset({"center", "top_left", "top-left", "topleft"})
+
+_STYLE_OVERRIDE_ALLOWED_KEYS = frozenset({
+    "bond_length",
+    "label_size",
+    "caption_size",
+    "line_width",
+    "bold_width",
+    "label_font_name",
+    "caption_font_name",
+    "tight_canvas",
+    "colors",
+    "minimal_thesis",
+    "panel_label_style",
+    "cycle_box_nodes",
+    "cycle_show_center_title",
+    "suppress_decorations",
+})
 
 _INTENT_ALLOWED_KEYS = frozenset({
     "style_pack",
+    "style_overrides",
     "style_role",
     "color",
     "abbreviate",
@@ -178,6 +320,8 @@ _INTENT_ALLOWED_KEYS = frozenset({
     "orientations",
     "oxocarbenium_conformer",
     "conformer",
+    "scaffolds",
+    "alkyne_dir",
     "layout_policy",
     "highlights",
     "annotations",
@@ -185,6 +329,8 @@ _INTENT_ALLOWED_KEYS = frozenset({
     "align_core",
     "scene",
 })
+
+INTENT_KEYS: Tuple[str, ...] = tuple(sorted(_INTENT_ALLOWED_KEYS))
 
 _ALLOWED_OXOCARBENIUM_CONFORMERS = frozenset({
     "auto",
@@ -251,6 +397,12 @@ _SUBSTITUENT_SPHERE_ALLOWED_KEYS = frozenset({
     "custom_label",
     "atom",
     "atom_id",
+    "attach_atom",
+    "attach_atom_id",
+    "site",
+    "position",
+    "target",
+    "role",
     "node_idx",
     "node_index",
     "fill",
@@ -263,6 +415,7 @@ _SUBSTITUENT_SPHERE_ALLOWED_KEYS = frozenset({
     "bond_length_bl",
     "orbital_type",
     "sphere_style",
+    "style",
     "stroke",
     "mol",
 })
@@ -292,6 +445,28 @@ _ARROW_ALLOWED_KEYS = frozenset({
 })
 
 _CONNECTOR_ALLOWED_KEYS = _ARROW_ALLOWED_KEYS | frozenset({"kind"})
+
+_CANVAS_ARROW_ALLOWED_KEYS = _ARROW_ALLOWED_KEYS | frozenset({
+    "from",
+    "to",
+    "from_block",
+    "to_block",
+    "from_bl",
+    "to_bl",
+    "p1_bl",
+    "p2_bl",
+    "x0_bl",
+    "y0_bl",
+    "x1_bl",
+    "y1_bl",
+    "label",
+    "label_size",
+    "double_headed",
+    "curvature",
+    "head_type",
+    "tail_type",
+    "head_size",
+})
 
 _OPT_TABLE_ALLOWED_KEYS = frozenset({
     "title",
@@ -344,7 +519,7 @@ _SCENE_ALLOWED_KEYS = frozenset({
     "center_last_row", "max_box_width_bl", "rx_bl", "ry_bl", "elliptical",
     "panel_label", "label", "style_role",
     "panel_label_style", "boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations",
-    "commentary",
+    "commentary", "annotations",
 }) | _OPT_TABLE_ALLOWED_KEYS
 
 _SLIDE_FRAME_ALLOWED_KEYS = frozenset({
@@ -357,13 +532,15 @@ _CYCLE_NODE_ALLOWED_KEYS = frozenset({
     "mol", "text", "label", "title", "subtitle",
     "size", "face", "color", "subtitle_color",
     "box", "box_color", "bg_color", "max_box_width_bl",
-    "style_role", "substituent_spheres", "oxocarbenium_conformer", "conformer",
+    "style_role", "balls", "substituent_spheres", "oxocarbenium_conformer", "conformer",
+    "style_overrides", "scaffolds", "alkyne_dir",
     "intent", "display_intent", "angle_deg",
 })
 
 _SUBBLOCK_ALLOWED_KEYS = frozenset({
     "mol_indices", "scene", "card", "balls", "substituent_spheres", "highlights", "annotations", "face_toward", "orientations", "children",
-    "style_role", "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
+    "style_role", "style_overrides", "scaffolds", "alkyne_dir",
+    "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
     "oxocarbenium_conformer", "conformer",
     "panel_label_style", "boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations",
     "commentary",
@@ -430,12 +607,17 @@ _TOP_RXN_ALLOWED_KEYS = frozenset({
 _SCOPE_NESTED_ITEM_ALLOWED_KEYS = frozenset({
     "smiles", "sugar_spec", "ir", "generic_haworth", "title", "subtitle", "yield",
     "mol", "text", "size", "face", "color", "style_role",
-    "substituent_spheres", "oxocarbenium_conformer", "conformer",
+    "balls", "substituent_spheres", "oxocarbenium_conformer", "conformer",
+    "style_overrides", "scaffolds", "alkyne_dir",
     "intent", "display_intent", "panel_label", "label", "max_box_width_bl",
 })
 
+_CANVAS_BLOCK_ALLOWED_KEYS = _SUBBLOCK_ALLOWED_KEYS | _SCOPE_NESTED_ITEM_ALLOWED_KEYS | frozenset({
+    "x_bl", "y_bl", "anchor", "titles", "subtitles",
+})
+
 _LEGEND_ALLOWED_KEYS = frozenset({
-    "smiles", "ir", "sugar_spec", "mol", "donor", "motif", "label", "prefix", "cut_color",
+    "kind", "smiles", "ir", "sugar_spec", "mol", "donor", "motif", "label", "prefix", "cut_color",
     "inline", "line_width", "border_width", "items", "position",
     "fill", "sphere_fill", "sphere_color", "radius_bl", "text_color", "label_size",
     "border_color", "frame_color", "corner_radius",
@@ -461,8 +643,17 @@ _CONVERGENT_BRANCH_ALLOWED_KEYS = frozenset({
 })
 
 
+def _dynamic_ring_template_keys() -> frozenset[str]:
+    """Dynamically fetch canonical RING_TEMPLATES keys so catalog and validator never drift."""
+    try:
+        from ..scaffolds.templates import RING_TEMPLATES
+        return frozenset(str(k).lower() for k in RING_TEMPLATES.keys())
+    except Exception:
+        return frozenset()
+
+
 def _validate_conformer_value(val: Any, *, path: str, oxocarbenium_only: bool = False) -> Optional[str]:
-    """Validate a conformer or oxocarbenium_conformer string value."""
+    """Validate a conformer or oxocarbenium_conformer string value against aliases + all RING_TEMPLATES."""
     if val is None:
         return None
     if not isinstance(val, str):
@@ -470,11 +661,83 @@ def _validate_conformer_value(val: Any, *, path: str, oxocarbenium_only: bool = 
     s = val.strip()
     if not s:
         return None
-    allowed = _ALLOWED_OXOCARBENIUM_CONFORMERS if oxocarbenium_only else _ALLOWED_CONFORMERS
+    tpl_keys = _dynamic_ring_template_keys()
+    allowed = (_ALLOWED_OXOCARBENIUM_CONFORMERS if oxocarbenium_only else _ALLOWED_CONFORMERS) | tpl_keys
     if s.lower() not in allowed:
         raise ValueError(
-            f"Invalid conformer {val!r} in '{path}'. Allowed values include: "
-            f"auto, chair, 4C1, 1C4, 4H3, 3H4, 4H3_generic, 3H4_generic, 4H3_sideon, 3H4_sideon, B25, B2,5, 4E."
+            f"Invalid conformer {val!r} in '{path}'. Allowed values include canonical RING_TEMPLATES keys and "
+            f"auto, chair, 4C1, 1C4, 4H3, 3H4, 4H3_generic, 3H4_generic, 4H3_sideon, 3H4_sideon, B25, B2,5, 4E, E3, 3E, 4H5, 5H4."
+        )
+    return s
+
+
+def _validate_style_overrides(raw: Any, *, path: str = "style_overrides") -> Optional[Dict[str, Any]]:
+    """Validate per-figure inline style_overrides dict."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"Field '{path}' must be a dict.")
+    reject_unknown_keys(raw, _STYLE_OVERRIDE_ALLOWED_KEYS, path)
+    out: Dict[str, Any] = {}
+    for k, v in raw.items():
+        if v is None:
+            continue
+        if k in ("bond_length", "label_size", "caption_size", "line_width", "bold_width"):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0.0:
+                raise ValueError(f"Field '{path}.{k}' must be a positive number.")
+            out[k] = float(v)
+        elif k in ("tight_canvas", "minimal_thesis", "cycle_box_nodes", "cycle_show_center_title", "suppress_decorations"):
+            if not isinstance(v, bool):
+                raise ValueError(f"Field '{path}.{k}' must be a bool.")
+            out[k] = v
+        elif k in ("label_font_name", "caption_font_name"):
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"Field '{path}.{k}' must be a non-empty string.")
+            out[k] = v.strip()
+        elif k == "panel_label_style":
+            pls = str(v).strip().lower()
+            if pls not in _ALLOWED_PANEL_LABEL_STYLES:
+                raise ValueError(
+                    f"Invalid panel_label_style {v!r} in '{path}.panel_label_style'; "
+                    f"expected one of {sorted(_ALLOWED_PANEL_LABEL_STYLES)}."
+                )
+            out[k] = pls
+        elif k == "colors":
+            if not isinstance(v, dict):
+                raise ValueError(f"Field '{path}.colors' must be a dict of color_name -> '#RRGGBB'.")
+            out[k] = {str(ck): str(cv) for ck, cv in v.items()}
+    return out
+
+
+def _validate_scaffolds_value(val: Any, *, path: str = "scaffolds") -> Optional[Any]:
+    """Validate scaffolds escape hatch: True/False or 'auto'|'none'|'coordgen_only'."""
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            return None
+        if s not in _ALLOWED_SCAFFOLD_MODES:
+            raise ValueError(
+                f"Invalid scaffolds mode {val!r} in '{path}'; "
+                f"expected bool or one of {sorted(_ALLOWED_SCAFFOLD_MODES)}."
+            )
+        return s
+    raise ValueError(f"Field '{path}' must be a bool or string.")
+
+
+def _validate_alkyne_dir_value(val: Any, *, path: str = "alkyne_dir") -> Optional[str]:
+    """Validate alkyne_dir escape hatch: 'auto' | 'up' | 'down'."""
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"Field '{path}' must be a string.")
+    s = val.strip().lower()
+    if not s:
+        return None
+    if s not in _ALLOWED_ALKYNE_DIRS:
+        raise ValueError(
+            f"Invalid alkyne_dir {val!r} in '{path}'; expected one of {sorted(_ALLOWED_ALKYNE_DIRS)}."
         )
     return s
 
@@ -554,9 +817,15 @@ def _validate_nested_smiles_item(item: Any, path: str) -> None:
     if item.get("generic_haworth") is not None:
         validate_generic_haworth_spec(item["generic_haworth"], path=f"{path}.generic_haworth")
     if item.get("oxocarbenium_conformer") is not None:
-        _validate_conformer_value(item["oxocarbenium_conformer"], path=f"{path}.oxocarbenium_conformer", oxocarbenium_only=True)
+        _validate_conformer_value(item["oxocarbenium_conformer"], path=f"{path}.oxocarbenium_conformer", oxocarbenium_only=False)
     if item.get("conformer") is not None:
         _validate_conformer_value(item["conformer"], path=f"{path}.conformer", oxocarbenium_only=False)
+    if item.get("style_overrides") is not None:
+        _validate_style_overrides(item["style_overrides"], path=f"{path}.style_overrides")
+    if item.get("scaffolds") is not None:
+        _validate_scaffolds_value(item["scaffolds"], path=f"{path}.scaffolds")
+    if item.get("alkyne_dir") is not None:
+        _validate_alkyne_dir_value(item["alkyne_dir"], path=f"{path}.alkyne_dir")
 
 
 def _validate_convergent_branch(cb: Any, path: str) -> None:
@@ -621,7 +890,16 @@ def _validate_substituent_spheres(raw: Any, *, path: str) -> List[Dict[str, Any]
         if not isinstance(entry, dict):
             raise ValueError(f"Entry '{path}[{idx}]' must be a dict.")
         reject_unknown_keys(entry, _SUBSTITUENT_SPHERE_ALLOWED_KEYS, f"{path}[{idx}]")
-        out.append(dict(entry))
+        item_out = dict(entry)
+        if item_out.get("style") is not None:
+            st_v = str(item_out["style"]).strip().lower()
+            if st_v not in _ALLOWED_SPHERE_STYLES:
+                raise ValueError(
+                    f"Invalid sphere style {item_out['style']!r} in '{path}[{idx}].style'; "
+                    f"expected 'sshaded' or 'oval'."
+                )
+            item_out["style"] = st_v
+        out.append(item_out)
     return out
 
 
@@ -649,6 +927,13 @@ def _validate_scope_extras(sc: Dict[str, Any], path: str) -> None:
             if not isinstance(leg, dict):
                 raise ValueError(f"Field '{path}.{leg_key}' must be a dict.")
             reject_unknown_keys(leg, _LEGEND_ALLOWED_KEYS, f"{path}.{leg_key}")
+            if leg.get("kind") is not None:
+                lk = str(leg["kind"]).strip().lower()
+                if lk not in _ALLOWED_LEGEND_KINDS:
+                    raise ValueError(
+                        f"Invalid legend kind {leg['kind']!r} in '{path}.{leg_key}.kind'; "
+                        f"expected one of {sorted(_ALLOWED_LEGEND_KINDS)}."
+                    )
             if "smiles" in leg and leg["smiles"]:
                 if Chem.MolFromSmiles(str(leg["smiles"])) is None:
                     raise ValueError(f"Invalid SMILES in '{path}.{leg_key}.smiles': {leg['smiles']!r}")
@@ -676,30 +961,35 @@ def _validate_scope_extras(sc: Dict[str, Any], path: str) -> None:
                 raise ValueError(f"Field '{path}.{uns_key}' must be a list or dict.")
 
 
-def _validate_arrow_list(items: Any, path: str, *, allow_kind: bool = False) -> None:
+def _validate_arrow_list(
+    items: Any,
+    path: str,
+    *,
+    allow_kind: bool = False,
+    allow_canvas: bool = False,
+) -> None:
     if items is None:
         return
     if not isinstance(items, list):
         raise ValueError(f"Field '{path}' must be a list of dicts.")
-    allowed = _CONNECTOR_ALLOWED_KEYS if allow_kind else _ARROW_ALLOWED_KEYS
+    if allow_canvas:
+        allowed = _CANVAS_ARROW_ALLOWED_KEYS | (frozenset({"kind"}) if allow_kind else frozenset())
+    else:
+        allowed = _CONNECTOR_ALLOWED_KEYS if allow_kind else _ARROW_ALLOWED_KEYS
     for idx, entry in enumerate(items):
         if not isinstance(entry, dict):
             raise ValueError(f"Entry '{path}[{idx}]' must be a dict.")
-        reject_unknown_keys(
-            entry,
-            allowed,
-            f"{path}[{idx}]",
-            special_hints={
-                "label": (
-                    f"Unknown field '{path}[{idx}].label': use 'reagent' (above arrow) and "
-                    f"'condition' (below arrow); put reaction yield in 'scene.subtitles'."
-                ),
-                "yield": (
-                    f"Unknown field '{path}[{idx}].yield': use 'reagent' (above arrow) and "
-                    f"'condition' (below arrow); put reaction yield in 'scene.subtitles'."
-                ),
-            },
-        )
+        hints = None if allow_canvas else {
+            "label": (
+                f"Unknown field '{path}[{idx}].label': use 'reagent' (above arrow) and "
+                f"'condition' (below arrow); put reaction yield in 'scene.subtitles'."
+            ),
+            "yield": (
+                f"Unknown field '{path}[{idx}].yield': use 'reagent' (above arrow) and "
+                f"'condition' (below arrow); put reaction yield in 'scene.subtitles'."
+            ),
+        }
+        reject_unknown_keys(entry, allowed, f"{path}[{idx}]", special_hints=hints)
         if entry.get("convergent_branch") is not None:
             _validate_convergent_branch(entry["convergent_branch"], f"{path}[{idx}].convergent_branch")
 
@@ -729,8 +1019,10 @@ def _validate_orientations(orientations: Any, *, path: str) -> Dict[str, Any]:
             )
         if entry_c.get("oxocarbenium_conformer") is not None:
             entry_c["oxocarbenium_conformer"] = _validate_conformer_value(
-                entry_c["oxocarbenium_conformer"], path=f"{path}.{k}.oxocarbenium_conformer", oxocarbenium_only=True
+                entry_c["oxocarbenium_conformer"], path=f"{path}.{k}.oxocarbenium_conformer", oxocarbenium_only=False
             )
+            if entry_c.get("conformer") is None:
+                entry_c["conformer"] = entry_c["oxocarbenium_conformer"]
         clean[str(k)] = entry_c
     return clean
 
@@ -800,6 +1092,16 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
                 reject_unknown_keys(cn, _CYCLE_NODE_ALLOWED_KEYS, f"{path}.cycle_nodes[{idx}]")
                 if "box" in cn and cn["box"] is not None and not isinstance(cn["box"], bool):
                     raise ValueError(f"Field '{path}.cycle_nodes[{idx}].box' must be a bool.")
+                if cn.get("conformer") is not None:
+                    _validate_conformer_value(cn["conformer"], path=f"{path}.cycle_nodes[{idx}].conformer")
+                if cn.get("oxocarbenium_conformer") is not None:
+                    _validate_conformer_value(cn["oxocarbenium_conformer"], path=f"{path}.cycle_nodes[{idx}].oxocarbenium_conformer")
+                if cn.get("style_overrides") is not None:
+                    _validate_style_overrides(cn["style_overrides"], path=f"{path}.cycle_nodes[{idx}].style_overrides")
+                if cn.get("scaffolds") is not None:
+                    _validate_scaffolds_value(cn["scaffolds"], path=f"{path}.cycle_nodes[{idx}].scaffolds")
+                if cn.get("alkyne_dir") is not None:
+                    _validate_alkyne_dir_value(cn["alkyne_dir"], path=f"{path}.cycle_nodes[{idx}].alkyne_dir")
             elif isinstance(cn, bool) or not isinstance(cn, (int, str)):
                 raise ValueError(f"Entry '{path}.cycle_nodes[{idx}]' must be an int, str, or dict.")
 
@@ -811,9 +1113,12 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
             raise ValueError(f"Field '{path}.slide_frame' must be a str or dict.")
 
     if "arrows" in sc:
-        _validate_arrow_list(sc["arrows"], f"{path}.arrows", allow_kind=False)
+        _validate_arrow_list(sc["arrows"], f"{path}.arrows", allow_kind=False, allow_canvas=(kind == "canvas"))
     if "connectors" in sc:
-        _validate_arrow_list(sc["connectors"], f"{path}.connectors", allow_kind=True)
+        _validate_arrow_list(sc["connectors"], f"{path}.connectors", allow_kind=True, allow_canvas=(kind == "canvas"))
+    if "annotations" in sc and sc["annotations"] is not None:
+        if not isinstance(sc["annotations"], list) or not all(isinstance(a, dict) for a in sc["annotations"]):
+            raise ValueError(f"Field '{path}.annotations' must be a list of dicts.")
     if "steps" in sc:
         _validate_steps_list(sc["steps"], f"{path}.steps")
     if sc.get("convergent_branch") is not None:
@@ -845,7 +1150,7 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
             raise ValueError(f"Field '{path}.optimization_table' must be a dict.")
         reject_unknown_keys(opt_tbl, _OPT_TABLE_ALLOWED_KEYS, f"{path}.optimization_table")
 
-    def _normalize_subblock_extras(b_dict: Dict[str, Any], b_path: str) -> None:
+    def _normalize_subblock_extras(b_dict: Dict[str, Any], b_path: str, *, allow_canvas_fields: bool = False) -> None:
         for bkey in ("boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations"):
             if bkey in b_dict and b_dict[bkey] is not None and not isinstance(b_dict[bkey], bool):
                 raise ValueError(f"Field '{b_path}.{bkey}' must be a bool.")
@@ -857,12 +1162,49 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
                     f"expected one of {sorted(_ALLOWED_PANEL_LABEL_STYLES)}."
                 )
             b_dict["panel_label_style"] = pls_b
+        if b_dict.get("conformer") is not None:
+            b_dict["conformer"] = _validate_conformer_value(b_dict["conformer"], path=f"{b_path}.conformer")
+        if b_dict.get("oxocarbenium_conformer") is not None:
+            b_dict["oxocarbenium_conformer"] = _validate_conformer_value(
+                b_dict["oxocarbenium_conformer"], path=f"{b_path}.oxocarbenium_conformer"
+            )
+            if b_dict.get("conformer") is None:
+                b_dict["conformer"] = b_dict["oxocarbenium_conformer"]
+        if b_dict.get("style_overrides") is not None:
+            b_dict["style_overrides"] = _validate_style_overrides(
+                b_dict["style_overrides"], path=f"{b_path}.style_overrides"
+            )
+        if b_dict.get("scaffolds") is not None:
+            b_dict["scaffolds"] = _validate_scaffolds_value(b_dict["scaffolds"], path=f"{b_path}.scaffolds")
+        if b_dict.get("alkyne_dir") is not None:
+            b_dict["alkyne_dir"] = _validate_alkyne_dir_value(b_dict["alkyne_dir"], path=f"{b_path}.alkyne_dir")
         if "orientations" in b_dict:
             b_dict["orientations"] = _validate_orientations(b_dict["orientations"], path=f"{b_path}.orientations")
         if "substituent_spheres" in b_dict:
             b_dict["substituent_spheres"] = _validate_substituent_spheres(
                 b_dict["substituent_spheres"], path=f"{b_path}.substituent_spheres"
             )
+        if allow_canvas_fields:
+            for ckey in ("x_bl", "y_bl"):
+                if ckey in b_dict and b_dict[ckey] is not None:
+                    cv = b_dict[ckey]
+                    if isinstance(cv, bool) or not isinstance(cv, (int, float)):
+                        raise ValueError(f"Field '{b_path}.{ckey}' must be a number.")
+                    b_dict[ckey] = float(cv)
+            if "anchor" in b_dict and b_dict["anchor"] is not None:
+                anc = str(b_dict["anchor"]).strip().lower()
+                if anc not in _ALLOWED_CANVAS_ANCHORS:
+                    raise ValueError(
+                        f"Invalid anchor {b_dict['anchor']!r} in '{b_path}.anchor'; expected 'center' or 'top_left'."
+                    )
+                b_dict["anchor"] = "top_left" if anc in ("top_left", "top-left", "topleft") else "center"
+            if b_dict.get("smiles"):
+                if Chem.MolFromSmiles(str(b_dict["smiles"])) is None:
+                    raise ValueError(f"Invalid SMILES in '{b_path}.smiles': {b_dict['smiles']!r}")
+            if b_dict.get("generic_haworth") is not None:
+                b_dict["generic_haworth"] = validate_generic_haworth_spec(
+                    b_dict["generic_haworth"], path=f"{b_path}.generic_haworth"
+                )
         if b_dict.get("scene") is not None:
             b_dict["scene"] = normalize_and_validate_scene(b_dict["scene"], path=f"{b_path}.scene")
         for nested_ik in ("intent", "display_intent"):
@@ -876,39 +1218,28 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
             if not isinstance(sc[list_key], list):
                 raise ValueError(f"Field '{path}.{list_key}' must be a list.")
             norm_list: List[Any] = []
+            is_canvas_blocks = (kind == "canvas" and list_key == "blocks")
             for idx, blk in enumerate(sc[list_key]):
                 if not isinstance(blk, dict):
                     raise ValueError(f"Entry '{path}.{list_key}[{idx}]' must be a dict.")
                 b_path = f"{path}.{list_key}[{idx}]"
                 if "children" in blk and "scene" not in blk:
-                    reject_unknown_keys(blk, _SCENE_ALLOWED_KEYS | _SUBBLOCK_ALLOWED_KEYS, b_path)
+                    allowed_nested = _SCENE_ALLOWED_KEYS | (_CANVAS_BLOCK_ALLOWED_KEYS if is_canvas_blocks else _SUBBLOCK_ALLOWED_KEYS)
+                    reject_unknown_keys(blk, allowed_nested, b_path)
                     blk_n = normalize_and_validate_scene(
                         {k: v for k, v in blk.items() if k in _SCENE_ALLOWED_KEYS},
                         path=b_path,
                     )
-                    for k_extra in (
-                        "mol_indices", "card", "balls", "substituent_spheres", "highlights", "annotations", "face_toward", "orientations",
-                        "style_role", "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
-                        "panel_label_style", "boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations", "commentary",
-                    ):
+                    extra_keys = (_CANVAS_BLOCK_ALLOWED_KEYS if is_canvas_blocks else _SUBBLOCK_ALLOWED_KEYS) - {"scene", "children"}
+                    for k_extra in extra_keys:
                         if k_extra in blk:
                             blk_n[k_extra] = blk[k_extra]
-                    if "substituent_spheres" in blk_n:
-                        blk_n["substituent_spheres"] = _validate_substituent_spheres(
-                            blk_n["substituent_spheres"], path=f"{b_path}.substituent_spheres"
-                        )
-                    if "orientations" in blk_n:
-                        blk_n["orientations"] = _validate_orientations(blk_n["orientations"], path=f"{b_path}.orientations")
-                    for nested_ik in ("intent", "display_intent"):
-                        if blk_n.get(nested_ik) is not None:
-                            blk_n[nested_ik] = normalize_and_validate_intent(
-                                blk_n[nested_ik], path=f"{b_path}.{nested_ik}"
-                            )
+                    _normalize_subblock_extras(blk_n, b_path, allow_canvas_fields=is_canvas_blocks)
                     norm_list.append(blk_n)
                 else:
-                    reject_unknown_keys(blk, _SUBBLOCK_ALLOWED_KEYS, b_path)
+                    reject_unknown_keys(blk, _CANVAS_BLOCK_ALLOWED_KEYS if is_canvas_blocks else _SUBBLOCK_ALLOWED_KEYS, b_path)
                     blk_c = dict(blk)
-                    _normalize_subblock_extras(blk_c, b_path)
+                    _normalize_subblock_extras(blk_c, b_path, allow_canvas_fields=is_canvas_blocks)
                     norm_list.append(blk_c)
             sc[list_key] = norm_list
 
@@ -987,6 +1318,12 @@ def normalize_and_validate_intent(data: Optional[Dict[str, Any]], *, path: str =
         if not isinstance(out["abbreviate"], dict):
             raise ValueError(f"Field '{path}.abbreviate' must be a dict.")
         reject_unknown_keys(out["abbreviate"], _ABBREVIATE_ALLOWED_KEYS, f"{path}.abbreviate")
+    if "style_overrides" in out and out["style_overrides"] is not None:
+        out["style_overrides"] = _validate_style_overrides(out["style_overrides"], path=f"{path}.style_overrides")
+    if "scaffolds" in out and out["scaffolds"] is not None:
+        out["scaffolds"] = _validate_scaffolds_value(out["scaffolds"], path=f"{path}.scaffolds")
+    if "alkyne_dir" in out and out["alkyne_dir"] is not None:
+        out["alkyne_dir"] = _validate_alkyne_dir_value(out["alkyne_dir"], path=f"{path}.alkyne_dir")
     if "substituent_spheres" in out:
         out["substituent_spheres"] = _validate_substituent_spheres(
             out["substituent_spheres"], path=f"{path}.substituent_spheres"
@@ -995,12 +1332,14 @@ def normalize_and_validate_intent(data: Optional[Dict[str, Any]], *, path: str =
         out["orientations"] = _validate_orientations(out["orientations"], path=f"{path}.orientations")
     if "oxocarbenium_conformer" in out and out["oxocarbenium_conformer"] is not None:
         out["oxocarbenium_conformer"] = _validate_conformer_value(
-            out["oxocarbenium_conformer"], path=f"{path}.oxocarbenium_conformer", oxocarbenium_only=True
+            out["oxocarbenium_conformer"], path=f"{path}.oxocarbenium_conformer", oxocarbenium_only=False
         )
     if "conformer" in out and out["conformer"] is not None:
         out["conformer"] = _validate_conformer_value(
             out["conformer"], path=f"{path}.conformer", oxocarbenium_only=False
         )
+    if out.get("conformer") is None and out.get("oxocarbenium_conformer") is not None:
+        out["conformer"] = out["oxocarbenium_conformer"]
     if "scene" in out and out["scene"] is not None:
         out["scene"] = normalize_and_validate_scene(out["scene"], path=f"{path}.scene")
     if "style_pack" in out and out["style_pack"] is not None:
@@ -1015,9 +1354,10 @@ def normalize_and_validate_intent(data: Optional[Dict[str, Any]], *, path: str =
 
 @dataclass
 class DisplayIntent:
-    """Zero-coordinate Agent control surface over visual presentation."""
+    """Zero-coordinate Agent control surface over visual presentation (plus optional strong-model escape hatches)."""
 
     style_pack: str = "standard_acs"
+    style_overrides: Optional[Dict[str, Any]] = None
     style_role: Optional[str] = None
     color: Optional[str] = None
     abbreviate: Dict[str, Any] = field(
@@ -1028,6 +1368,8 @@ class DisplayIntent:
     orientations: Dict[str, Any] = field(default_factory=dict)
     oxocarbenium_conformer: Optional[str] = None
     conformer: Optional[str] = None
+    scaffolds: Optional[Any] = None
+    alkyne_dir: Optional[str] = None
     layout_policy: Optional[str] = None
     highlights: List[Dict[str, Any]] = field(default_factory=list)
     annotations: List[Dict[str, Any]] = field(default_factory=list)
@@ -1035,13 +1377,19 @@ class DisplayIntent:
     align_core: Optional[bool] = None
     scene: Dict[str, Any] = field(default_factory=lambda: {"kind": "single", "per_row": 4, "arrows": []})
 
+    def __post_init__(self) -> None:
+        if self.conformer is None and self.oxocarbenium_conformer is not None:
+            self.conformer = self.oxocarbenium_conformer
+
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "DisplayIntent":
         if not data:
             return cls()
         clean = normalize_and_validate_intent(data)
+        so_val = clean.get("style_overrides")
         return cls(
             style_pack=str(clean.get("style_pack", "standard_acs")),
+            style_overrides=dict(so_val) if isinstance(so_val, dict) else None,
             style_role=clean.get("style_role"),
             color=clean.get("color"),
             abbreviate=dict(clean.get("abbreviate", {"auto_fold": True, "expand": [], "force_abbreviate": {}})),
@@ -1050,6 +1398,8 @@ class DisplayIntent:
             orientations=dict(clean.get("orientations", {})),
             oxocarbenium_conformer=clean.get("oxocarbenium_conformer"),
             conformer=clean.get("conformer"),
+            scaffolds=clean.get("scaffolds"),
+            alkyne_dir=clean.get("alkyne_dir"),
             layout_policy=clean.get("layout_policy"),
             highlights=list(clean.get("highlights", [])),
             annotations=list(clean.get("annotations", [])),

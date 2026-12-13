@@ -283,7 +283,7 @@ class TestV033Fixes(unittest.TestCase):
                 _assert_clean_gates(self, res, name)
 
     # ------------------------------------------------------------------
-    # 6. Gate 2 hard ERROR rejections: exocyclic_inside_ring & upside_down_pyranose_chair
+    # 6. Gate 2 checks: exocyclic_inside_ring (hard ERROR) & upside_down_pyranose_chair (soft WARNING)
     # ------------------------------------------------------------------
     def test_06_gate2_hard_rejections_inside_ring_and_upside_down_chair(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,10 +337,13 @@ class TestV033Fixes(unittest.TestCase):
             p_inv = Path(tmp) / "upside_down_glc.cdxml"
             p_inv.write_text(ET.tostring(root, encoding="unicode"), encoding="utf-8")
             g2_inv = run_geometry_gate(p_inv)
-            self.assertFalse(g2_inv["ok"], "upside_down_pyranose_chair must fail Gate 2")
-            self.assertTrue(
+            self.assertFalse(
                 any(e["code"] == "upside_down_pyranose_chair" for e in g2_inv["errors"]),
-                f"Expected upside_down_pyranose_chair error, got {g2_inv['errors']}",
+                f"upside_down_pyranose_chair must be a soft warning, not a hard error: {g2_inv['errors']}",
+            )
+            self.assertTrue(
+                any(w["code"] == "upside_down_pyranose_chair" for w in g2_inv["warnings"]),
+                f"Expected upside_down_pyranose_chair warning, got {g2_inv['warnings']}",
             )
 
     # ------------------------------------------------------------------

@@ -4,6 +4,34 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-14
+
+### Added
+- **Four Strong-Model Escape Hatches (`core/ir.py`, `layout/mol_assembler.py`, `layout/scene_layout.py`, `layout/scene_primitives.py`, `recipe.py`, `mcp_server.py`)**:
+  - **`style_overrides`**: Inline per-figure and per-item overrides for `bond_length`, `label_size`, `caption_size`, `line_width`, `bold_width`, `label_font_name`, `caption_font_name`, `tight_canvas`, `colors`, `minimal_thesis`, `panel_label_style`, `cycle_box_nodes`, `cycle_show_center_title`, and `suppress_decorations`.
+  - **`scaffolds` Bypass, Explicit `AtomIR(x, y)` Coordinates & `alkyne_dir`**: Set `scaffolds: false` (or `"none"` / `"coordgen_only"`) to render flat RDKit CoordGen 2D layouts without automatic chair/Haworth/anhydride rewriting; pass optional explicit `x`/`y` coordinates on `AtomIR` (preserved cleanly through `ir_from_dict` and `_assemble_core`); choose `alkyne_dir: "up" | "down" | "auto"` to orient unfolded ortho-alkynylbenzoate (`ABz`) esters cleanly upward or downward.
+  - **Freeform `scene.kind: "canvas"`**: Place inline molecules, sub-scenes, or text blocks at exact `(x_bl, y_bl)` coordinates (`anchor: "center" | "top_left"`), connect them via block-index or explicit BL-coordinate `arrows` (straight or curved), and layer `annotations` with automatic tight canvas bounds.
+  - **Generic Primitive `annotations`**: Added general-purpose `text`, `line`, `box`, and `arrow` annotations in `apply_annotations` alongside chemistry-specific overlays (`orbital_2p`, `noesy`, `curved_arrow`, `bracket`, `markush_pg`, etc.).
+
+### Changed
+- **Single-Source Schema Truth, Unified Controls & Slimmed `SKILL.md` (`core/ir.py`, `mcp_server.py`, `recipe.py`, `layout/scene_layout.py`, `layout/scene_primitives.py`, `SKILL.md`)**:
+  - Consolidated `SCENE_CATALOG` (`16` scene kinds including `canvas`, `generic_haworth`, and `substituent_legend`), `SCENE_KINDS`, `ZERO_MOLECULE_SCENE_KINDS`, `STYLE_PACK_ENUM` (including `thesis_minimal`), and `INTENT_KEYS` as a single source of truth in `core/ir.py`; removed legacy compatibility shims and advertised `generic_haworth`, `style_overrides`, `scaffolds`, `alkyne_dir`, and `target_scale_mmol` directly in `mcp_server.py`.
+  - Dynamically validated `conformer` against all `29` canonical `RING_TEMPLATES` keys plus shorthand aliases, with automatic `oxocarbenium_conformer` → `conformer` normalization across `DisplayIntent`, `orientations`, and recipe items.
+  - Unified `scene.legend` (`kind: "sphere_def" | "text_def"`, with `legend_box` and `substituent_legend` retained as aliases) and expanded `substituent_spheres` targeting (`site`, `position`, `role`, `attach_atom`, `target`, `style: "sshaded" | "oval"`).
+  - Slimmed `SKILL.md` to ~1,000 words for faster agent context loading while preserving the complete coaching protocol, 6 MCP tools, 29 ring templates, 74 abbreviations, and 4 escape hatches.
+- **Gate 2 False-Positive Calibration & Peer Typography Check (`gates/geometry_gate.py`)**:
+  - Extended `_fit_chair_canonical` to recognize all 6 oxocarbenium conformer families (`4C1`, `1C4`, `4E`, `4H3`, `3H4`, `4H3_sideon`, `3H4_sideon`, `B25`).
+  - Widened dashed/partial TS & non-covalent bond length bounds to `0.50–2.25 BL`; scoped `glycosidic_bridge_linear` strictly to sugar-like rings so diaryl ethers (`Ph–O–Ph`) never trigger false positives; scoped `exocyclic_inside_ring` hard errors to sugar rings (soft `WARNING` for organometallic/chelate rings); calibrated borderline `wrong_side_group_label` (`-0.58 <= dx/L < -0.45`) and `upside_down_pyranose_chair` to soft `WARNING`; and added soft `WARNING` `inconsistent_peer_text_style` for parallel peer captions while remaining silent on vertically stacked title + subtitle pairs.
+
+### Fixed
+- **Directional Glyph-Box Bond Trimming & Explicit Heteroatom Anchoring (`canvas/vector_doc.py`)**:
+  - Replaced coarse fixed-radius bond trimming with directional ray-vs-glyph-box trimming (`~2.0 pt` visual ink-to-ink gap), added fallback centering for explicit `<n Element="8"><t><s>O</s></t></n>` nodes lacking `<t p="...">`, and centered vertical parenthesized labels such as `P=(O)` so vertical double bonds never pierce glyph ink.
+- **Folded Pseudo-Ring Terminal `C=C` Double-Bond Bias (`canvas/vector_doc.py`)**:
+  - Updated `_compute_double_side_hint` to inspect 2–4 hop chain geometry on folded terminal alkenes (e.g. n-pentenyl pseudo-rings) so the parallel double-bond stroke biases cleanly toward the concave interior.
+- **Anti-Collinear `1,2`-Orthoester Geometry & `ABz` Alkyne Direction (`scaffolds/pyranose_chair.py`, `layout/mol_assembler.py`)**:
+  - Upgraded `1,2-orthoester` dioxolane placement on `4C1` pyranose chairs to a regular-pentagon ring with narrow-V ketal substituents (`>= 22°` clear of upper `O–Ck` ring-bond extensions).
+  - Added `_orient_abz_alkyne_dir` to cleanly orient unfolded ortho-alkynylbenzoate (`ABz`) esters upward or downward when `alkyne_dir` is specified.
+
 ## [0.4.3] - 2026-12-13
 
 ### Added

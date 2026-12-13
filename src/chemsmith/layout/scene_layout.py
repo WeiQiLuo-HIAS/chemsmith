@@ -14,6 +14,8 @@ from ..core.ir import (
     GroupBoxIR,
     MotifTagIR,
     StereoIR,
+    ZERO_MOLECULE_SCENE_KINDS,
+    ir_from_dict,
     ir_from_generic_haworth,
     ir_from_smiles,
     normalize_and_validate_scene,
@@ -47,6 +49,7 @@ from .scene_primitives import (
     apply_slide_header as _apply_slide_header,
     apply_substituent_spheres as _apply_substituent_spheres,
     attach_substituent_legend_to_scene as _attach_substituent_legend_to_scene,
+    build_curved_arrow_spec as _build_curved_arrow_spec,
     build_generic_haworth_molecule as _build_generic_haworth_molecule,
     build_optimization_table as _build_optimization_table,
     build_substituent_legend_box as _build_substituent_legend_box,
@@ -104,19 +107,7 @@ def _resolve_scope_item_ir(spec: Any, prefix: str = "sc") -> ChemIR:
             ir = ir_from_generic_haworth(spec["generic_haworth"], prefix=prefix)
         elif spec.get("ir") is not None:
             raw = spec["ir"]
-            if isinstance(raw, ChemIR):
-                ir = raw
-            else:
-                ir = ChemIR(
-                    atoms=[AtomIR(**a) for a in raw.get("atoms", [])],
-                    bonds=[BondIR(**b) for b in raw.get("bonds", [])],
-                    stereo=[StereoIR(**s) for s in raw.get("stereo", [])],
-                    groups=[GroupBoxIR(**g) for g in raw.get("groups", [])],
-                    motifs=[MotifTagIR(**m) for m in raw.get("motifs", [])],
-                    identity=dict(raw.get("identity", {})),
-                    issues=list(raw.get("issues", [])),
-                    provenance=dict(raw.get("provenance", {})),
-                )
+            ir = raw if isinstance(raw, ChemIR) else ir_from_dict(raw)
         elif spec.get("sugar_spec") is not None:
             ir = compile_sugar_spec(spec["sugar_spec"])
         elif spec.get("smiles"):
@@ -404,8 +395,52 @@ def _slice_orientations_for_subset(
     return sliced, g_fur, g_pyr
 
 
+def _merge_style_overrides(
+    base: Optional[Dict[str, Any]],
+    override: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    if not base and not override:
+        return None
+    out: Dict[str, Any] = dict(base or {})
+    if isinstance(out.get("colors"), dict):
+        out["colors"] = dict(out["colors"])
+    for k, v in (override or {}).items():
+        if v is None:
+            continue
+        if k == "colors" and isinstance(v, dict):
+            merged_cols = dict(out.get("colors") or {})
+            merged_cols.update(v)
+            out["colors"] = merged_cols
+        else:
+            out[k] = v
+    return out or None
+
+
+def _apply_style_overrides(style: Dict[str, Any], overrides: Optional[Dict[str, Any]]) -> None:
+    """Apply per-figure inline style_overrides cleanly onto a shallow copy of the loaded style dict."""
+    if not isinstance(overrides, dict) or not overrides:
+        return
+    colors_dict = dict(style.get("colors") or {"bg": "#FFFFFF", "fg": "#000000"})
+    cidx_map = {str(k): int(v) for k, v in (style.get("color_indices") or {"bg": 2, "fg": 3}).items()}
+    for k, v in overrides.items():
+        if v is None:
+            continue
+        if k == "colors" and isinstance(v, dict):
+            next_idx = max(cidx_map.values(), default=25) + 1
+            for cname, chex in v.items():
+                cs = str(cname)
+                colors_dict[cs] = str(chex)
+                if cs not in cidx_map:
+                    cidx_map[cs] = next_idx
+                    next_idx += 1
+        else:
+            style[k] = v
+    style["colors"] = colors_dict
+    style["color_indices"] = cidx_map
+
+
 def _extract_item_style_overrides(item: Any, *, allow_direct_color: bool = True) -> Dict[str, Any]:
-    """Extract DisplayIntent style_role/color/substituent_spheres/intent overrides from an item or block dict."""
+    """Extract DisplayIntent style_role/color/balls/substituent_spheres/conformer/escape-hatch overrides."""
     if not isinstance(item, dict):
         return {}
     out: Dict[str, Any] = {}
@@ -415,8 +450,16 @@ def _extract_item_style_overrides(item: Any, *, allow_direct_color: bool = True)
             out.update(sub)
     if item.get("style_role") is not None and "style_role" not in out:
         out["style_role"] = item["style_role"]
+    if item.get("style_overrides") is not None:
+        out["style_overrides"] = _merge_style_overrides(out.get("style_overrides"), item["style_overrides"])
+    if item.get("scaffolds") is not None and "scaffolds" not in out:
+        out["scaffolds"] = item["scaffolds"]
+    if item.get("alkyne_dir") is not None and "alkyne_dir" not in out:
+        out["alkyne_dir"] = item["alkyne_dir"]
     if allow_direct_color and item.get("color") is not None and "color" not in out:
         out["color"] = item["color"]
+    if item.get("balls") is not None and "balls" not in out:
+        out["balls"] = list(item["balls"])
     if item.get("substituent_spheres") is not None and "substituent_spheres" not in out:
         raw_ss = item["substituent_spheres"]
         out["substituent_spheres"] = [raw_ss] if isinstance(raw_ss, dict) else list(raw_ss)
@@ -424,6 +467,8 @@ def _extract_item_style_overrides(item: Any, *, allow_direct_color: bool = True)
         out["oxocarbenium_conformer"] = item["oxocarbenium_conformer"]
     if item.get("conformer") is not None and "conformer" not in out:
         out["conformer"] = item["conformer"]
+    if out.get("conformer") is None and out.get("oxocarbenium_conformer") is not None:
+        out["conformer"] = out["oxocarbenium_conformer"]
     return out
 
 
@@ -439,47 +484,36 @@ def _build_display_intent(
     face_toward: List[Dict[str, Any]],
     align_core: Optional[bool],
     scene: Dict[str, Any],
+    style_overrides: Optional[Dict[str, Any]] = None,
     style_role: Optional[str] = None,
     color: Optional[Any] = None,
     substituent_spheres: Optional[List[Dict[str, Any]]] = None,
     oxocarbenium_conformer: Optional[str] = None,
     conformer: Optional[str] = None,
+    scaffolds: Optional[Any] = None,
+    alkyne_dir: Optional[str] = None,
 ) -> DisplayIntent:
-    kwargs: Dict[str, Any] = {
-        "style_pack": style_pack,
-        "abbreviate": abbreviate,
-        "balls": balls,
-        "orientations": orientations,
-        "layout_policy": layout_policy,
-        "highlights": highlights,
-        "annotations": annotations,
-        "face_toward": face_toward,
-        "align_core": align_core,
-        "scene": scene,
-    }
-    dc_fields = getattr(DisplayIntent, "__dataclass_fields__", {})
-    if "style_role" in dc_fields:
-        kwargs["style_role"] = style_role
-    if "color" in dc_fields:
-        kwargs["color"] = color
-    if "substituent_spheres" in dc_fields:
-        kwargs["substituent_spheres"] = list(substituent_spheres or [])
-    if "oxocarbenium_conformer" in dc_fields:
-        kwargs["oxocarbenium_conformer"] = oxocarbenium_conformer
-    if "conformer" in dc_fields:
-        kwargs["conformer"] = conformer
-    di = DisplayIntent(**kwargs)
-    if "style_role" not in dc_fields and style_role is not None:
-        setattr(di, "style_role", style_role)
-    if "color" not in dc_fields and color is not None:
-        setattr(di, "color", color)
-    if "substituent_spheres" not in dc_fields and substituent_spheres is not None:
-        setattr(di, "substituent_spheres", list(substituent_spheres))
-    if "oxocarbenium_conformer" not in dc_fields and oxocarbenium_conformer is not None:
-        setattr(di, "oxocarbenium_conformer", oxocarbenium_conformer)
-    if "conformer" not in dc_fields and conformer is not None:
-        setattr(di, "conformer", conformer)
-    return di
+    eff_conf = conformer if conformer is not None else oxocarbenium_conformer
+    return DisplayIntent(
+        style_pack=style_pack,
+        style_overrides=dict(style_overrides) if isinstance(style_overrides, dict) else None,
+        style_role=style_role,
+        color=color,
+        abbreviate=abbreviate,
+        balls=balls,
+        substituent_spheres=list(substituent_spheres or []),
+        orientations=orientations,
+        oxocarbenium_conformer=oxocarbenium_conformer,
+        conformer=eff_conf,
+        scaffolds=scaffolds,
+        alkyne_dir=alkyne_dir,
+        layout_policy=layout_policy,
+        highlights=highlights,
+        annotations=annotations,
+        face_toward=face_toward,
+        align_core=align_core,
+        scene=scene,
+    )
 
 
 def _sub_intent(
@@ -490,9 +524,14 @@ def _sub_intent(
 ) -> DisplayIntent:
     eff_orients = _merge_orientations(parent.orientations, override.get("orientations", {}))
     eff_style_role = override.get("style_role", getattr(parent, "style_role", None))
+    eff_style_ov = _merge_style_overrides(getattr(parent, "style_overrides", None), override.get("style_overrides"))
     eff_color = override.get("color", getattr(parent, "color", None))
     eff_oxo_conf = override.get("oxocarbenium_conformer", getattr(parent, "oxocarbenium_conformer", None))
     eff_conf = override.get("conformer", getattr(parent, "conformer", None))
+    if eff_conf is None and eff_oxo_conf is not None:
+        eff_conf = eff_oxo_conf
+    eff_scaffolds = override.get("scaffolds", getattr(parent, "scaffolds", None))
+    eff_alkyne_dir = override.get("alkyne_dir", getattr(parent, "alkyne_dir", None))
     raw_sp = override.get("substituent_spheres")
     if raw_sp is not None:
         eff_spheres = [raw_sp] if isinstance(raw_sp, dict) else list(raw_sp)
@@ -500,6 +539,7 @@ def _sub_intent(
         eff_spheres = list(getattr(parent, "substituent_spheres", []) or [])
     return _build_display_intent(
         style_pack=str(override.get("style_pack", parent.style_pack)),
+        style_overrides=eff_style_ov,
         abbreviate={**parent.abbreviate, **override.get("abbreviate", {})},
         balls=list(override.get("balls", per_mol_balls if per_mol_balls is not None else parent.balls)),
         orientations=eff_orients,
@@ -514,6 +554,8 @@ def _sub_intent(
         substituent_spheres=eff_spheres,
         oxocarbenium_conformer=eff_oxo_conf,
         conformer=eff_conf,
+        scaffolds=eff_scaffolds,
+        alkyne_dir=eff_alkyne_dir,
     )
 
 
@@ -1344,6 +1386,7 @@ def _assemble_nested_mol_list(
         ir_i = _resolve_scope_item_ir(sp, prefix=f"{prefix}{idx + 1}_")
         mi = _build_display_intent(
             style_pack=intent.style_pack,
+            style_overrides=getattr(intent, "style_overrides", None),
             abbreviate=intent.abbreviate,
             balls=[],
             orientations={},
@@ -1355,6 +1398,10 @@ def _assemble_nested_mol_list(
             scene=intent.scene,
             style_role=getattr(intent, "style_role", None),
             color=getattr(intent, "color", None),
+            conformer=getattr(intent, "conformer", None),
+            oxocarbenium_conformer=getattr(intent, "oxocarbenium_conformer", None),
+            scaffolds=getattr(intent, "scaffolds", None),
+            alkyne_dir=getattr(intent, "alkyne_dir", None),
         )
         item_ov = _extract_item_style_overrides(sp)
         if item_ov:
@@ -1764,6 +1811,11 @@ def _is_sphere_legend_spec(leg_spec: Any, *, key_name: str, scene_kind: str) -> 
     """Return True when a legend spec requests a native sShaded sphere substituent legend box."""
     if not isinstance(leg_spec, dict):
         return False
+    explicit_kind = str(leg_spec.get("kind") or "").strip().lower()
+    if explicit_kind == "sphere_def":
+        return True
+    if explicit_kind == "text_def":
+        return False
     if key_name == "substituent_legend":
         return True
     if str(leg_spec.get("style") or "").strip().lower() in ("sphere", "sshaded", "orbital", "substituent"):
@@ -2164,25 +2216,6 @@ def _layout_minimal_scope_grid(
     )
 
 
-_V040_SCENE_EXTRA_KEYS = frozenset({
-    "center_last_row",
-    "rx_bl",
-    "ry_bl",
-    "elliptical",
-    "max_box_width_bl",
-    "panel_label",
-    "label",
-    "style_role",
-})
-_V040_BLOCK_EXTRA_KEYS = frozenset({
-    "style_role",
-    "color",
-    "intent",
-    "display_intent",
-    "panel_label",
-    "label",
-    "title",
-})
 _PANEL_LABEL_RE = re.compile(r"^\s*(?:\*\*|\*)?\s*(?:\([a-zA-Z0-9]+\)|[a-zA-Z]\))\s*")
 _PANEL_LETTER_PAREN_RE = re.compile(
     r"^\s*\(([a-zA-Z])\)(?:\s+.*|\s*[:.\u2013\u2014]\s*.*|\s+-\s*.*)?$"
@@ -2339,81 +2372,6 @@ def _attach_panel_label_caption(
     }
     bx.scene.captions.append(cap_pl)
     return cap_pl
-
-
-def _strip_v040_scene_extras(raw: Any) -> Tuple[Any, Dict[str, Any]]:
-    if not isinstance(raw, dict):
-        return raw, {}
-    clean = dict(raw)
-    saved: Dict[str, Any] = {}
-    for k in _V040_SCENE_EXTRA_KEYS:
-        if k in clean:
-            val = clean.pop(k)
-            if k in ("center_last_row", "elliptical") and val is not None and not isinstance(val, bool):
-                raise ValueError(f"Field 'scene.{k}' must be a bool.")
-            saved[k] = val
-    for lk in ("blocks", "children"):
-        if isinstance(clean.get(lk), list):
-            new_list: List[Any] = []
-            saved_list: List[Dict[str, Any]] = []
-            for blk in clean[lk]:
-                if not isinstance(blk, dict):
-                    new_list.append(blk)
-                    saved_list.append({})
-                    continue
-                bc = dict(blk)
-                bsav: Dict[str, Any] = {}
-                for bk in _V040_BLOCK_EXTRA_KEYS:
-                    if bk in bc:
-                        bsav[bk] = bc.pop(bk)
-                if "children" in bc and "scene" not in bc:
-                    bc, sc_sav = _strip_v040_scene_extras(bc)
-                    if sc_sav:
-                        bsav["__self_scene__"] = sc_sav
-                elif isinstance(bc.get("scene"), dict):
-                    bc["scene"], sc_sav = _strip_v040_scene_extras(bc["scene"])
-                    if sc_sav:
-                        bsav["__sub_scene__"] = sc_sav
-                new_list.append(bc)
-                saved_list.append(bsav)
-            clean[lk] = new_list
-            if any(saved_list):
-                saved[f"__list_{lk}__"] = saved_list
-    return clean, saved
-
-
-def _restore_v040_scene_extras(norm: Dict[str, Any], saved: Dict[str, Any]) -> Dict[str, Any]:
-    if not saved:
-        return norm
-    out = dict(norm)
-    for k, v in saved.items():
-        if k.startswith("__list_") and k.endswith("__"):
-            lk = k[7:-2]
-            if isinstance(out.get(lk), list):
-                restored_list: List[Any] = []
-                for blk, bsav in zip(out[lk], v):
-                    if isinstance(blk, dict) and bsav:
-                        b2 = dict(blk)
-                        for bk, bv in bsav.items():
-                            if bk == "__self_scene__":
-                                b2 = _restore_v040_scene_extras(b2, bv)
-                            elif bk == "__sub_scene__" and isinstance(b2.get("scene"), dict):
-                                b2["scene"] = _restore_v040_scene_extras(b2["scene"], bv)
-                            else:
-                                b2[bk] = bv
-                        restored_list.append(b2)
-                    else:
-                        restored_list.append(blk)
-                out[lk] = restored_list
-        else:
-            out[k] = v
-    return out
-
-
-def _normalize_scene_with_v040_keys(raw_scene: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    clean, saved = _strip_v040_scene_extras(raw_scene)
-    norm = normalize_and_validate_scene(clean)
-    return _restore_v040_scene_extras(norm, saved)
 
 
 def _box_body_bbox(
@@ -2776,19 +2734,25 @@ def _assemble_scene_impl(
     if bundle is None:
         bundle = load_packs()
     style = dict(bundle.styles.get(intent.style_pack, bundle.styles["standard_acs"]))
+    if isinstance(style.get("colors"), dict):
+        style["colors"] = dict(style["colors"])
+    if isinstance(style.get("color_indices"), dict):
+        style["color_indices"] = dict(style["color_indices"])
+    _apply_style_overrides(style, getattr(intent, "style_overrides", None))
     c_dict_init, c_idx_init = ensure_builtin_colors(style)
     style["colors"] = c_dict_init
     style["color_indices"] = c_idx_init
     bond_len = float(style["bond_length"])
     label_size = float(style["label_size"])
 
-    scene_spec = _normalize_scene_with_v040_keys(intent.scene)
+    scene_spec = normalize_and_validate_scene(intent.scene)
     if "kind" not in scene_spec and ("children" in scene_spec or "blocks" in scene_spec or "layout" in scene_spec):
         scene_spec["kind"] = "composite"
     kind = str(scene_spec.get("kind", "single")).lower()
     per_mol_intents = list(scene_spec.get("per_molecule_intents", []))
     suppress_decor = _resolve_suppress_decorations(scene_spec, style)
     panel_label_style = _resolve_panel_label_style(scene_spec, style)
+    all_annotations: List[Dict[str, Any]] = list(intent.annotations or []) + list(scene_spec.get("annotations") or [])
 
     scaffold_registry = default_scaffold_registry()
 
@@ -2836,6 +2800,7 @@ def _assemble_scene_impl(
         }
         leg_intent = _build_display_intent(
             style_pack=str(leg_ov.get("style_pack", intent.style_pack)),
+            style_overrides=_merge_style_overrides(getattr(intent, "style_overrides", None), leg_ov.get("style_overrides")),
             abbreviate=leg_abbr,
             balls=[],
             orientations=leg_orients,
@@ -2847,15 +2812,20 @@ def _assemble_scene_impl(
             scene={"kind": "single"},
             style_role=leg_ov.get("style_role"),
             color=leg_ov.get("color"),
+            scaffolds=leg_ov.get("scaffolds", getattr(intent, "scaffolds", None)),
+            alkyne_dir=leg_ov.get("alkyne_dir", getattr(intent, "alkyne_dir", None)),
         )
         return assemble_molecule(donor_ir, intent=leg_intent, style_override=style, bundle=bundle)
 
     def _maybe_attach_substituent_legend(sc: AssembledScene) -> None:
         raw_sl = scene_spec.get("substituent_legend")
+        raw_leg = scene_spec.get("legend")
         raw_lb = scene_spec.get("legend_box")
         chosen_spec: Optional[Dict[str, Any]] = None
-        if isinstance(raw_sl, dict):
+        if isinstance(raw_sl, dict) and _is_sphere_legend_spec(raw_sl, key_name="substituent_legend", scene_kind=kind):
             chosen_spec = raw_sl
+        elif _is_sphere_legend_spec(raw_leg, key_name="legend", scene_kind=kind):
+            chosen_spec = raw_leg
         elif _is_sphere_legend_spec(raw_lb, key_name="legend_box", scene_kind=kind):
             chosen_spec = raw_lb
         if chosen_spec is None:
@@ -2902,9 +2872,9 @@ def _assemble_scene_impl(
         has_mol_idxs_key = "mol_indices" in bdict
         m_idxs = [int(i) for i in bdict.get("mol_indices", []) if 0 <= int(i) < len(irs)]
         sub_kind = str(s_sc.get("kind", "")).lower()
-        is_text_blk = sub_kind in ("text_card", "substituent_legend", "generic_haworth") and not m_idxs
+        is_text_blk = sub_kind in ZERO_MOLECULE_SCENE_KINDS and not m_idxs
         if is_text_blk:
-            s_irs: List[ChemIR] = [] if sub_kind in ("text_card", "generic_haworth") else list(irs)
+            s_irs: List[ChemIR] = [] if sub_kind in ("text_card", "generic_haworth", "canvas") else list(irs)
             orig_indices: List[int] = []
             s_pmis: List[Dict[str, Any]] = []
         elif m_idxs:
@@ -2950,6 +2920,7 @@ def _assemble_scene_impl(
             blk_spheres = list(getattr(intent, "substituent_spheres", []) or [])
         b_in = _build_display_intent(
             style_pack=str(blk_ov.get("style_pack", intent.style_pack)),
+            style_overrides=_merge_style_overrides(getattr(intent, "style_overrides", None), blk_ov.get("style_overrides")),
             abbreviate={**intent.abbreviate, **blk_ov.get("abbreviate", {})},
             balls=list(bdict.get("balls", blk_ov.get("balls", intent.balls if not s_pmis else []))),
             orientations=_merge_orientations(sub_orients, blk_ov.get("orientations", {})),
@@ -2964,6 +2935,8 @@ def _assemble_scene_impl(
             substituent_spheres=blk_spheres,
             oxocarbenium_conformer=blk_ov.get("oxocarbenium_conformer", getattr(intent, "oxocarbenium_conformer", None)),
             conformer=blk_ov.get("conformer", getattr(intent, "conformer", None)),
+            scaffolds=blk_ov.get("scaffolds", getattr(intent, "scaffolds", None)),
+            alkyne_dir=blk_ov.get("alkyne_dir", getattr(intent, "alkyne_dir", None)),
         )
         sc_res = _assemble_scene_impl(
             s_irs,
@@ -2982,8 +2955,9 @@ def _assemble_scene_impl(
         _apply_slide_header(sc, scene_spec.get("slide_header"), style, bond_len, label_size)
         _apply_slide_frame(sc, scene_spec.get("slide_frame"), style, bond_len, label_size)
 
-    def _finalize_scene(sc: AssembledScene) -> AssembledScene:
-        sc.meta["tight_canvas"] = bool(scene_spec.get("tight_canvas", style.get("tight_canvas", False)))
+    def _finalize_scene(sc: AssembledScene, *, default_tight: Optional[bool] = None) -> AssembledScene:
+        tight_fallback = default_tight if default_tight is not None else style.get("tight_canvas", False)
+        sc.meta["tight_canvas"] = bool(scene_spec.get("tight_canvas", tight_fallback))
         sc.meta["canvas_pad_pt"] = float(scene_spec.get("canvas_pad_pt", style.get("canvas_pad_pt", 14.0)))
         sc.meta["has_slide_frame"] = bool(scene_spec.get("slide_frame")) and not suppress_decor
         if flatten_affiliated:
@@ -2992,9 +2966,240 @@ def _assemble_scene_impl(
                 cap.pop("_caption_role", None)
         return sc
 
+    if kind == "canvas":
+        canvas_blocks = list(scene_spec.get("blocks", []))
+        canvas_boxes: List[Box] = []
+        canvas_bboxes: List[Tuple[float, float, float, float]] = []
+        cur_fur_c, cur_pyr_c = 0, 0
+        for idx_cb, blk in enumerate(canvas_blocks):
+            blk_title = blk.get("title")
+            blk_sub = blk.get("subtitle")
+            blk_yld = blk.get("yield")
+            sub_txt = ""
+            if blk_sub is not None and str(blk_sub) and blk_yld is not None and str(blk_yld):
+                sub_txt = f"{blk_sub} ({blk_yld})"
+            elif blk_sub is not None and str(blk_sub):
+                sub_txt = str(blk_sub)
+            elif blk_yld is not None and str(blk_yld):
+                sub_txt = str(blk_yld)
+
+            has_inline_mol = any(
+                blk.get(k) is not None for k in ("smiles", "sugar_spec", "ir", "generic_haworth")
+            )
+            if has_inline_mol:
+                ir_cb = _resolve_scope_item_ir(blk, prefix=f"cv{idx_cb}_")
+                sub_sc_cb = dict(blk.get("scene")) if isinstance(blk.get("scene"), dict) else {"kind": "single"}
+                if blk.get("titles") and "titles" not in sub_sc_cb:
+                    sub_sc_cb["titles"] = list(blk["titles"])
+                elif blk_title is not None and str(blk_title) and not sub_sc_cb.get("titles"):
+                    sub_sc_cb["titles"] = [str(blk_title)]
+                if blk.get("subtitles") and "subtitles" not in sub_sc_cb:
+                    sub_sc_cb["subtitles"] = list(blk["subtitles"])
+                elif sub_txt and not sub_sc_cb.get("subtitles"):
+                    sub_sc_cb["subtitles"] = [sub_txt]
+                blk_ov_c = _extract_item_style_overrides(blk, allow_direct_color=True)
+                sp_cb_raw = blk.get("substituent_spheres", blk_ov_c.get("substituent_spheres"))
+                sp_cb = ([sp_cb_raw] if isinstance(sp_cb_raw, dict) else list(sp_cb_raw)) if sp_cb_raw is not None else list(getattr(intent, "substituent_spheres", []) or [])
+                cb_in = _build_display_intent(
+                    style_pack=str(blk_ov_c.get("style_pack", intent.style_pack)),
+                    style_overrides=_merge_style_overrides(getattr(intent, "style_overrides", None), blk_ov_c.get("style_overrides")),
+                    abbreviate={**intent.abbreviate, **blk_ov_c.get("abbreviate", {})},
+                    balls=list(blk.get("balls", blk_ov_c.get("balls", intent.balls))),
+                    orientations=_merge_orientations(blk.get("orientations") or {}, blk_ov_c.get("orientations") or {}),
+                    layout_policy=blk_ov_c.get("layout_policy", intent.layout_policy),
+                    highlights=list(intent.highlights) + list(blk.get("highlights", [])) + list(blk_ov_c.get("highlights", [])),
+                    annotations=list(blk.get("annotations", [])),
+                    face_toward=list(blk.get("face_toward", blk_ov_c.get("face_toward", intent.face_toward))),
+                    align_core=blk_ov_c.get("align_core", intent.align_core),
+                    scene=sub_sc_cb,
+                    style_role=blk_ov_c.get("style_role", getattr(intent, "style_role", None)),
+                    color=blk_ov_c.get("color", getattr(intent, "color", None)),
+                    substituent_spheres=sp_cb,
+                    oxocarbenium_conformer=blk_ov_c.get("oxocarbenium_conformer", getattr(intent, "oxocarbenium_conformer", None)),
+                    conformer=blk_ov_c.get("conformer", getattr(intent, "conformer", None)),
+                    scaffolds=blk_ov_c.get("scaffolds", getattr(intent, "scaffolds", None)),
+                    alkyne_dir=blk_ov_c.get("alkyne_dir", getattr(intent, "alkyne_dir", None)),
+                )
+                sc_cb = _assemble_scene_impl([ir_cb], intent=cb_in, bundle=bundle, flatten_affiliated=False)
+            elif blk.get("text") is not None and blk.get("mol") is None and not blk.get("mol_indices") and not blk.get("scene"):
+                t_sz_cb = float(blk.get("size", label_size))
+                t_fc_cb = int(blk.get("face", 0))
+                t_col_cb = _resolve_color_idx(blk.get("color", "fg"), style, default=3)
+                sc_cb = AssembledScene(
+                    style=style,
+                    captions=[{
+                        "text": str(blk["text"]),
+                        "x": 0.0,
+                        "y": 0.0,
+                        "justification": "Center",
+                        "color_idx": t_col_cb,
+                        "face": t_fc_cb,
+                        "size": t_sz_cb,
+                    }],
+                )
+            else:
+                b_copy = {
+                    k: v for k, v in blk.items()
+                    if k not in ("x_bl", "y_bl", "anchor", "mol", "subtitle", "yield", "titles", "subtitles")
+                }
+                if blk.get("mol") is not None and "mol_indices" not in b_copy:
+                    b_copy["mol_indices"] = [int(blk["mol"])]
+                if "children" not in b_copy:
+                    sub_sc_b = dict(b_copy.get("scene") or {"kind": "single"})
+                    if blk.get("titles") and "titles" not in sub_sc_b:
+                        sub_sc_b["titles"] = list(blk["titles"])
+                    elif blk_title is not None and str(blk_title) and not sub_sc_b.get("titles"):
+                        sub_sc_b["titles"] = [str(blk_title)]
+                    if blk.get("subtitles") and "subtitles" not in sub_sc_b:
+                        sub_sc_b["subtitles"] = list(blk["subtitles"])
+                    elif sub_txt and not sub_sc_b.get("subtitles"):
+                        sub_sc_b["subtitles"] = [sub_txt]
+                    b_copy["scene"] = sub_sc_b
+                sc_cb, cur_fur_c, cur_pyr_c = _assemble_subblock(b_copy, fur_offset=cur_fur_c, pyr_offset=cur_pyr_c)
+
+            if blk.get("card") and not _is_block_suppress_decorations(blk, suppress_decor, style):
+                _wrap_card_around_scene(sc_cb, blk["card"], style, bond_len, label_size)
+
+            bx_cb = Box(sc_cb, style, meta=blk)
+            sb_cb = bx_cb.full_bbox(pad=0.0)
+            tx_cb = float(blk.get("x_bl", 0.0)) * bond_len
+            ty_cb = float(blk.get("y_bl", 0.0)) * bond_len
+            anc_cb = str(blk.get("anchor", "center") or "center").strip().lower().replace("-", "_")
+            if anc_cb == "top_left":
+                bx_cb.translate(tx_cb - sb_cb[0], ty_cb - sb_cb[1])
+            else:
+                bx_cb.translate(tx_cb - 0.5 * (sb_cb[0] + sb_cb[2]), ty_cb - 0.5 * (sb_cb[1] + sb_cb[3]))
+            canvas_boxes.append(bx_cb)
+            canvas_bboxes.append(bx_cb.full_bbox(pad=0.0))
+
+        merged_cv = merge_boxes(canvas_boxes, style) if canvas_boxes else AssembledScene(style=style)
+
+        for carr in scene_spec.get("arrows") or []:
+            p0_cv: Optional[Tuple[float, float]] = None
+            p1_cv: Optional[Tuple[float, float]] = None
+            raw_from_bl = carr.get("from_bl") if carr.get("from_bl") is not None else carr.get("p1_bl")
+            raw_to_bl = carr.get("to_bl") if carr.get("to_bl") is not None else carr.get("p2_bl")
+            if isinstance(raw_from_bl, (list, tuple)) and len(raw_from_bl) >= 2:
+                p0_cv = (float(raw_from_bl[0]) * bond_len, float(raw_from_bl[1]) * bond_len)
+            elif "x0_bl" in carr or "y0_bl" in carr:
+                p0_cv = (float(carr.get("x0_bl", 0.0)) * bond_len, float(carr.get("y0_bl", 0.0)) * bond_len)
+            if isinstance(raw_to_bl, (list, tuple)) and len(raw_to_bl) >= 2:
+                p1_cv = (float(raw_to_bl[0]) * bond_len, float(raw_to_bl[1]) * bond_len)
+            elif "x1_bl" in carr or "y1_bl" in carr:
+                p1_cv = (float(carr.get("x1_bl", 0.0)) * bond_len, float(carr.get("y1_bl", 0.0)) * bond_len)
+
+            if p0_cv is None or p1_cv is None:
+                fi_c = carr.get("from_block", carr.get("from"))
+                ti_c = carr.get("to_block", carr.get("to"))
+                if (
+                    isinstance(fi_c, int) and not isinstance(fi_c, bool)
+                    and isinstance(ti_c, int) and not isinstance(ti_c, bool)
+                    and 0 <= fi_c < len(canvas_bboxes) and 0 <= ti_c < len(canvas_bboxes)
+                ):
+                    bf_c, bt_c = canvas_bboxes[fi_c], canvas_bboxes[ti_c]
+                    cf_c = (0.5 * (bf_c[0] + bf_c[2]), 0.5 * (bf_c[1] + bf_c[3]))
+                    ct_c = (0.5 * (bt_c[0] + bt_c[2]), 0.5 * (bt_c[1] + bt_c[3]))
+                    pad_a = 0.30 * bond_len
+                    if abs(ct_c[0] - cf_c[0]) >= abs(ct_c[1] - cf_c[1]):
+                        ym_c = 0.5 * (cf_c[1] + ct_c[1])
+                        if ct_c[0] >= cf_c[0]:
+                            p0_cv = p0_cv or (bf_c[2] + pad_a, ym_c)
+                            p1_cv = p1_cv or (bt_c[0] - pad_a, ym_c)
+                        else:
+                            p0_cv = p0_cv or (bf_c[0] - pad_a, ym_c)
+                            p1_cv = p1_cv or (bt_c[2] + pad_a, ym_c)
+                    else:
+                        xm_c = 0.5 * (cf_c[0] + ct_c[0])
+                        if ct_c[1] >= cf_c[1]:
+                            p0_cv = p0_cv or (xm_c, bf_c[3] + pad_a)
+                            p1_cv = p1_cv or (xm_c, bt_c[1] - pad_a)
+                        else:
+                            p0_cv = p0_cv or (xm_c, bf_c[1] - pad_a)
+                            p1_cv = p1_cv or (xm_c, bt_c[3] + pad_a)
+                else:
+                    if p0_cv is None and isinstance(fi_c, int) and not isinstance(fi_c, bool) and 0 <= fi_c < len(canvas_bboxes):
+                        bf_c = canvas_bboxes[fi_c]
+                        p0_cv = (0.5 * (bf_c[0] + bf_c[2]), 0.5 * (bf_c[1] + bf_c[3]))
+                    if p1_cv is None and isinstance(ti_c, int) and not isinstance(ti_c, bool) and 0 <= ti_c < len(canvas_bboxes):
+                        bt_c = canvas_bboxes[ti_c]
+                        p1_cv = (0.5 * (bt_c[0] + bt_c[2]), 0.5 * (bt_c[1] + bt_c[3]))
+            if p0_cv is None or p1_cv is None:
+                continue
+
+            curv_c = float(carr.get("curvature", 0.0) or 0.0)
+            col_c = _resolve_color_idx(carr.get("color", "fg"), style, default=3)
+            lw_c = float(carr.get("line_width", 1.5))
+            if abs(curv_c) > 1e-3:
+                arr_c_d, apex_c, out_dir_c = _build_curved_arrow_spec(
+                    p0_cv,
+                    p1_cv,
+                    curvature=curv_c,
+                    color_idx=col_c,
+                    double_headed=bool(carr.get("double_headed", False)),
+                    head_type=str(carr.get("head_type", "Full")),
+                    line_type="Dashed" if carr.get("dashed") else "",
+                    line_width=lw_c,
+                    head_size=int(carr.get("head_size", 1000)),
+                )
+                merged_cv.arrows.append(arr_c_d)
+                mid_c = apex_c
+                nx_c, ny_c = out_dir_c
+            else:
+                arrs_cv = build_arrow_dicts(carr, p0_cv, p1_cv, style)
+                for ad in arrs_cv:
+                    if carr.get("dashed"):
+                        ad["line_type"] = "Dashed"
+                    if carr.get("double_headed"):
+                        ad["tail_type"] = ad.get("head_type") or "Full"
+                    if carr.get("head_type") is not None:
+                        ad["head_type"] = str(carr["head_type"])
+                    if carr.get("tail_type") is not None:
+                        ad["tail_type"] = str(carr["tail_type"])
+                    if carr.get("head_size") is not None:
+                        ad["head_size"] = int(carr["head_size"])
+                merged_cv.arrows.extend(arrs_cv)
+                mid_c = (0.5 * (p0_cv[0] + p1_cv[0]), 0.5 * (p0_cv[1] + p1_cv[1]))
+                dx_c, dy_c = p1_cv[0] - p0_cv[0], p1_cv[1] - p0_cv[1]
+                ln_c = math.hypot(dx_c, dy_c) or 1.0
+                if abs(dx_c) >= abs(dy_c):
+                    nx_c, ny_c = 0.0, -1.0
+                else:
+                    nx_c, ny_c = 1.0, 0.0
+
+            lbl_sz_c = float(carr.get("label_size", max(11.0, label_size - 0.5)))
+            top_lbl_c = carr.get("reagent") or carr.get("label")
+            bot_lbl_c = carr.get("condition")
+            if top_lbl_c:
+                just_tc = "Left" if nx_c > 0.5 else ("Right" if nx_c < -0.5 else "Center")
+                off_tc = 0.65 * lbl_sz_c if abs(ny_c) >= abs(nx_c) else 0.40 * bond_len
+                merged_cv.captions.append({
+                    "text": str(top_lbl_c),
+                    "x": mid_c[0] + nx_c * off_tc,
+                    "y": mid_c[1] + ny_c * off_tc + (0.34 * lbl_sz_c if abs(nx_c) > abs(ny_c) else 0.0),
+                    "justification": just_tc,
+                    "color_idx": col_c,
+                    "size": lbl_sz_c,
+                })
+            if bot_lbl_c:
+                just_bc = "Right" if nx_c > 0.5 else ("Left" if nx_c < -0.5 else "Center")
+                off_bc = 1.35 * lbl_sz_c if abs(ny_c) >= abs(nx_c) else 0.40 * bond_len
+                merged_cv.captions.append({
+                    "text": str(bot_lbl_c),
+                    "x": mid_c[0] - nx_c * off_bc,
+                    "y": mid_c[1] - ny_c * off_bc + (0.34 * lbl_sz_c if abs(nx_c) > abs(ny_c) else 0.0),
+                    "justification": just_bc,
+                    "color_idx": 3,
+                    "size": lbl_sz_c,
+                })
+
+        _apply_annotations(merged_cv, all_annotations, style, bond_len, label_size)
+        _maybe_attach_substituent_legend(merged_cv)
+        _apply_scene_decorations(merged_cv, allow_card=True)
+        return _finalize_scene(merged_cv, default_tight=True)
+
     if kind == "text_card":
         sc_tc = _build_text_card(scene_spec, style, bond_len, label_size, AssembledScene)
-        _apply_annotations(sc_tc, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(sc_tc, all_annotations, style, bond_len, label_size)
         _apply_scene_decorations(sc_tc, allow_card=False)
         return _finalize_scene(sc_tc)
 
@@ -3007,7 +3212,7 @@ def _assemble_scene_impl(
             scene_cls=AssembledScene,
             resolve_donor_fn=_resolve_legend_donor,
         )
-        _apply_annotations(sc_sl, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(sc_sl, all_annotations, style, bond_len, label_size)
         _apply_scene_decorations(sc_sl, allow_card=True)
         return _finalize_scene(sc_sl)
 
@@ -3061,7 +3266,7 @@ def _assemble_scene_impl(
                 "_caption_role": "mol_subtitle",
             })
         sc_gh = AssembledScene(style=style, molecules=[gh_mol], captions=gh_caps)
-        _apply_annotations(sc_gh, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(sc_gh, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(sc_gh)
         _apply_scene_decorations(sc_gh, allow_card=True)
         return _finalize_scene(sc_gh)
@@ -3219,7 +3424,7 @@ def _assemble_scene_impl(
                     "size": max(11.0, label_size - 0.5),
                 })
 
-        _apply_annotations(merged_div, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(merged_div, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(merged_div)
         _apply_scene_decorations(merged_div, allow_card=True)
         return _finalize_scene(merged_div)
@@ -3602,7 +3807,7 @@ def _assemble_scene_impl(
                         "justification": "Center", "color_idx": 2, "face": 1, "size": b_sz,
                     })
 
-        _apply_annotations(merged, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(merged, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(merged)
         _apply_scene_decorations(merged, allow_card=True)
         return _finalize_scene(merged)
@@ -3642,6 +3847,7 @@ def _assemble_scene_impl(
         )
         mol_intent = _build_display_intent(
             style_pack=intent.style_pack,
+            style_overrides=getattr(intent, "style_overrides", None),
             abbreviate=intent.abbreviate,
             balls=list(intent.balls),
             orientations=sliced_m,
@@ -3656,6 +3862,8 @@ def _assemble_scene_impl(
             substituent_spheres=list(getattr(intent, "substituent_spheres", []) or []),
             oxocarbenium_conformer=getattr(intent, "oxocarbenium_conformer", None),
             conformer=getattr(intent, "conformer", None),
+            scaffolds=getattr(intent, "scaffolds", None),
+            alkyne_dir=getattr(intent, "alkyne_dir", None),
         )
         if idx_m < len(per_mol_intents) and isinstance(per_mol_intents[idx_m], dict) and per_mol_intents[idx_m]:
             mol_intent = _sub_intent(mol_intent, per_mol_intents[idx_m], intent.scene)
@@ -3759,14 +3967,14 @@ def _assemble_scene_impl(
             dividers=dividers + tbl["dividers"],
             graphics=graphics,
         )
-        _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(scene, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
         _apply_scene_decorations(scene, allow_card=False)
         return _finalize_scene(scene)
 
     if kind == "three_line_scope":
         scene = _layout_three_line_scope(asms, scene_spec, style, bond_len, label_size, AssembledScene)
-        _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(scene, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
         _apply_scene_decorations(scene, allow_card=True)
         return _finalize_scene(scene)
@@ -3782,7 +3990,7 @@ def _assemble_scene_impl(
             dividers=cyc["dividers"],
             graphics=graphics,
         )
-        _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(scene, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
         _apply_scene_decorations(scene, allow_card=True)
         return _finalize_scene(scene)
@@ -3850,7 +4058,7 @@ def _assemble_scene_impl(
                     "_caption_role": "mol_subtitle",
                 })
         scene = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
-        _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(scene, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
         _apply_scene_decorations(scene, allow_card=True)
         return _finalize_scene(scene)
@@ -3926,7 +4134,7 @@ def _assemble_scene_impl(
             captions.extend(tbl["captions"])
 
         scene = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
-        _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(scene, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
         _apply_scene_decorations(scene, allow_card=True)
         return _finalize_scene(scene)
@@ -4081,7 +4289,7 @@ def _assemble_scene_impl(
                 "rect_type": "",
             })
         sc_pg = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
-        _apply_annotations(sc_pg, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(sc_pg, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(sc_pg)
         _apply_scene_decorations(sc_pg, allow_card=False)
         return _finalize_scene(sc_pg)
@@ -4096,7 +4304,7 @@ def _assemble_scene_impl(
             bond_len=bond_len,
             label_size=label_size,
         )
-        _apply_annotations(sc_sg, list(intent.annotations or []), style, bond_len, label_size)
+        _apply_annotations(sc_sg, all_annotations, style, bond_len, label_size)
         _maybe_attach_substituent_legend(sc_sg)
         _apply_scene_decorations(sc_sg, allow_card=True)
         return _finalize_scene(sc_sg)
@@ -4165,7 +4373,7 @@ def _assemble_scene_impl(
                 })
 
     sc_sg = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
-    _apply_annotations(sc_sg, list(intent.annotations or []), style, bond_len, label_size)
+    _apply_annotations(sc_sg, all_annotations, style, bond_len, label_size)
     _maybe_attach_substituent_legend(sc_sg)
     _apply_scene_decorations(sc_sg, allow_card=True)
     return _finalize_scene(sc_sg)

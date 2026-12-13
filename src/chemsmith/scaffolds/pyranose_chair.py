@@ -1943,10 +1943,20 @@ class PyranoseChairPlugin:
                 dot_p = max(-1.0, min(1.0, (vx_c * pref_v[0] + vy_c * pref_v[1]) / ln_c))
                 return math.degrees(math.acos(dot_p))
 
+            ck_subs_pre = [x for x in ir.neighbor_ids(ck) if x not in (oa, ob)]
+            is_12_orthoester = (
+                role_a == "C1"
+                and role_b == "C2"
+                and ir.atom_by_id(oa).element == "O"
+                and ir.atom_by_id(ob).element == "O"
+                and ir.atom_by_id(ck).element == "C"
+                and len(ck_subs_pre) == 2
+                and any(ir.atom_by_id(s_id).element in ("O", "S", "N") for s_id in ck_subs_pre)
+            )
             # Compact squat ChemDraw 1,2-cis dioxolane on 4C1 (e.g. 1,2:3,4-di-O-isopropylidene-alpha-D-Galp):
             # C1->O1 straight down (0, +1.00 BL), C2->O2 tilted slightly left (+116 deg, 1.00 BL),
             # CMe2 squat (+0.275 BL below O1, O1-Ck = O2-Ck = 0.86 BL), methyls splayed (+150 deg / +45 deg).
-            is_compact_12_cis_4c1 = (
+            is_12_cis_4c1_base = (
                 role_a == "C1"
                 and role_b == "C2"
                 and (not is_1c4)
@@ -1955,6 +1965,7 @@ class PyranoseChairPlugin:
                 and (not exo_up_map.get(oa, False))
                 and (not exo_up_map.get(ob, False))
             )
+            is_compact_12_cis_4c1 = is_12_cis_4c1_base and (not is_12_orthoester)
             best_ac = None
             best_sc = -1e9
             if is_compact_12_cis_4c1:
@@ -1968,6 +1979,22 @@ class PyranoseChairPlugin:
                 n12_a, n12_b = (-uy12, ux12), (uy12, -ux12)
                 no12 = n12_a if (n12_a[1] * sgn_y12 >= n12_b[1] * sgn_y12) else n12_b
                 h12 = math.sqrt(max((0.86 * bond_len) ** 2 - (0.5 * d_oo12) ** 2, (0.40 * bond_len) ** 2))
+                pck12 = (mx12 + no12[0] * h12, my12 + no12[1] * h12)
+                best_ac = (poa12, pob12, pck12, no12)
+            elif is_12_cis_4c1_base and is_12_orthoester:
+                # Full regular-pentagon 1,2-orthoester dioxolane (O1-Ck = O2-Ck = 0.96 BL, O1-Ck-O2 ~ 109 deg)
+                # so the narrow downward V substituents on Ck stay >= 24 deg away from 180-deg ring extensions.
+                sgn_y12 = -1.0 if is_xflip else 1.0
+                u_o1_oe = _unit_vec(sgn_y12 * 85.0)
+                u_o2_oe = _unit_vec(sgn_y12 * 118.0)
+                poa12 = (pa0[0] + u_o1_oe[0] * bond_len, pa0[1] + u_o1_oe[1] * bond_len)
+                pob12 = (pb0[0] + u_o2_oe[0] * bond_len, pb0[1] + u_o2_oe[1] * bond_len)
+                d_oo12 = _dist(poa12, pob12) or 1.0
+                mx12, my12 = 0.5 * (poa12[0] + pob12[0]), 0.5 * (poa12[1] + pob12[1])
+                ux12, uy12 = (pob12[0] - poa12[0]) / d_oo12, (pob12[1] - poa12[1]) / d_oo12
+                n12_a, n12_b = (-uy12, ux12), (uy12, -ux12)
+                no12 = n12_a if (n12_a[1] * sgn_y12 >= n12_b[1] * sgn_y12) else n12_b
+                h12 = math.sqrt(max((0.96 * bond_len) ** 2 - (0.5 * d_oo12) ** 2, (0.48 * bond_len) ** 2))
                 pck12 = (mx12 + no12[0] * h12, my12 + no12[1] * h12)
                 best_ac = (poa12, pob12, pck12, no12)
             for leg_tier in (() if best_ac is not None else ((0.96, 1.00, 1.06), (1.12, 1.18, 1.24))):
@@ -2102,6 +2129,37 @@ class PyranoseChairPlugin:
                     sgn_y12 = -1.0 if is_xflip else 1.0
                     # Canonical ChemDraw symmetrically splayed down-left (+150 deg) and down-right (+45 deg) methyls
                     sub_angs = [sgn_y12 * 150.0, sgn_y12 * 45.0]
+                elif is_12_orthoester:
+                    # Narrow V (+-28..35 deg off outward bisector) strictly anti-collinear with upper O-Ck ring bonds
+                    ext_a = math.degrees(math.atan2(pck[1] - poa[1], pck[0] - poa[0]))
+                    ext_b = math.degrees(math.atan2(pck[1] - pob[1], pck[0] - pob[0]))
+                    best_subs = (ck_ang - 29.0, ck_ang + 29.0)
+                    best_sub_sc = (-1, -1e9)
+                    sub_avoid = avoid_pts + [pa0, pb0, poa, pob]
+                    for dt in (0.0, -4.0, +4.0, -8.0, +8.0):
+                        for sp_m in (29.0, 31.0, 28.0, 33.0, 35.0):
+                            a_pair = (ck_ang + dt - sp_m, ck_ang + dt + sp_m)
+                            min_ext_sep = min(
+                                abs(((a_s - ext_r + 180.0) % 360.0) - 180.0)
+                                for a_s in a_pair
+                                for ext_r in (ext_a, ext_b)
+                            )
+                            pts_pair = [
+                                (pck[0] + _unit_vec(a_deg)[0] * bond_len, pck[1] + _unit_vec(a_deg)[1] * bond_len)
+                                for a_deg in a_pair
+                            ]
+                            clr_m = min(
+                                (_dist(mp, ap) / bond_len for mp in pts_pair for ap in sub_avoid),
+                                default=2.0,
+                            )
+                            cand_sc = (
+                                1 if min_ext_sep >= 22.0 else 0,
+                                min(min_ext_sep, 32.0) * 0.05 + min(clr_m, 1.2) - 0.01 * abs(dt) - 0.005 * abs(sp_m - 30.0),
+                            )
+                            if cand_sc > best_sub_sc:
+                                best_sub_sc = cand_sc
+                                best_subs = a_pair
+                    sub_angs = list(best_subs)
                 else:
                     best_subs = (ck_ang - 36.0, ck_ang + 36.0)
                     best_sub_sc = -1e9

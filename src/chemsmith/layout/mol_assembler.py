@@ -265,6 +265,289 @@ def _orient_unspecified_imines_outward(
             coords.update(alt_sub)
 
 
+def _orient_abz_alkyne_dir(
+    *,
+    alkyne_dir: str,
+    coords: Dict[str, Tuple[float, float]],
+    ir: ChemIR,
+    scaffold_hits: List[Tuple[Any, ScaffoldMatch]],
+    adj_kept: Dict[str, List[str]],
+    kept_ids: Set[str],
+    superatoms: Dict[str, FoldedSuperatom],
+    bond_pairs_all: List[Tuple[str, str]],
+    bond_styles: Dict[Tuple[str, str], Dict[str, Any]],
+    crossing_pairs: List[Tuple[Tuple[str, str], Tuple[str, str]]],
+    bond_len: float,
+    label_size: float,
+) -> None:
+    """Orient unfolded ortho-alkynylbenzoate (ABz) esters so C#CR points UP or DOWN relative to the phenyl ring."""
+    alk_dir = str(alkyne_dir or "auto").strip().lower()
+    if alk_dir not in ("up", "down"):
+        return
+
+    core_all: Set[str] = set()
+    for _, m in scaffold_hits:
+        core_all |= set(m.core_atom_ids)
+
+    b_ord_map: Dict[Tuple[str, str], float] = {}
+    for b in ir.bonds:
+        if b.kind in ("hbond", "ionic", "dative"):
+            continue
+        bo = float(b.order or 1.0)
+        b_ord_map[(b.a, b.b)] = bo
+        b_ord_map[(b.b, b.a)] = bo
+
+    known_cross = {
+        tuple(sorted((tuple(sorted(p1)), tuple(sorted(p2)))))
+        for p1, p2 in crossing_pairs
+    }
+    chiral_atoms = {
+        st.atoms[0]
+        for st in ir.stereo
+        if st.kind == "tetrahedral" and st.atoms and st.value in ("R", "S")
+    }
+
+    def _collect_sub(start: str, blocked: str) -> Optional[Set[str]]:
+        sub: Set[str] = set()
+        q = [start]
+        while q:
+            cur = q.pop()
+            if cur in sub:
+                continue
+            if cur in core_all:
+                return None
+            sub.add(cur)
+            for nb in adj_kept.get(cur, ()):
+                if cur == start and nb == blocked:
+                    continue
+                if nb == blocked:
+                    return None
+                if nb not in sub and nb in coords:
+                    q.append(nb)
+        return sub
+
+    def _is_achiral(sub: Set[str]) -> bool:
+        if sub & chiral_atoms:
+            return False
+        for (a_k, b_k), bs_v in bond_styles.items():
+            if (a_k in sub or b_k in sub) and "wedge" in str(bs_v.get("display", "")).lower():
+                return False
+        return True
+
+    def _find_aryl_six_ring(c_ipso: str, blocked: str) -> Optional[List[str]]:
+        # DFS 6-atom all-carbon cycle containing c_ipso with >= 2 double/aromatic bonds
+        found: Optional[List[str]] = None
+
+        def _dfs(path: List[str]) -> None:
+            nonlocal found
+            if found is not None:
+                return
+            cur = path[-1]
+            if len(path) == 6:
+                if c_ipso in adj_kept.get(cur, ()):
+                    dbl_cnt = sum(
+                        1
+                        for k in range(6)
+                        if b_ord_map.get((path[k], path[(k + 1) % 6]), 1.0) >= 1.4
+                    )
+                    if dbl_cnt >= 2:
+                        found = list(path)
+                return
+            for nb in adj_kept.get(cur, ()):
+                if nb == blocked or nb in path or nb not in coords or nb in core_all or nb in superatoms:
+                    continue
+                if ir.atom_by_id(nb).element != "C":
+                    continue
+                _dfs(path + [nb])
+
+        _dfs([c_ipso])
+        return found
+
+    def _reflect_map(src: Dict[str, Tuple[float, float]], keys: Set[str], p0: Tuple[float, float], p1: Tuple[float, float]) -> Dict[str, Tuple[float, float]]:
+        vx, vy = p1[0] - p0[0], p1[1] - p0[1]
+        ln = math.hypot(vx, vy)
+        if ln < 1e-6:
+            return dict(src)
+        ux, uy = vx / ln, vy / ln
+        out = dict(src)
+        for k in keys:
+            dx_k, dy_k = src[k][0] - p0[0], src[k][1] - p0[1]
+            dp = dx_k * ux + dy_k * uy
+            out[k] = (p0[0] + 2.0 * dp * ux - dx_k, p0[1] + 2.0 * dp * uy - dy_k)
+        return out
+
+    def _rotate_map(src: Dict[str, Tuple[float, float]], pivot: Tuple[float, float], rad: float) -> Dict[str, Tuple[float, float]]:
+        return {
+            k: (
+                pivot[0] + _rot_xy((xy[0] - pivot[0], xy[1] - pivot[1]), rad)[0],
+                pivot[1] + _rot_xy((xy[0] - pivot[0], xy[1] - pivot[1]), rad)[1],
+            )
+            for k, xy in src.items()
+        }
+
+    for c_acyl in sorted(kept_ids):
+        if c_acyl not in coords or c_acyl in core_all or c_acyl in superatoms:
+            continue
+        if ir.atom_by_id(c_acyl).element != "C":
+            continue
+        nbs_c = [n for n in adj_kept.get(c_acyl, ()) if n in coords]
+        if len(nbs_c) != 3:
+            continue
+        o_dbls = [
+            n for n in nbs_c
+            if n not in superatoms
+            and ir.atom_by_id(n).element == "O"
+            and abs(b_ord_map.get((c_acyl, n), 1.0) - 2.0) < 0.2
+            and len(adj_kept.get(n, ())) == 1
+        ]
+        o_ests = [
+            n for n in nbs_c
+            if n not in superatoms
+            and ir.atom_by_id(n).element == "O"
+            and abs(b_ord_map.get((c_acyl, n), 1.0) - 1.0) < 0.2
+            and len(adj_kept.get(n, ())) == 2
+        ]
+        c_ipsos = [
+            n for n in nbs_c
+            if n not in superatoms
+            and ir.atom_by_id(n).element == "C"
+            and abs(b_ord_map.get((c_acyl, n), 1.0) - 1.0) < 0.2
+        ]
+        if len(o_dbls) != 1 or len(o_ests) != 1 or len(c_ipsos) != 1:
+            continue
+        o_est = o_ests[0]
+        c_ipso = c_ipsos[0]
+
+        ph_ring = _find_aryl_six_ring(c_ipso, c_acyl)
+        if ph_ring is None:
+            continue
+        ph_set = set(ph_ring)
+        # Look for ortho-alkyne C_ortho - C_alk1 # C_alk2
+        ortho_alk: Optional[Tuple[str, str, str]] = None
+        for c_o in (ph_ring[1], ph_ring[5]):
+            for nb_o in adj_kept.get(c_o, ()):
+                if nb_o in ph_set or nb_o not in coords or nb_o in superatoms:
+                    continue
+                if ir.atom_by_id(nb_o).element != "C":
+                    continue
+                for nb_a in adj_kept.get(nb_o, ()):
+                    if nb_a != c_o and nb_a in coords and b_ord_map.get((nb_o, nb_a), 1.0) >= 2.8:
+                        ortho_alk = (c_o, nb_o, nb_a)
+                        break
+                if ortho_alk is not None:
+                    break
+            if ortho_alk is not None:
+                break
+        if ortho_alk is None:
+            continue
+        _, c_alk1, c_alk2 = ortho_alk
+
+        aryl_sub = _collect_sub(c_ipso, c_acyl)
+        ester_sub = _collect_sub(c_acyl, o_est)
+        if aryl_sub is None or ester_sub is None:
+            continue
+        aryl_ach = _is_achiral(aryl_sub)
+        ester_ach = _is_achiral(ester_sub)
+
+        orig_est = {k: coords[k] for k in ester_sub}
+        cands: List[Tuple[int, Dict[str, Tuple[float, float]]]] = [(0, orig_est)]
+        if aryl_ach:
+            cands.append((1, _reflect_map(orig_est, aryl_sub, orig_est[c_acyl], orig_est[c_ipso])))
+        if ester_ach:
+            swapped = _reflect_map(orig_est, ester_sub, coords[o_est], orig_est[c_acyl])
+            cands.append((2, swapped))
+            if aryl_ach:
+                cands.append((2, _reflect_map(swapped, aryl_sub, swapped[c_acyl], swapped[c_ipso])))
+        if o_est not in core_all:
+            p_donor_id = next((n for n in adj_kept.get(o_est, ()) if n != c_acyl and n in coords), None)
+            p_o = coords[o_est]
+            for deg in (-120.0, 120.0, -60.0, 60.0):
+                rot_e = _rotate_map(orig_est, p_o, math.radians(deg))
+                if p_donor_id is not None:
+                    v1x, v1y = coords[p_donor_id][0] - p_o[0], coords[p_donor_id][1] - p_o[1]
+                    v2x, v2y = rot_e[c_acyl][0] - p_o[0], rot_e[c_acyl][1] - p_o[1]
+                    n1 = math.hypot(v1x, v1y) or 1.0
+                    n2 = math.hypot(v2x, v2y) or 1.0
+                    bend_d = math.degrees(math.acos(max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))))
+                    if not (95.0 <= bend_d <= 150.0):
+                        continue
+                cands.append((3, rot_e))
+                if aryl_ach:
+                    cands.append((3, _reflect_map(rot_e, aryl_sub, rot_e[c_acyl], rot_e[c_ipso])))
+                if ester_ach:
+                    rot_sw = _reflect_map(rot_e, ester_sub, p_o, rot_e[c_acyl])
+                    cands.append((3, rot_sw))
+                    if aryl_ach:
+                        cands.append((3, _reflect_map(rot_sw, aryl_sub, rot_sw[c_acyl], rot_sw[c_ipso])))
+
+        non_sub = [k for k in coords if k not in ester_sub]
+        sub_bonds = [(a, b) for a, b in bond_pairs_all if a in ester_sub or b in ester_sub]
+        ext_bonds = [(a, b) for a, b in bond_pairs_all if a not in ester_sub and b not in ester_sub]
+
+        best_pose: Optional[Dict[str, Tuple[float, float]]] = None
+        best_key: Optional[Tuple[Any, ...]] = None
+        for tier_cost, pose_sub in cands:
+            merged = {**coords, **pose_sub}
+            min_clr = float("inf")
+            for ka in ester_sub:
+                pa = merged[ka]
+                nbs_a = set(adj_kept.get(ka, ()))
+                for kb in non_sub:
+                    if kb in nbs_a:
+                        continue
+                    d_ab = _dist_pt(pa, merged[kb])
+                    if d_ab < min_clr:
+                        min_clr = d_ab
+            cross_cnt = 0
+            for a1, b1 in sub_bonds:
+                if a1 not in merged or b1 not in merged:
+                    continue
+                for a2, b2 in ext_bonds:
+                    if {a1, b1} & {a2, b2} or a2 not in merged or b2 not in merged:
+                        continue
+                    pair_k = tuple(sorted((tuple(sorted((a1, b1))), tuple(sorted((a2, b2))))))
+                    if pair_k in known_cross:
+                        continue
+                    if _seg_intersect(merged[a1], merged[b1], merged[a2], merged[b2]):
+                        cross_cnt += 1
+            lbl_hits = 0
+            all_boxes = collect_label_rects(merged, ir, adj_kept, superatoms, label_size=label_size)
+            sub_boxes = [(oid, otxt, obx) for oid, otxt, obx in all_boxes if oid in ester_sub]
+            ext_boxes = [(oid, otxt, obx) for oid, otxt, obx in all_boxes if oid not in ester_sub]
+            for oid, otxt, obx in all_boxes:
+                if len(otxt) >= 2 and (oid in ester_sub or _label_hits_graph(obx, oid, merged, sub_bonds, pad=1.5)):
+                    if _label_hits_graph(obx, oid, merged, bond_pairs_all, pad=1.5):
+                        lbl_hits += 1
+            for _, _, b_s in sub_boxes:
+                for _, _, b_e in ext_boxes:
+                    if _rects_clearance(b_s, b_e) < 0.5:
+                        lbl_hits += 1
+
+            clean = (cross_cnt == 0 and lbl_hits == 0 and min_clr >= 0.58 * bond_len)
+            y_ph = sum(merged[a][1] for a in ph_ring) / 6.0
+            y_alk = 0.5 * (merged[c_alk1][1] + merged[c_alk2][1])
+            dir_margin = ((y_ph - y_alk) / bond_len) if alk_dir == "up" else ((y_alk - y_ph) / bond_len)
+            dir_ok = dir_margin >= 0.15
+            ys_all = [p[1] for p in merged.values()]
+            span_y_bl = (max(ys_all) - min(ys_all)) / bond_len
+            sc_key = (
+                1 if clean else 0,
+                1 if dir_ok else 0,
+                -cross_cnt,
+                -lbl_hits,
+                round(-span_y_bl, 2) if dir_ok else round(dir_margin, 2),
+                round(dir_margin, 2),
+                -tier_cost,
+                round(min(min_clr / bond_len, 1.5), 2),
+            )
+            if best_key is None or sc_key > best_key:
+                best_key = sc_key
+                best_pose = pose_sub
+
+        if best_pose is not None:
+            coords.update(best_pose)
+
+
 def _apply_face_toward_hints(
     hints: List[Dict[str, Any]],
     coords: Dict[str, Tuple[float, float]],
@@ -1669,21 +1952,45 @@ def _assemble_core(
     bond_len: float,
     label_size: float,
 ) -> AssembledMolecule:
-    anh_asm = _try_assemble_symmetric_anhydride(
-        ir, intent, style, abbr_registry, scaffold_registry, bond_len, label_size
+    non_h_atoms = [a for a in ir.atoms if a.element != "H"]
+    has_explicit_coords = bool(non_h_atoms) and all(
+        getattr(a, "x", None) is not None and getattr(a, "y", None) is not None
+        for a in non_h_atoms
     )
-    if anh_asm is not None:
-        return anh_asm
+    scaffolds_opt = getattr(intent, "scaffolds", None)
+    if scaffolds_opt is None and isinstance(intent.orientations, dict):
+        scaffolds_opt = (intent.orientations.get("__molecule__") or {}).get("scaffolds")
+    skip_scaffolds = (
+        has_explicit_coords
+        or scaffolds_opt is False
+        or (
+            scaffolds_opt is not None
+            and str(scaffolds_opt).strip().lower() in ("none", "off", "false", "coordgen_only", "generic_2d")
+        )
+    )
+    alkyne_dir_opt = getattr(intent, "alkyne_dir", None)
+    if alkyne_dir_opt is None and isinstance(intent.orientations, dict):
+        alkyne_dir_opt = (intent.orientations.get("__molecule__") or {}).get("alkyne_dir")
+    alkyne_dir_norm = str(alkyne_dir_opt or "auto").strip().lower()
+
+    if not skip_scaffolds:
+        anh_asm = _try_assemble_symmetric_anhydride(
+            ir, intent, style, abbr_registry, scaffold_registry, bond_len, label_size
+        )
+        if anh_asm is not None:
+            return anh_asm
 
     diagnostics: List[Dict[str, Any]] = []
     highlights = list(intent.highlights or [])
 
     # 1. Match all scaffolds (excluding any residue explicitly requested as flat 'mills' projection,
     #    and excluding furanoses residing inside foldable nucleotide superatoms like UDP/GDP/CMP)
-    raw_hits = scaffold_registry.match_all(ir)
+    raw_hits = [] if skip_scaffolds else scaffold_registry.match_all(ir)
     expand_atoms = _expand_subgraph_selector(list(intent.abbreviate.get("expand", [])), ir)
-    auto_fold = bool(intent.abbreviate.get("auto_fold", True))
-    force_abbr = dict(intent.abbreviate.get("force_abbreviate", {}))
+    auto_fold = False if has_explicit_coords else bool(intent.abbreviate.get("auto_fold", True))
+    force_abbr = {} if has_explicit_coords else dict(intent.abbreviate.get("force_abbreviate", {}))
+    if alkyne_dir_norm in ("up", "down") and force_abbr.get("OABz") is not True:
+        force_abbr["OABz"] = False
 
     if auto_fold and any(m.plugin_name == "furanose" and m.params.get("auto_matched") for _, m in raw_hits):
         nuc_labels = {e.label for e in abbr_registry.entries if e.category == "nucleotide"}
@@ -1752,7 +2059,7 @@ def _assemble_core(
             for ac in m.params.get("acetals", [])
             if len(ac["sites"] if isinstance(ac, dict) else ac) == 2
         ]
-        for ra, rb in (("C2", "C3"), ("C3", "C4"), ("C4", "C6"), ("C5", "C6")):
+        for ra, rb in (("C1", "C2"), ("C2", "C3"), ("C3", "C4"), ("C4", "C6"), ("C5", "C6")):
             if ra in m.atom_map and rb in m.atom_map and (ra, rb) not in acetal_site_pairs:
                 acetal_site_pairs.append((ra, rb))
         for ra, rb in acetal_site_pairs:
@@ -1871,6 +2178,9 @@ def _assemble_core(
         if picked:
             protected_ids = all_ids - picked
 
+    if has_explicit_coords:
+        protected_ids = {a.id for a in ir.atoms}
+
     folded = fold_superatoms(
         ir,
         protected_atom_ids=protected_ids,
@@ -1898,19 +2208,65 @@ def _assemble_core(
     _intent_conf = getattr(intent, "conformer", None)
 
     if not scaffold_hits:
-        # Pure generic molecule via RDKit rdCoordGen!
-        coords, bond_styles = layout_subgraph_coordgen(ir, kept_ids, bond_len=bond_len)
-        oriented_ph_parents = _orient_symmetric_diaryl_phosphine_oxide(
-            ir=ir,
-            kept_ids=kept_ids,
-            superatoms=superatoms,
-            coords=coords,
-            adj_kept=adj_kept,
-            bond_pairs_all=bond_pairs_all,
-            bond_styles=bond_styles,
-            extra_display_h=extra_display_h,
-            bond_len=bond_len,
-        )
+        if has_explicit_coords:
+            raw_xy: Dict[str, Tuple[float, float]] = {
+                a.id: (float(getattr(a, "x")), float(getattr(a, "y")))
+                for a in ir.atoms
+                if getattr(a, "x", None) is not None and getattr(a, "y", None) is not None
+            }
+            bond_dists = sorted(
+                d
+                for d in (
+                    math.hypot(raw_xy[b.a][0] - raw_xy[b.b][0], raw_xy[b.a][1] - raw_xy[b.b][1])
+                    for b in ir.bonds
+                    if b.a in raw_xy and b.b in raw_xy
+                )
+                if d > 1e-6
+            )
+            if bond_dists:
+                nd_b = len(bond_dists)
+                med_d = bond_dists[nd_b // 2] if (nd_b % 2 == 1) else 0.5 * (bond_dists[nd_b // 2 - 1] + bond_dists[nd_b // 2])
+                scale_xy = bond_len if med_d < 5.0 else 1.0
+            else:
+                pts_r = list(raw_xy.values())
+                pair_dists = sorted(
+                    d
+                    for i_p in range(len(pts_r))
+                    for j_p in range(i_p + 1, len(pts_r))
+                    if (d := math.hypot(pts_r[i_p][0] - pts_r[j_p][0], pts_r[i_p][1] - pts_r[j_p][1])) > 1e-6
+                )
+                if pair_dists:
+                    med_p = pair_dists[len(pair_dists) // 2]
+                    scale_xy = bond_len if med_p < 5.0 else 1.0
+                else:
+                    scale_xy = 1.0
+            coords = {
+                aid: (xy[0] * scale_xy, xy[1] * scale_xy)
+                for aid, xy in raw_xy.items()
+                if aid in kept_ids
+            }
+            # Place any explicit H atoms lacking explicit x/y cleanly off their neighbor
+            for aid in sorted(kept_ids):
+                if aid not in coords:
+                    nbs_h = [nb for nb in adj_kept.get(aid, ()) if nb in coords]
+                    if nbs_h:
+                        px_h, py_h = coords[nbs_h[0]]
+                        coords[aid] = (px_h, py_h - 0.85 * bond_len)
+            bond_styles = {}
+        else:
+            # Pure generic molecule via RDKit rdCoordGen!
+            coords, bond_styles = layout_subgraph_coordgen(ir, kept_ids, bond_len=bond_len)
+            oriented_ph_parents = _orient_symmetric_diaryl_phosphine_oxide(
+                ir=ir,
+                kept_ids=kept_ids,
+                superatoms=superatoms,
+                coords=coords,
+                adj_kept=adj_kept,
+                bond_pairs_all=bond_pairs_all,
+                bond_styles=bond_styles,
+                extra_display_h=extra_display_h,
+                bond_len=bond_len,
+            )
         rot_deg_mol = float(intent.orientations.get("__molecule__", {}).get("rotate_deg", 0.0))
         if abs(rot_deg_mol) > 1e-3:
             rot_rad_mol = math.radians(rot_deg_mol)
@@ -2188,26 +2544,29 @@ def _assemble_core(
         tuple(sorted((tuple(sorted(p1)), tuple(sorted(p2)))))
         for p1, p2 in crossing_pairs
     }
-    _enforce_sp_alkyne_collinearity(
-        ir,
-        coords,
-        bond_len=bond_len,
-        frozen_ids=core_all_mol,
-        adj_override=adj_kept,
-        bond_pairs_override=bond_pairs_all,
-        known_crossings=known_cross_all,
-    )
+    if not has_explicit_coords:
+        _enforce_sp_alkyne_collinearity(
+            ir,
+            coords,
+            bond_len=bond_len,
+            frozen_ids=core_all_mol,
+            adj_override=adj_kept,
+            bond_pairs_override=bond_pairs_all,
+            known_crossings=known_cross_all,
+        )
 
-    explicit_ph_parents = oriented_ph_parents | _emit_explicit_ph_bonds(
-        ir=ir,
-        kept_ids=kept_ids,
-        superatoms=superatoms,
-        coords=coords,
-        adj_kept=adj_kept,
-        bond_pairs_all=bond_pairs_all,
-        extra_display_h=extra_display_h,
-        bond_len=bond_len,
-    )
+        explicit_ph_parents = oriented_ph_parents | _emit_explicit_ph_bonds(
+            ir=ir,
+            kept_ids=kept_ids,
+            superatoms=superatoms,
+            coords=coords,
+            adj_kept=adj_kept,
+            bond_pairs_all=bond_pairs_all,
+            extra_display_h=extra_display_h,
+            bond_len=bond_len,
+        )
+    else:
+        explicit_ph_parents = set()
 
     # Assemble nodes dict with Fragment subgraphs & colors
     pt = Chem.GetPeriodicTable()
@@ -2462,33 +2821,50 @@ def _assemble_core(
                 if hl.get("display"):
                     bond_disp_ov[k1] = bond_disp_ov[k2] = hl["display"]
 
-    _orient_unspecified_imines_outward(
-        coords=coords,
-        ir=ir,
-        scaffold_hits=scaffold_hits,
-        adj_kept=adj_kept,
-        kept_ids=kept_ids,
-        superatoms=superatoms,
-        bond_pairs_all=bond_pairs_all,
-        crossing_pairs=crossing_pairs,
-        bond_len=bond_len,
-        label_size=label_size,
-    )
-
-    if getattr(intent, "face_toward", None):
-        _apply_face_toward_hints(
-            intent.face_toward,
-            coords,
-            ir,
-            scaffold_hits,
-            adj_kept,
-            kept_ids,
-            bond_pairs_all,
-            bond_styles,
-            crossing_pairs,
-            extra_display_h,
-            bond_len,
+    if not has_explicit_coords:
+        _orient_unspecified_imines_outward(
+            coords=coords,
+            ir=ir,
+            scaffold_hits=scaffold_hits,
+            adj_kept=adj_kept,
+            kept_ids=kept_ids,
+            superatoms=superatoms,
+            bond_pairs_all=bond_pairs_all,
+            crossing_pairs=crossing_pairs,
+            bond_len=bond_len,
+            label_size=label_size,
         )
+
+        if alkyne_dir_norm in ("up", "down"):
+            _orient_abz_alkyne_dir(
+                alkyne_dir=alkyne_dir_norm,
+                coords=coords,
+                ir=ir,
+                scaffold_hits=scaffold_hits,
+                adj_kept=adj_kept,
+                kept_ids=kept_ids,
+                superatoms=superatoms,
+                bond_pairs_all=bond_pairs_all,
+                bond_styles=bond_styles,
+                crossing_pairs=crossing_pairs,
+                bond_len=bond_len,
+                label_size=label_size,
+            )
+
+        if getattr(intent, "face_toward", None):
+            _apply_face_toward_hints(
+                intent.face_toward,
+                coords,
+                ir,
+                scaffold_hits,
+                adj_kept,
+                kept_ids,
+                bond_pairs_all,
+                bond_styles,
+                crossing_pairs,
+                extra_display_h,
+                bond_len,
+            )
 
     base_mol_col = _resolve_molecule_tint_idx(intent, style)
 

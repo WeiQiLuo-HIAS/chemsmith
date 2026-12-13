@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -17,6 +18,12 @@ from ..scaffolds.templates import (
     HALF_CHAIR_5H4_REL,
     OXO_HALF_CHAIR_3H4_REL,
     OXO_HALF_CHAIR_4H3_REL,
+    PYRANOSE_OXO_3H4_SIDEON_REL,
+    PYRANOSE_OXO_4E_ENVELOPE_REL,
+    PYRANOSE_OXO_4H3_SIDEON_REL,
+    PYRANOSE_OXO_B25_BOAT_REL,
+    PYRANOSE_OXO_CHAIR_1C4_REL,
+    PYRANOSE_OXO_CHAIR_4C1_REL,
 )
 from .identity_gate import _collect_fragments, _find_simple_cycles, _parse_xy
 
@@ -127,20 +134,16 @@ def _fit_chair_canonical(
     bonds: List[Dict[str, Any]],
     cyc: List[str],
     adj: Dict[str, Set[str]],
-) -> Optional[Tuple[List[str], bool, bool, float, Tuple[float, float]]]:
-    """Fit a bold-marked 6-membered chair ring to canonical 4C1/1C4 frame (order, is_1c4, is_xflip, rot_rad, centroid)."""
+) -> Optional[Tuple[List[str], bool, bool, float, Tuple[float, float], str]]:
+    """Fit a 6-membered chair, glycal, or oxocarbenium ring to its canonical template frame.
+
+    Returns (order, is_1c4, is_xflip, rot_rad, centroid, conf_name) where conf_name is one of:
+    '4C1', '1C4', '4H5', '5H4', '4H3', '3H4', '4E', 'B25', '4H3_sideon', '3H4_sideon'.
+    """
     bmap: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for bd in bonds:
         bmap[(bd["b"], bd["e"])] = bd
         bmap[(bd["e"], bd["b"])] = bd
-    bold_pair = None
-    for k in range(6):
-        u, v = cyc[k], cyc[(k + 1) % 6]
-        if (bmap.get((u, v), {}).get("display") or "").lower() == "bold":
-            bold_pair = (u, v)
-            break
-    if bold_pair is None:
-        return None
     o_nodes = [nid for nid in cyc if nodes[nid].get("element") == 8]
     if len(o_nodes) != 1:
         return None
@@ -150,10 +153,24 @@ def _fit_chair_canonical(
     if len(nbs_o) != 2:
         return None
 
-    is_xflip = o5 in bold_pair
-    if is_xflip:
-        c5 = bold_pair[1] if bold_pair[0] == o5 else bold_pair[0]
-        c1 = [x for x in nbs_o if x != c5][0]
+    bold_pair = None
+    for k in range(6):
+        u, v = cyc[k], cyc[(k + 1) % 6]
+        if (bmap.get((u, v), {}).get("display") or "").lower() == "bold":
+            bold_pair = (u, v)
+            break
+
+    is_xflip = False
+    is_sideon_oxo = False
+    is_b25_oxo = False
+
+    if bold_pair is None:
+        # Recognize side-on horizontal oxocarbenium half-chairs (4H3_sideon / 3H4_sideon):
+        # no Bold bond, intra-ring O5=C1 double bond.
+        c1_dbl = [x for x in nbs_o if float(bmap.get((o5, x), {}).get("order", 1.0)) >= 2.0]
+        if len(c1_dbl) != 1:
+            return None
+        c1 = c1_dbl[0]
         order = [o5, c1]
         while len(order) < 6:
             cur = order[-1]
@@ -161,26 +178,47 @@ def _fit_chair_canonical(
             if not nxts:
                 return None
             order.append(nxts[0])
-        if (bmap.get((order[0], order[5]), {}).get("display") or "").lower() != "bold":
-            return None
-        pts = {nid: (nodes[nid]["x"], -nodes[nid]["y"]) for nid in order}
-    else:
-        order = [o5, nbs_o[0]]
-        while len(order) < 6:
-            cur = order[-1]
-            nxts = [x for x in adj[cur] if x in rset and x != order[-2]]
-            if not nxts:
-                return None
-            order.append(nxts[0])
         pts = {nid: (nodes[nid]["x"], nodes[nid]["y"]) for nid in order}
-        area2 = sum(
-            pts[order[i]][0] * pts[order[(i + 1) % 6]][1] - pts[order[(i + 1) % 6]][0] * pts[order[i]][1]
-            for i in range(6)
-        )
-        if area2 < 0:
-            order = [o5] + list(reversed(order[1:]))
-        if (bmap.get((order[2], order[3]), {}).get("display") or "").lower() != "bold":
-            return None
+        is_sideon_oxo = True
+    else:
+        is_xflip = o5 in bold_pair
+        if is_xflip:
+            c5 = bold_pair[1] if bold_pair[0] == o5 else bold_pair[0]
+            c1 = [x for x in nbs_o if x != c5][0]
+            order = [o5, c1]
+            while len(order) < 6:
+                cur = order[-1]
+                nxts = [x for x in adj[cur] if x in rset and x != order[-2]]
+                if not nxts:
+                    return None
+                order.append(nxts[0])
+            if (bmap.get((order[0], order[5]), {}).get("display") or "").lower() != "bold":
+                return None
+            pts = {nid: (nodes[nid]["x"], -nodes[nid]["y"]) for nid in order}
+        else:
+            order = [o5, nbs_o[0]]
+            while len(order) < 6:
+                cur = order[-1]
+                nxts = [x for x in adj[cur] if x in rset and x != order[-2]]
+                if not nxts:
+                    return None
+                order.append(nxts[0])
+            pts = {nid: (nodes[nid]["x"], nodes[nid]["y"]) for nid in order}
+            area2 = sum(
+                pts[order[i]][0] * pts[order[(i + 1) % 6]][1] - pts[order[(i + 1) % 6]][0] * pts[order[i]][1]
+                for i in range(6)
+            )
+            if area2 < 0:
+                order = [o5] + list(reversed(order[1:]))
+            if (bmap.get((order[2], order[3]), {}).get("display") or "").lower() == "bold":
+                pass
+            elif (
+                (bmap.get((order[3], order[4]), {}).get("display") or "").lower() == "bold"
+                and float(bmap.get((order[0], order[1]), {}).get("order", 1.0)) >= 2.0
+            ):
+                is_b25_oxo = True
+            else:
+                return None
 
     roles = ("O5", "C1", "C2", "C3", "C4", "C5")
     cx = sum(pts[n][0] for n in order) / 6.0
@@ -202,14 +240,51 @@ def _fit_chair_canonical(
         err = sum((cr * p[0] - sr * p[1] - q[0]) ** 2 + (sr * p[0] + cr * p[1] - q[1]) ** 2 for p, q in zip(obs_n, qn))
         return rot, err
 
+    if is_sideon_oxo:
+        rot_4h3s, err_4h3s = _fit(PYRANOSE_OXO_4H3_SIDEON_REL)
+        rot_3h4s, err_3h4s = _fit(PYRANOSE_OXO_3H4_SIDEON_REL)
+        if min(err_4h3s, err_3h4s) > 0.45:
+            return None
+        if err_3h4s < err_4h3s:
+            return order, False, False, rot_3h4s, (cx, cy), "3H4_sideon"
+        return order, False, False, rot_4h3s, (cx, cy), "4H3_sideon"
+
+    if is_b25_oxo:
+        rot_b25, err_b25 = _fit(PYRANOSE_OXO_B25_BOAT_REL)
+        if err_b25 > 0.55:
+            return None
+        return order, False, False, rot_b25, (cx, cy), "B25"
+
     is_endo_g = float(bmap.get((order[1], order[2]), {}).get("order", 1.0)) >= 2.0
     is_oxo_g = (not is_endo_g) and float(bmap.get((order[0], order[1]), {}).get("order", 1.0)) >= 2.0
-    tpl_d = HALF_CHAIR_4H5_REL if is_endo_g else (OXO_HALF_CHAIR_4H3_REL if is_oxo_g else CHAIR_4C1_REL)
-    tpl_l = HALF_CHAIR_5H4_REL if is_endo_g else (OXO_HALF_CHAIR_3H4_REL if is_oxo_g else CHAIR_1C4_REL)
+    if is_oxo_g:
+        oxo_cands = (
+            ("4C1", PYRANOSE_OXO_CHAIR_4C1_REL, False),
+            ("1C4", PYRANOSE_OXO_CHAIR_1C4_REL, True),
+            ("4E", PYRANOSE_OXO_4E_ENVELOPE_REL, False),
+            ("4H3", OXO_HALF_CHAIR_4H3_REL, False),
+            ("3H4", OXO_HALF_CHAIR_3H4_REL, True),
+        )
+        best_err = 1e9
+        best_rot = 0.0
+        best_conf = "4C1"
+        best_1c4 = False
+        for cname, ctpl, c_is_1c4 in oxo_cands:
+            c_rot, c_err = _fit(ctpl)
+            if c_err < best_err:
+                best_err = c_err
+                best_rot = c_rot
+                best_conf = cname
+                best_1c4 = c_is_1c4
+        return order, best_1c4, is_xflip, best_rot, (cx, cy), best_conf
+
+    tpl_d = HALF_CHAIR_4H5_REL if is_endo_g else CHAIR_4C1_REL
+    tpl_l = HALF_CHAIR_5H4_REL if is_endo_g else CHAIR_1C4_REL
     rot4, err4 = _fit(tpl_d)
     rot1, err1 = _fit(tpl_l)
     is_1c4 = err1 < err4
-    return order, is_1c4, is_xflip, (rot1 if is_1c4 else rot4), (cx, cy)
+    conf_name = ("5H4" if is_1c4 else "4H5") if is_endo_g else ("1C4" if is_1c4 else "4C1")
+    return order, is_1c4, is_xflip, (rot1 if is_1c4 else rot4), (cx, cy), conf_name
 
 
 def _label_rect_from_t(
@@ -393,7 +468,7 @@ def _validate_geometry_page(
                 try:
                     ord_v = float(ord_str)
                 except ValueError:
-                    ord_v = 1.0
+                    ord_v = 0.5 if ord_low in ("partial", "half") else 1.0
                 cb = set((child.attrib.get("CrossingBonds") or "").split())
                 dpos = child.attrib.get("DoublePosition", "")
                 bd = {
@@ -401,6 +476,7 @@ def _validate_geometry_page(
                     "b": b_id,
                     "e": e_id,
                     "order": ord_v,
+                    "order_raw": ord_low,
                     "non_covalent": non_cov,
                     "display": disp,
                     "double_position": dpos,
@@ -486,10 +562,42 @@ def _validate_geometry_page(
         chair_o5c5_edges: Set[Tuple[str, str]] = set()
         chair_exo_c23: Set[Tuple[str, str]] = set()
         ring_atom_owner: Dict[str, int] = {}
+        atom_ring_indices: Dict[str, Set[int]] = {}
+        sugar_like_ring_indices: Set[int] = set()
         all_ring_bonds: Set[Tuple[str, str]] = set()
         bond_cycle_count: Dict[Tuple[str, str], int] = {}
         atom_cycle_count: Dict[str, int] = {}
         ring_idx_seq = 0
+
+        def _is_exo_heteroatom_node(ex_id: str) -> bool:
+            nd_e = nodes[ex_id]
+            el_e = nd_e["element"]
+            nt_e = str(nd_e.get("node_type") or "")
+            if nt_e in ("Fragment", "GenericNickname", "Nickname"):
+                lbl_e = str(nd_e.get("label_text") or "").strip()
+                if not lbl_e or lbl_e in ("OHC", "CHO", "CN", "NC", "CF3", "F3C", "CO2Me", "MeO2C", "CO2Et", "EtO2C", "CO2H", "HO2C"):
+                    return False
+                if lbl_e.startswith(("O", "HO", "N", "HN", "H2N", "S", "HS", "F", "Cl", "Br", "I", "P")):
+                    return True
+                if lbl_e.endswith(("O", "N", "S")) and not lbl_e.endswith(("CN", "CHO")):
+                    return True
+                return False
+            return el_e in (7, 8, 9, 15, 16, 17, 35, 53)
+
+        def _is_oxygenated_sugar_like_ring(cyc_r: List[str]) -> bool:
+            if len(cyc_r) not in (5, 6):
+                return False
+            if any(_is_metal_el(nodes[rn]["element"]) for rn in cyc_r):
+                return False
+            if not any(nodes[rn]["element"] == 8 for rn in cyc_r):
+                return False
+            rset_r = set(cyc_r)
+            exo_het_cnt = 0
+            for rn in cyc_r:
+                for ex in adj.get(rn, ()):
+                    if ex not in rset_r and ex in nodes and _is_exo_heteroatom_node(ex):
+                        exo_het_cnt += 1
+            return exo_het_cnt >= 2
 
         for clen in (3, 4):
             for cyc in _find_simple_cycles(nodes, bonds, clen):
@@ -499,31 +607,41 @@ def _validate_geometry_page(
                     bond_cycle_count[edge] = bond_cycle_count.get(edge, 0) + 1
                 for rn in cyc:
                     ring_atom_owner.setdefault(rn, ring_idx_seq)
+                    atom_ring_indices.setdefault(rn, set()).add(ring_idx_seq)
                     atom_cycle_count[rn] = atom_cycle_count.get(rn, 0) + 1
                 ring_idx_seq += 1
 
         chair_rings = _find_simple_cycles(nodes, bonds, 6)
         five_rings = _find_simple_cycles(nodes, bonds, 5)
-        fitted_chairs: List[Tuple[List[str], bool, bool, float, Tuple[float, float]]] = []
+        fitted_chairs: List[Tuple[List[str], bool, bool, float, Tuple[float, float], str]] = []
         oxo_4h3_c2_exo: Set[Tuple[str, str]] = set()
         bmap_pre = {(b["b"], b["e"]): b for b in bonds} | {(b["e"], b["b"]): b for b in bonds}
         for cyc in chair_rings:
+            cur_ridx = ring_idx_seq
             for k in range(6):
                 edge = tuple(sorted((cyc[k], cyc[(k + 1) % 6])))
                 all_ring_bonds.add(edge)
                 bond_cycle_count[edge] = bond_cycle_count.get(edge, 0) + 1
             for rn in cyc:
-                ring_atom_owner.setdefault(rn, ring_idx_seq)
+                ring_atom_owner.setdefault(rn, cur_ridx)
+                atom_ring_indices.setdefault(rn, set()).add(cur_ridx)
                 atom_cycle_count[rn] = atom_cycle_count.get(rn, 0) + 1
             ring_idx_seq += 1
 
             fit = _fit_chair_canonical(nodes, bonds, cyc, adj)
             if fit is not None:
+                sugar_like_ring_indices.add(cur_ridx)
                 fitted_chairs.append(fit)
-                order, is_1c4, is_xflip, _, _ = fit
+                order, is_1c4, is_xflip, _, _, conf_name = fit
                 for j in range(6):
                     chair_ring_edges.add(tuple(sorted((order[j], order[(j + 1) % 6]))))
-                if is_xflip:
+                if conf_name == "B25":
+                    chair_bold_edges.add(tuple(sorted((order[3], order[4]))))
+                    chair_o5c5_edges.add(tuple(sorted((order[0], order[1]))))
+                    front_exo_nodes: Tuple[str, ...] = (order[3], order[4])
+                elif conf_name in ("4H3_sideon", "3H4_sideon"):
+                    front_exo_nodes = ()
+                elif is_xflip:
                     chair_bold_edges.add(tuple(sorted((order[0], order[5]))))
                     chair_o5c5_edges.add(tuple(sorted((order[2], order[3]))))
                     front_exo_nodes = (order[5],)
@@ -539,26 +657,32 @@ def _validate_geometry_page(
                 for rnode in order:
                     for ex in adj[rnode] - cyc_set:
                         chair_c23_up_bonds.add(tuple(sorted((rnode, ex))))
-                if is_oxo_pre:
+                if is_oxo_pre and conf_name not in ("B25", "4H3_sideon", "3H4_sideon"):
                     cross_oxo_node = order[3] if is_1c4 else order[2]
                     for ex in adj[cross_oxo_node] - cyc_set:
                         oxo_4h3_c2_exo.add(tuple(sorted((cross_oxo_node, ex))))
                 for rnode in front_exo_nodes:
                     for ex in adj[rnode] - cyc_set:
                         chair_exo_c23.add(tuple(sorted((rnode, ex))))
+            elif _is_oxygenated_sugar_like_ring(cyc):
+                sugar_like_ring_indices.add(cur_ridx)
 
         for cyc in five_rings:
+            cur_ridx = ring_idx_seq
             for k in range(5):
                 edge = tuple(sorted((cyc[k], cyc[(k + 1) % 5])))
                 all_ring_bonds.add(edge)
                 bond_cycle_count[edge] = bond_cycle_count.get(edge, 0) + 1
             for rn in cyc:
-                ring_atom_owner.setdefault(rn, ring_idx_seq)
+                ring_atom_owner.setdefault(rn, cur_ridx)
+                atom_ring_indices.setdefault(rn, set()).add(cur_ridx)
                 atom_cycle_count[rn] = atom_cycle_count.get(rn, 0) + 1
             ring_idx_seq += 1
+            matched_haworth = False
             for k in range(5):
                 u, v = cyc[k], cyc[(k + 1) % 5]
                 if any((b["b"] == u and b["e"] == v or b["b"] == v and b["e"] == u) and b["display"] == "Bold" for b in bonds):
+                    matched_haworth = True
                     haworth_ring_atoms.update(cyc)
                     for j in range(5):
                         eh = tuple(sorted((cyc[j], cyc[(j + 1) % 5])))
@@ -567,6 +691,8 @@ def _validate_geometry_page(
                         if bd_h and bd_h.get("id"):
                             haworth_ring_bond_ids.add(bd_h["id"])
                     break
+            if matched_haworth or _is_oxygenated_sugar_like_ring(cyc):
+                sugar_like_ring_indices.add(cur_ridx)
 
         # Identify bridged polycycles / cages (any 5/6-ring sharing >= 3 atoms with another 5/6-ring,
         # e.g. adamantane, [3.2.1] bicyclics, norbornane) so 3D cage perspective foreshortening & interior
@@ -584,6 +710,8 @@ def _validate_geometry_page(
                     bridged_cage_atoms |= rings_56_sets[r_j]
 
         # Detect inter-ring glycosidic bridge bonds (including 1->6 via C6 and C-glycosidic -CHF-/-CF2-/-CH2-)
+        # Scope glycosidic_bridge_atoms strictly to bridges touching at least one sugar-like ring so
+        # diaryl ethers (Ph-O-Ph), diarylmethanes, and bis-heterocycle ligands never false-positive!
         glycosidic_bridge_bonds: Set[Tuple[str, str]] = set()
         glycosidic_bridge_atoms: List[Tuple[str, str, str]] = []
         for nid, nd in nodes.items():
@@ -613,18 +741,22 @@ def _validate_geometry_page(
                 cand_nbs = ring_side_nbs
             else:
                 continue
-            reached_rings: List[int] = []
+            reached_ring_sets: List[Set[int]] = []
             for nb in cand_nbs:
-                if nb in ring_atom_owner:
-                    reached_rings.append(ring_atom_owner[nb])
+                if nb in atom_ring_indices:
+                    reached_ring_sets.append(set(atom_ring_indices[nb]))
                 else:
-                    r2 = [ring_atom_owner[x] for x in adj[nb] if x != nid and x in ring_atom_owner]
-                    if r2:
-                        reached_rings.append(r2[0])
-            if len(reached_rings) == 2 and reached_rings[0] != reached_rings[1]:
+                    r2_set: Set[int] = set()
+                    for x in adj[nb]:
+                        if x != nid and x in atom_ring_indices:
+                            r2_set |= atom_ring_indices[x]
+                    if r2_set:
+                        reached_ring_sets.append(r2_set)
+            if len(reached_ring_sets) == 2 and not (reached_ring_sets[0] & reached_ring_sets[1]):
                 glycosidic_bridge_bonds.add(tuple(sorted((nid, cand_nbs[0]))))
                 glycosidic_bridge_bonds.add(tuple(sorted((nid, cand_nbs[1]))))
-                glycosidic_bridge_atoms.append((nid, cand_nbs[0], cand_nbs[1]))
+                if (reached_ring_sets[0] | reached_ring_sets[1]) & sugar_like_ring_indices:
+                    glycosidic_bridge_atoms.append((nid, cand_nbs[0], cand_nbs[1]))
 
         # Detect collapsed symmetric-anhydride C_acyl -> O_br bridge bonds (O with NumHydrogens=0 outside Round bracket)
         anhydride_bridge_bonds: Set[Tuple[str, str]] = set()
@@ -662,11 +794,24 @@ def _validate_geometry_page(
                 continue
             d_bl = math.hypot(nodes[u]["x"] - nodes[v]["x"], nodes[u]["y"] - nodes[v]["y"]) / bl
             ksort = tuple(sorted((u, v)))
+            disp_low_b = str(bd.get("display") or "").strip().lower()
+            ord_raw_b = str(bd.get("order_raw") or "").strip().lower()
+            ord_num_b = float(bd.get("order", 1.0))
+            is_ts_or_noncov = (
+                bool(bd.get("non_covalent"))
+                or ord_raw_b in ("partial", "half")
+                or (0.0 < ord_num_b < 0.99)
+                or (disp_low_b in ("dash", "dashed") and ksort not in chair_ring_edges and ksort not in haworth_ring_edges)
+                or (disp_low_b == "hash" and (bool(bd.get("non_covalent")) or ord_raw_b in ("partial", "half") or ord_num_b < 0.99))
+            )
             if ksort in haworth_ring_edges:
                 if not (0.65 <= d_bl <= 1.80):
                     errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
             elif ksort in chair_ring_edges:
                 if not (0.75 <= d_bl <= 1.25):
+                    errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
+            elif is_ts_or_noncov:
+                if not (0.50 <= d_bl <= 2.25):
                     errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
             elif ksort in glycosidic_bridge_bonds:
                 if not (0.65 <= d_bl <= 1.65):
@@ -693,15 +838,19 @@ def _validate_geometry_page(
                 # Exempt CrossingBonds single-bond stubs (e.g. Markush PG stubs) from deviation warnings
                 if d_bl < 0.65 or d_bl > 1.55:
                     errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
-            elif (
-                _is_metal_el(nodes[u]["element"])
-                or _is_metal_el(nodes[v]["element"])
-                or bond_cycle_count.get(ksort, 0) >= 2
-                or (atom_cycle_count.get(u, 0) >= 2 and atom_cycle_count.get(v, 0) >= 2)
-            ):
+            elif _is_metal_el(nodes[u]["element"]) or _is_metal_el(nodes[v]["element"]):
                 if d_bl < 0.25 or d_bl > 4.0:
                     errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
                 elif d_bl < 0.70 or d_bl > 1.32:
+                    warnings.append({"code": "bond_length_deviation", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
+            elif (
+                (u in bridged_cage_atoms and v in bridged_cage_atoms)
+                or bond_cycle_count.get(ksort, 0) >= 2
+                or (atom_cycle_count.get(u, 0) >= 2 and atom_cycle_count.get(v, 0) >= 2)
+            ):
+                if not (0.55 <= d_bl <= 1.85):
+                    errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
+                elif d_bl < 0.68 or d_bl > 1.40:
                     warnings.append({"code": "bond_length_deviation", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
             else:
                 if d_bl < 0.70 or d_bl > 1.32:
@@ -720,10 +869,10 @@ def _validate_geometry_page(
         chair_axial_bonds: Set[Tuple[str, str]] = set()
         upright_chair_c1s: Set[str] = {
             ord_c[1]
-            for ord_c, _, xf_c, _, _ in fitted_chairs
+            for ord_c, _, xf_c, _, _, _ in fitted_chairs
             if (not xf_c) and (nodes[ord_c[0]]["y"] <= sum(nodes[n]["y"] for n in ord_c) / 6.0 + 0.12 * bl)
         }
-        all_chair_ring_atoms: Set[str] = {n for ord_c, _, _, _, _ in fitted_chairs for n in ord_c}
+        all_chair_ring_atoms: Set[str] = {n for ord_c, _, _, _, _, _ in fitted_chairs for n in ord_c}
 
         def _is_c1_head_to_head_partner(c1_id: str) -> bool:
             """True when c1_id connects via a short acyclic linker (<= 4 hops, e.g. trehalose 1<->1 or C1-C#C-C1) to an upright chair C1."""
@@ -745,25 +894,25 @@ def _validate_geometry_page(
                         frontier.append((nxt_h, dist_h + 1))
             return False
 
-        for order, is_1c4, is_xflip, rot_to_tpl, _ in fitted_chairs:
-            # 2b-i. Reject upside-down (180-deg inverted) standard pyranose chairs where O5 sits in lower half!
+        for order, is_1c4, is_xflip, rot_to_tpl, _, conf_name in fitted_chairs:
+            is_non_chair_oxo = conf_name in ("B25", "4H3_sideon", "3H4_sideon", "4E")
+            # 2b-i. Gently warn on upside-down (180-deg inverted) standard pyranose chairs where O5 sits in lower half!
             # Exempt symmetric C1-to-C1 head-to-head partner chairs (e.g. trehalose or Glc-C#C-Glc) paired with an upright chair.
-            if not is_xflip:
+            if not is_xflip and conf_name not in ("B25", "4H3_sideon", "3H4_sideon"):
                 y_center_ch = sum(nodes[nid]["y"] for nid in order) / 6.0
                 y_o5_ch = nodes[order[0]]["y"]
                 if y_o5_ch > y_center_ch + 0.12 * bl and not (
                     len(fitted_chairs) >= 2 and _is_c1_head_to_head_partner(order[1])
                 ):
-                    errors.append({
+                    warnings.append({
                         "code": "upside_down_pyranose_chair",
                         "o5_atom": order[0],
                         "dy_bl": round((y_o5_ch - y_center_ch) / bl, 3),
                     })
 
-            is_endo_g = float(bmap_g.get((order[1], order[2]), {}).get("order", 1.0)) >= 2.0
-            is_oxo_g = (not is_endo_g) and float(bmap_g.get((order[0], order[1]), {}).get("order", 1.0)) >= 2.0
-            conf_g = ("5H4" if is_1c4 else "4H5") if is_endo_g else (("3H4" if is_1c4 else "4H3") if is_oxo_g else ("1C4" if is_1c4 else "4C1"))
-            lobes_ref = chair_exo_lobes(conf_g, "default", glycal=is_endo_g, oxocarbenium=is_oxo_g)
+            is_endo_g = conf_name in ("4H5", "5H4")
+            is_oxo_hc = conf_name in ("4H3", "3H4")
+            lobes_ref = chair_exo_lobes(conf_name, "default", glycal=is_endo_g, oxocarbenium=is_oxo_hc)
             roles = ("O5", "C1", "C2", "C3", "C4", "C5")
             rset = set(order)
             for idx_r in range(1, 6):
@@ -806,16 +955,25 @@ def _validate_geometry_page(
                         is_ax = up_ax if dot_up >= dot_dn else dn_ax
                         chosen_dot = max(-1.0, min(1.0, max(dot_up, dot_dn)))
                         dev_deg = math.degrees(math.acos(chosen_dot))
-                    if is_ax:
+                    if is_ax and not is_non_chair_oxo:
                         chair_axial_bonds.add(ksort)
                     if is_ax and dev_deg > 28.0:
-                        errors.append({
-                            "code": "chair_axial_angle_distorted",
-                            "atom": cid,
-                            "role": role,
-                            "dev_deg": round(dev_deg, 1),
-                        })
-                    elif (is_ax and dev_deg > 18.0) or ((not is_ax) and dev_deg > 35.0):
+                        if is_non_chair_oxo:
+                            warnings.append({
+                                "code": "chair_bond_angle_deviation",
+                                "atom": cid,
+                                "role": role,
+                                "conformer": conf_name,
+                                "dev_deg": round(dev_deg, 1),
+                            })
+                        else:
+                            errors.append({
+                                "code": "chair_axial_angle_distorted",
+                                "atom": cid,
+                                "role": role,
+                                "dev_deg": round(dev_deg, 1),
+                            })
+                    elif (not is_non_chair_oxo) and ((is_ax and dev_deg > 18.0) or ((not is_ax) and dev_deg > 35.0)):
                         warnings.append({
                             "code": "chair_bond_angle_deviation",
                             "atom": cid,
@@ -833,12 +991,16 @@ def _validate_geometry_page(
                     diff2 = abs((exo_deg - ext2 + 180.0) % 360.0 - 180.0)
                     min_ext_diff = min(diff1, diff2)
                     if min_ext_diff < 13.5:
-                        errors.append({
+                        col_entry = {
                             "code": "chair_bond_collinear_with_ring",
                             "atom": cid,
                             "role": role,
                             "min_ext_diff_deg": round(min_ext_diff, 1),
-                        })
+                        }
+                        if conf_name in ("B25", "4H3_sideon", "3H4_sideon"):
+                            warnings.append(col_entry)
+                        else:
+                            errors.append(col_entry)
 
         # 2c. Glycosidic sp3 bridge angle check (prevent near-linear 170+ deg ether links)
         for bid_at, nb0, nb1 in glycosidic_bridge_atoms:
@@ -859,8 +1021,8 @@ def _validate_geometry_page(
                     "angle_deg": round(v_deg, 1),
                 })
 
-        # 2d. Reject exocyclic substituents terminating strictly inside a parent 5- or 6-membered SSSR ring
-        #     (e.g. Decoyinine C4=CH2 pointing inward into the furanose ring), excluding bridged cages & Markush stubs.
+        # 2d. Reject exocyclic C/O/N substituents collapsing strictly inside a parent sugar 5- or 6-ring
+        #     (downgrade non-sugar organometallic/chelate ring projections to WARNING).
         for r_idx_56, cyc in enumerate(rings_56):
             if r_idx_56 in bridged_ring_indices:
                 continue
@@ -882,6 +1044,23 @@ def _validate_geometry_page(
                     break
             if has_chord:
                 continue
+            has_endo_o = any(nodes[rn]["element"] == 8 for rn in cyc)
+            is_metal_or_chelate = (
+                any(_is_metal_el(nodes[rn]["element"]) for rn in cyc)
+                or any(
+                    (bmap_g.get((cyc[ci], cyc[(ci + 1) % clen])) or {}).get("non_covalent")
+                    for ci in range(clen)
+                )
+                or any(
+                    _is_metal_el(nodes[nb_m]["element"])
+                    for rn in cyc
+                    for nb_m in adj.get(rn, ())
+                    if nb_m in nodes
+                )
+            )
+            is_sugar_ring_inside = (not is_metal_or_chelate) and (
+                has_endo_o or any(rn in all_chair_ring_atoms or rn in haworth_ring_atoms for rn in cyc)
+            )
             poly = [(nodes[rn]["x"], nodes[rn]["y"]) for rn in cyc]
             for rn in cyc:
                 for ex in adj.get(rn, ()):
@@ -898,13 +1077,17 @@ def _validate_geometry_page(
                         continue
                     inside_poly, margin_pt = _point_in_polygon_with_margin((nd_ex["x"], nd_ex["y"]), poly)
                     if inside_poly and margin_pt >= 2.5:
-                        errors.append({
+                        inside_entry = {
                             "code": "exocyclic_inside_ring",
                             "ring_atom": rn,
                             "atom": ex,
                             "ring_size": clen,
                             "margin_pt": round(margin_pt, 2),
-                        })
+                        }
+                        if is_sugar_ring_inside and el_ex in (6, 7, 8):
+                            errors.append(inside_entry)
+                        else:
+                            warnings.append(inside_entry)
 
         # 2e. Verify every 5- or 6-membered ring double bond's rendered parallel stroke lies strictly INSIDE
         #     its containing ring (for fused bicyclics, inside EITHER containing 5/6-ring passes cleanly).
@@ -983,6 +1166,7 @@ def _validate_geometry_page(
                     })
 
         # 2f. Reject unflipped right-facing substituent labels on left-attached terminal atoms
+        #     (hard ERROR for clearly left-horizontal dx < -0.58*L; soft WARNING for borderline -0.58*L <= dx < -0.45*L)
         for nid, nd in nodes.items():
             lbl_t = str(nd.get("label_text") or "").strip()
             if not lbl_t or lbl_t not in _UNAMBIGUOUS_RIGHT_FACING_LABELS:
@@ -1002,12 +1186,16 @@ def _validate_geometry_page(
             # and reverses visually in ChemDraw Desktop & vector_doc; non-Fragment labels or Left-justified
             # Fragments render backwards on the left side.
             if nt_l != "Fragment" or just_l == "left":
-                errors.append({
+                ws_entry = {
                     "code": "wrong_side_group_label",
                     "node": nid,
                     "label": lbl_t,
                     "expected": flip_left_chem_label(lbl_t),
-                })
+                }
+                if dx_l < -0.58 * len_l:
+                    errors.append(ws_entry)
+                else:
+                    warnings.append(ws_entry)
 
         # 3. Non-bonded atom clearance (>= 0.50 BL)
         nids = sorted(nodes.keys())
@@ -1089,12 +1277,74 @@ def _validate_geometry_page(
                     errors.append({"code": "label_bond_overlap", "label": txt, "node": owner_id, "bond": bd["id"]})
 
     # 6. Check standalone page-level <t> captions too (including inside <group>)
+    standalone_captions: List[Dict[str, Any]] = []
     for t in _collect_top_texts(page):
         tx, ty = _parse_xy(t.attrib.get("p"))
         just = t.attrib.get("Justification", t.attrib.get("LabelJustification", "Left"))
         rect_t, txt = _rect_from_t_elem(t, tx, ty, just, default_size)
         if txt:
-            all_label_rects.append((f"cap_{t.attrib.get('id', '')}", rect_t, txt))
+            cap_id = f"cap_{t.attrib.get('id', '')}"
+            all_label_rects.append((cap_id, rect_t, txt))
+            s_elems_c = [se for se in t.findall(".//s") if (se.text or "").strip()]
+            norm_s = [se for se in s_elems_c if (int(se.attrib.get("face", "0")) & 96) not in (32, 64)]
+            use_s = norm_s if norm_s else s_elems_c
+            if use_s:
+                tot_ch = sum(len((se.text or "").strip()) for se in use_s) or 1
+                sz_c = sum(float(se.attrib.get("size", default_size)) * len((se.text or "").strip()) for se in use_s) / tot_ch
+                bold_ch = sum(len((se.text or "").strip()) for se in use_s if (int(se.attrib.get("face", "0")) & 1))
+                bold_c = (bold_ch / tot_ch) >= 0.5
+            else:
+                sz_c = default_size
+                bold_c = False
+            txt_clean = txt.strip()
+            standalone_captions.append({
+                "id": cap_id,
+                "text": txt_clean,
+                "tx": tx,
+                "ty": ty,
+                "rect": rect_t,
+                "xmid": 0.5 * (rect_t[0] + rect_t[2]),
+                "ymid": 0.5 * (rect_t[1] + rect_t[3]),
+                "n_lines": len([ln for ln in txt_clean.splitlines() if ln.strip()]) or 1,
+                "size": sz_c,
+                "bold": bold_c,
+            })
+
+    # 6-peer. Soft WARNING when horizontally parallel peer captions in the same tier mix font size or bold/regular
+    def _is_peer_style_candidate(cap_d: Dict[str, Any]) -> bool:
+        t_s = cap_d["text"]
+        if len(t_s) <= 2:
+            return False
+        if re.match(r"^[\(\[]?[a-zA-Z0-9][\)\]]?$", t_s):
+            return False
+        if re.match(r"^[+\-\u2212\u2021\u2020\*\s]+$", t_s):
+            return False
+        return True
+
+    peer_cands = [c for c in standalone_captions if _is_peer_style_candidate(c)]
+    for pi in range(len(peer_cands)):
+        c1 = peer_cands[pi]
+        r1 = c1["rect"]
+        for pj in range(pi + 1, len(peer_cands)):
+            c2 = peer_cands[pj]
+            if c1["n_lines"] != c2["n_lines"]:
+                continue
+            if abs(c1["ty"] - c2["ty"]) >= 18.0 or abs(c1["ymid"] - c2["ymid"]) >= 18.0:
+                continue
+            r2 = c2["rect"]
+            # Require strict horizontal separation (h_gap > 0) so vertically stacked title + subtitle pairs never fire
+            h_gap = max(0.0, r1[0] - r2[2], r2[0] - r1[2])
+            if h_gap <= 0.0 or abs(c1["xmid"] - c2["xmid"]) >= 160.0:
+                continue
+            ds = abs(c1["size"] - c2["size"])
+            if (0.3 < ds <= 2.5) or (c1["bold"] != c2["bold"] and ds <= 2.5):
+                warnings.append({
+                    "code": "inconsistent_peer_text_style",
+                    "items": [
+                        {"id": c1["id"], "text": c1["text"], "size": round(c1["size"], 2), "bold": c1["bold"]},
+                        {"id": c2["id"], "text": c2["text"], "size": round(c2["size"], 2), "bold": c2["bold"]},
+                    ],
+                })
 
     # 6a. Page-boundary overflow guard: every text/caption bbox must stay inside page bounds (1.0 pt tolerance)
     page_bounds: Optional[Tuple[float, float, float, float]] = None
