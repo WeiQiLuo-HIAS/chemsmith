@@ -160,8 +160,13 @@ _STYLE_PACK_ALIASES: Dict[str, str] = {
     "thesis_clean": "thesis_clean",
     "academic_thesis": "thesis_clean",
     "manuscript_clean": "thesis_clean",
+    "thesis_minimal": "thesis_minimal",
+    "minimal_thesis": "thesis_minimal",
+    "journal_minimal": "thesis_minimal",
     "presentation": "presentation",
 }
+
+_ALLOWED_PANEL_LABEL_STYLES = frozenset({"default", "letter_paren", "minimal"})
 
 _INTENT_ALLOWED_KEYS = frozenset({
     "style_pack",
@@ -326,7 +331,7 @@ _SCENE_ALLOWED_KEYS = frozenset({
     "banner_title", "banner_color", "frame_color",
     "groups", "rule_color", "min_width_bl", "footnote", "footnote_align",
     "cycle_nodes", "cycle_mols", "angles_deg", "radius_bl", "steps", "clockwise",
-    "tangential_io", "center_label", "center_color", "center_size", "side_branches",
+    "tangential_io", "center_label", "center_title", "center_subtitle", "center_color", "center_size", "side_branches",
     "title", "subtitle", "title_color", "size", "sections", "lines", "bullets",
     "line_spacing", "bg_color", "border_style", "border_color", "color",
     "tight_canvas", "canvas_pad_pt", "max_width_pt", "allow_halos",
@@ -338,6 +343,8 @@ _SCENE_ALLOWED_KEYS = frozenset({
     "convergent_branch", "convergent_branches",
     "center_last_row", "max_box_width_bl", "rx_bl", "ry_bl", "elliptical",
     "panel_label", "label", "style_role",
+    "panel_label_style", "boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations",
+    "commentary",
 }) | _OPT_TABLE_ALLOWED_KEYS
 
 _SLIDE_FRAME_ALLOWED_KEYS = frozenset({
@@ -346,10 +353,20 @@ _SLIDE_FRAME_ALLOWED_KEYS = frozenset({
     "header_divider", "header_divider_y_pt",
 })
 
+_CYCLE_NODE_ALLOWED_KEYS = frozenset({
+    "mol", "text", "label", "title", "subtitle",
+    "size", "face", "color", "subtitle_color",
+    "box", "box_color", "bg_color", "max_box_width_bl",
+    "style_role", "substituent_spheres", "oxocarbenium_conformer", "conformer",
+    "intent", "display_intent", "angle_deg",
+})
+
 _SUBBLOCK_ALLOWED_KEYS = frozenset({
     "mol_indices", "scene", "card", "balls", "substituent_spheres", "highlights", "annotations", "face_toward", "orientations", "children",
     "style_role", "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
     "oxocarbenium_conformer", "conformer",
+    "panel_label_style", "boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations",
+    "commentary",
 })
 
 _BRANCH_ALLOWED_KEYS = _SUBBLOCK_ALLOWED_KEYS | _ARROW_ALLOWED_KEYS | frozenset({"arrow"})
@@ -755,9 +772,36 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
         if Chem.MolFromSmiles(str(sc["smiles"])) is None:
             raise ValueError(f"Invalid SMILES in '{path}.smiles': {sc['smiles']!r}")
 
-    for bkey in ("center_last_row", "elliptical"):
+    for bkey in (
+        "center_last_row",
+        "elliptical",
+        "boxed_nodes",
+        "cycle_box_nodes",
+        "show_center_title",
+        "suppress_decorations",
+    ):
         if bkey in sc and sc[bkey] is not None and not isinstance(sc[bkey], bool):
             raise ValueError(f"Field '{path}.{bkey}' must be a bool.")
+
+    if "panel_label_style" in sc and sc["panel_label_style"] is not None:
+        pls = str(sc["panel_label_style"]).strip().lower()
+        if pls not in _ALLOWED_PANEL_LABEL_STYLES:
+            raise ValueError(
+                f"Invalid panel_label_style {sc['panel_label_style']!r} in '{path}.panel_label_style'; "
+                f"expected one of {sorted(_ALLOWED_PANEL_LABEL_STYLES)}."
+            )
+        sc["panel_label_style"] = pls
+
+    if "cycle_nodes" in sc and sc["cycle_nodes"] is not None:
+        if not isinstance(sc["cycle_nodes"], list):
+            raise ValueError(f"Field '{path}.cycle_nodes' must be a list.")
+        for idx, cn in enumerate(sc["cycle_nodes"]):
+            if isinstance(cn, dict):
+                reject_unknown_keys(cn, _CYCLE_NODE_ALLOWED_KEYS, f"{path}.cycle_nodes[{idx}]")
+                if "box" in cn and cn["box"] is not None and not isinstance(cn["box"], bool):
+                    raise ValueError(f"Field '{path}.cycle_nodes[{idx}].box' must be a bool.")
+            elif isinstance(cn, bool) or not isinstance(cn, (int, str)):
+                raise ValueError(f"Entry '{path}.cycle_nodes[{idx}]' must be an int, str, or dict.")
 
     if "slide_frame" in sc and sc["slide_frame"] is not None:
         sf = sc["slide_frame"]
@@ -802,6 +846,17 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
         reject_unknown_keys(opt_tbl, _OPT_TABLE_ALLOWED_KEYS, f"{path}.optimization_table")
 
     def _normalize_subblock_extras(b_dict: Dict[str, Any], b_path: str) -> None:
+        for bkey in ("boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations"):
+            if bkey in b_dict and b_dict[bkey] is not None and not isinstance(b_dict[bkey], bool):
+                raise ValueError(f"Field '{b_path}.{bkey}' must be a bool.")
+        if "panel_label_style" in b_dict and b_dict["panel_label_style"] is not None:
+            pls_b = str(b_dict["panel_label_style"]).strip().lower()
+            if pls_b not in _ALLOWED_PANEL_LABEL_STYLES:
+                raise ValueError(
+                    f"Invalid panel_label_style {b_dict['panel_label_style']!r} in '{b_path}.panel_label_style'; "
+                    f"expected one of {sorted(_ALLOWED_PANEL_LABEL_STYLES)}."
+                )
+            b_dict["panel_label_style"] = pls_b
         if "orientations" in b_dict:
             b_dict["orientations"] = _validate_orientations(b_dict["orientations"], path=f"{b_path}.orientations")
         if "substituent_spheres" in b_dict:
@@ -834,6 +889,7 @@ def normalize_and_validate_scene(scene_spec: Optional[Dict[str, Any]], *, path: 
                     for k_extra in (
                         "mol_indices", "card", "balls", "substituent_spheres", "highlights", "annotations", "face_toward", "orientations",
                         "style_role", "color", "intent", "display_intent", "panel_label", "label", "title", "max_box_width_bl",
+                        "panel_label_style", "boxed_nodes", "cycle_box_nodes", "show_center_title", "suppress_decorations", "commentary",
                     ):
                         if k_extra in blk:
                             blk_n[k_extra] = blk[k_extra]

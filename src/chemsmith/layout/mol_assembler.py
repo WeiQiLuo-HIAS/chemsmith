@@ -64,6 +64,207 @@ def _resolve_hint_atom(
     return None
 
 
+def _orient_unspecified_imines_outward(
+    *,
+    coords: Dict[str, Tuple[float, float]],
+    ir: ChemIR,
+    scaffold_hits: List[Tuple[Any, ScaffoldMatch]],
+    adj_kept: Dict[str, List[str]],
+    kept_ids: Set[str],
+    superatoms: Dict[str, FoldedSuperatom],
+    bond_pairs_all: List[Tuple[str, str]],
+    crossing_pairs: List[Tuple[Tuple[str, str], Tuple[str, str]]],
+    bond_len: float,
+    label_size: float,
+) -> None:
+    """Prefer outward anti (E) conformation for unspecified acyclic exocyclic imines (e.g. PTFAI -OC(=NPh)CF3)."""
+    explicit_db_pairs: Set[frozenset[str]] = {
+        frozenset((st.atoms[1], st.atoms[2]))
+        for st in ir.stereo
+        if st.kind == "double_bond" and len(st.atoms) >= 4 and st.value in ("E", "Z")
+    }
+    core_all: Set[str] = set()
+    scaffold_centroids: List[Tuple[Set[str], Tuple[float, float]]] = []
+    for _, m in scaffold_hits:
+        cids = set(m.core_atom_ids)
+        core_all |= cids
+        c_pts = [coords[a] for a in cids if a in coords]
+        if c_pts:
+            scaffold_centroids.append(
+                (cids, (sum(p[0] for p in c_pts) / len(c_pts), sum(p[1] for p in c_pts) / len(c_pts)))
+            )
+
+    b_ord_map: Dict[Tuple[str, str], float] = {}
+    for b in ir.bonds:
+        if b.kind in ("hbond", "ionic", "dative"):
+            continue
+        bo = float(b.order or 1.0)
+        b_ord_map[(b.a, b.b)] = bo
+        b_ord_map[(b.b, b.a)] = bo
+
+    known_cross = {
+        tuple(sorted((tuple(sorted(p1)), tuple(sorted(p2)))))
+        for p1, p2 in crossing_pairs
+    }
+
+    for n_id in sorted(kept_ids):
+        if n_id not in coords or n_id in core_all or n_id in superatoms:
+            continue
+        air_n = ir.atom_by_id(n_id)
+        if air_n.element != "N" or air_n.charge != 0:
+            continue
+        n_nbs = [x for x in adj_kept.get(n_id, []) if x in coords]
+        if len(n_nbs) != 2:
+            continue
+        b0 = b_ord_map.get((n_id, n_nbs[0]), 1.0)
+        b1 = b_ord_map.get((n_id, n_nbs[1]), 1.0)
+        if abs(b0 - 2.0) < 0.2 and abs(b1 - 1.0) < 0.2:
+            c_id, r_id = n_nbs[0], n_nbs[1]
+        elif abs(b1 - 2.0) < 0.2 and abs(b0 - 1.0) < 0.2:
+            c_id, r_id = n_nbs[1], n_nbs[0]
+        else:
+            continue
+        if c_id in core_all or c_id in superatoms or ir.atom_by_id(c_id).element != "C":
+            continue
+        if frozenset((c_id, n_id)) in explicit_db_pairs:
+            continue
+
+        # Collect acyclic R subtree attached to N avoiding C=N
+        sub_r: Set[str] = set()
+        q_r = [r_id]
+        cyclic_r = False
+        while q_r:
+            cur = q_r.pop()
+            if cur in sub_r:
+                continue
+            sub_r.add(cur)
+            for nb in adj_kept.get(cur, []):
+                if cur == r_id and nb == n_id:
+                    continue
+                if nb in (n_id, c_id):
+                    cyclic_r = True
+                    break
+                if nb not in sub_r and nb in coords:
+                    q_r.append(nb)
+            if cyclic_r:
+                break
+        if cyclic_r or not sub_r or (sub_r & core_all):
+            continue
+
+        # Identify parent neighbor of C leading toward scaffold core (or O/S/N anchor like -O-C(=NPh)CF3)
+        p_id: Optional[str] = None
+        parent_centroid: Optional[Tuple[float, float]] = None
+        if core_all:
+            bfs_prev: Dict[str, Optional[str]] = {c: None for c in core_all if c in coords}
+            bfs_root: Dict[str, str] = {c: c for c in core_all if c in coords}
+            q_c = list(bfs_prev.keys())
+            while q_c:
+                cur = q_c.pop(0)
+                if cur == c_id:
+                    p_id = bfs_prev[cur]
+                    root_c = bfs_root[cur]
+                    for cids_s, cent_s in scaffold_centroids:
+                        if root_c in cids_s:
+                            parent_centroid = cent_s
+                            break
+                    break
+                for nb in adj_kept.get(cur, []):
+                    if nb == n_id or nb in sub_r:
+                        continue
+                    if nb not in bfs_prev and nb in coords:
+                        bfs_prev[nb] = cur
+                        bfs_root[nb] = bfs_root[cur]
+                        q_c.append(nb)
+        if p_id is None:
+            c_others = [nb for nb in adj_kept.get(c_id, []) if nb != n_id and nb in coords and nb not in sub_r]
+            het_others = [nb for nb in c_others if ir.atom_by_id(nb).element in ("O", "S", "N")]
+            if len(het_others) == 1:
+                p_id = het_others[0]
+        if p_id is None or p_id not in coords:
+            continue
+
+        px, py = coords[p_id]
+        cx, cy = coords[c_id]
+        nx, ny = coords[n_id]
+        rx, ry = coords[r_id]
+        pc_len = math.hypot(cx - px, cy - py)
+        if pc_len < 1e-4:
+            continue
+        u_pc = ((cx - px) / pc_len, (cy - py) / pc_len)
+        ang_cn = math.atan2(ny - cy, nx - cx)
+        ang_cur = math.atan2(ry - ny, rx - nx)
+        rel = ((ang_cur - ang_cn + math.pi) % (2.0 * math.pi)) - math.pi
+        if abs(rel) < math.radians(15.0) or abs(rel) > math.radians(165.0):
+            continue
+        ang_alt = ang_cn - rel
+        delta = ang_alt - ang_cur
+
+        orig_sub = {k: coords[k] for k in sub_r}
+        alt_sub = {
+            k: (
+                nx + _rot_xy((orig_sub[k][0] - nx, orig_sub[k][1] - ny), delta)[0],
+                ny + _rot_xy((orig_sub[k][0] - nx, orig_sub[k][1] - ny), delta)[1],
+            )
+            for k in sub_r
+        }
+
+        non_sub = [k for k in coords if k not in sub_r]
+        sub_bonds = [(a, b) for a, b in bond_pairs_all if a in sub_r or b in sub_r]
+        ext_bonds = [(a, b) for a, b in bond_pairs_all if a not in sub_r and b not in sub_r]
+
+        u_ring: Optional[Tuple[float, float]] = None
+        if parent_centroid is not None:
+            rdx, rdy = nx - parent_centroid[0], ny - parent_centroid[1]
+            rln = math.hypot(rdx, rdy)
+            if rln > 1e-4:
+                u_ring = (rdx / rln, rdy / rln)
+
+        def _eval_pose(pose_sub: Dict[str, Tuple[float, float]], ang_cand: float) -> Tuple[bool, int, float, float]:
+            merged = {**coords, **pose_sub}
+            min_clr = float("inf")
+            for ka in sub_r:
+                pa = merged[ka]
+                nbs_a = set(adj_kept.get(ka, ()))
+                for kb in non_sub:
+                    if kb in nbs_a:
+                        continue
+                    d_ab = _dist_pt(pa, merged[kb])
+                    if d_ab < min_clr:
+                        min_clr = d_ab
+            cross_cnt = 0
+            for a1, b1 in sub_bonds:
+                if a1 not in merged or b1 not in merged:
+                    continue
+                for a2, b2 in ext_bonds:
+                    if {a1, b1} & {a2, b2} or a2 not in merged or b2 not in merged:
+                        continue
+                    pair_k = tuple(sorted((tuple(sorted((a1, b1))), tuple(sorted((a2, b2))))))
+                    if pair_k in known_cross:
+                        continue
+                    if _seg_intersect(merged[a1], merged[b1], merged[a2], merged[b2]):
+                        cross_cnt += 1
+            lbl_hits = 0
+            all_boxes = collect_label_rects(merged, ir, adj_kept, superatoms, label_size=label_size)
+            for oid, otxt, obx in all_boxes:
+                if len(otxt) >= 2 and (oid in sub_r or _label_hits_graph(obx, oid, merged, sub_bonds, pad=1.5)):
+                    if _label_hits_graph(obx, oid, merged, bond_pairs_all, pad=1.5):
+                        lbl_hits += 1
+            clean = (cross_cnt == 0 and lbl_hits == 0 and min_clr >= 0.58 * bond_len)
+            u_nr = (math.cos(ang_cand), math.sin(ang_cand))
+            dot_anti = u_nr[0] * u_pc[0] + u_nr[1] * u_pc[1]
+            dot_ring = (u_nr[0] * u_ring[0] + u_nr[1] * u_ring[1]) if u_ring is not None else 0.0
+            out_score = dot_anti + 0.45 * dot_ring
+            return clean, cross_cnt, min_clr, out_score
+
+        orig_clean, orig_cross, orig_clr, orig_out = _eval_pose(orig_sub, ang_cur)
+        alt_clean, alt_cross, alt_clr, alt_out = _eval_pose(alt_sub, ang_alt)
+
+        if (alt_clean and not orig_clean) or (alt_clean and orig_clean and alt_out > orig_out + 0.15):
+            coords.update(alt_sub)
+        elif (not orig_clean) and (alt_cross < orig_cross or (alt_cross == orig_cross and alt_clr > orig_clr + 0.10 * bond_len)):
+            coords.update(alt_sub)
+
+
 def _apply_face_toward_hints(
     hints: List[Dict[str, Any]],
     coords: Dict[str, Tuple[float, float]],
@@ -2260,6 +2461,19 @@ def _assemble_core(
                 bond_color_ov[k1] = bond_color_ov[k2] = col_i
                 if hl.get("display"):
                     bond_disp_ov[k1] = bond_disp_ov[k2] = hl["display"]
+
+    _orient_unspecified_imines_outward(
+        coords=coords,
+        ir=ir,
+        scaffold_hits=scaffold_hits,
+        adj_kept=adj_kept,
+        kept_ids=kept_ids,
+        superatoms=superatoms,
+        bond_pairs_all=bond_pairs_all,
+        crossing_pairs=crossing_pairs,
+        bond_len=bond_len,
+        label_size=label_size,
+    )
 
     if getattr(intent, "face_toward", None):
         _apply_face_toward_hints(

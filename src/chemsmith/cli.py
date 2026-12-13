@@ -1,4 +1,4 @@
-"""Unified ChemSmith CLI (`chemsmith render | draw | verify | preview | stoich | packs | mcp`)."""
+"""Unified ChemSmith CLI (`chemsmith render | draw | verify | preview | normalize | stoich | packs | mcp`)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from .core.ir import DisplayIntent, ir_from_smiles
 from .core.sugar_truth import compile_sugar_spec
+from .io import normalize_external_cdxml
 from .packs import load_packs
 from .pipeline import draw_from_ir, preview_file, verify_file
 from .recipe import render_recipe
@@ -57,7 +58,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     grp_drw.add_argument("--smiles", help="Input SMILES string")
     grp_drw.add_argument("--sugar", help="Carbohydrate specification string (e.g. a-D-Glcp)")
     p_drw.add_argument("-o", "--out", dest="out_cdxml", required=True, help="Output .cdxml path")
-    p_drw.add_argument("--style", default="standard_acs", help="Style preset name (standard_acs | rsc | angew | thesis_clean | presentation)")
+    p_drw.add_argument(
+        "--style",
+        default="standard_acs",
+        help="Style preset name (standard_acs | rsc | angew | thesis_clean | thesis_minimal | presentation)",
+    )
     p_drw.add_argument("--no-svg", action="store_true")
     p_drw.add_argument("--no-png", action="store_true")
     p_drw.add_argument("--cdx", action="store_true")
@@ -79,6 +84,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_prv.add_argument("--width", type=int, default=None)
     p_prv.add_argument("--json", action="store_true")
 
+    p_nrm = sub.add_parser(
+        "normalize",
+        help="Normalize an external ChemDraw .cdx or .cdxml file (strip outer frames, unify text/fonts, rescale, crop)",
+    )
+    p_nrm.add_argument("input", help="Input .cdx or .cdxml file path")
+    p_nrm.add_argument("-o", "--out", dest="output_path", default=None, help="Output .cdxml path (default: <stem>_normalized.cdxml)")
+    p_nrm.add_argument("--keep-frames", action="store_true", help="Preserve outer slide border frames")
+    p_nrm.add_argument("--keep-colors", action="store_true", help="Preserve non-black caption/title text colors")
+    p_nrm.add_argument("--monochrome-all", action="store_true", help="Convert all text, bonds, arrows, and non-orbital graphics to black")
+    p_nrm.add_argument("--font", dest="font_name", default="Arial", help="Target Latin font family (default: Arial; empty to disable)")
+    p_nrm.add_argument("--label-size", type=float, default=None, help="Override atom label font size in pt")
+    p_nrm.add_argument("--caption-size", type=float, default=None, help="Override caption/title font size in pt")
+    p_nrm.add_argument("--bond-length", type=float, default=None, help="Target bond length in pt for proportional rescaling")
+    p_nrm.add_argument("--no-crop", action="store_true", help="Disable tight-crop margin normalization")
+    p_nrm.add_argument("--margin", type=float, default=12.0, help="Tight-crop page margin in pt (default: 12.0)")
+    p_nrm.add_argument("--cdx", action="store_true", help="Also emit binary .cdx alongside output .cdxml")
+    p_nrm.add_argument("--svg", action="store_true", help="Also emit clean-room .svg preview")
+    p_nrm.add_argument("--png", action="store_true", help="Also emit clean-room .png preview")
+    p_nrm.add_argument("--json", action="store_true", help="Print JSON output")
+
     p_pks = sub.add_parser("packs", help="List available styles, templates, abbreviations, and loaded packs")
     p_pks.add_argument("--json", action="store_true")
 
@@ -90,7 +115,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sto.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_mcp = sub.add_parser("mcp", help="Run stdio MCP server or self-test")
-    p_mcp.add_argument("--selftest", action="store_true", help="Run non-interactive self-test of all 5 MCP tools")
+    p_mcp.add_argument("--selftest", action="store_true", help="Run non-interactive self-test of all 6 MCP tools")
 
     args = parser.parse_args(argv)
 
@@ -139,6 +164,42 @@ def main(argv: Optional[List[str]] = None) -> int:
             width_px=args.width,
         )
         _print_result(res, args.json)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "normalize":
+        in_p = Path(args.input)
+        out_p = Path(args.output_path) if args.output_path else in_p.with_name(f"{in_p.stem}_normalized.cdxml")
+        font_val = (args.font_name or "").strip() or None
+        res = normalize_external_cdxml(
+            in_p,
+            out_p,
+            strip_outer_frames=not args.keep_frames,
+            monochrome_text=not args.keep_colors,
+            monochrome_all=bool(args.monochrome_all),
+            font_name=font_val,
+            label_size=args.label_size,
+            caption_size=args.caption_size,
+            target_bond_length=args.bond_length,
+            tight_crop=not args.no_crop,
+            margin_pt=float(args.margin),
+            write_cdx=bool(args.cdx),
+            write_svg=bool(args.svg),
+            write_png=bool(args.png),
+        )
+        if args.json:
+            print(json.dumps({k: v for k, v in res.items() if k != "cdxml_text"}, ensure_ascii=False, indent=2))
+        elif res.get("ok"):
+            outs = res.get("outputs") or {}
+            parts = ["[OK]"]
+            for k in ("cdxml", "cdx", "svg", "png"):
+                if outs.get(k):
+                    parts.append(f"{k}={outs[k]}")
+            parts.append(f"frames_removed={res.get('removed_frames', 0)}")
+            parts.append(f"texts_recolored={res.get('recolored_texts', 0)}")
+            parts.append(f"scale={res.get('scale_factor', 1.0)}")
+            print(" ".join(parts))
+        else:
+            print(f"[FAILED] {res.get('error', 'Unknown normalization error')}", file=sys.stderr)
         return 0 if res.get("ok") else 1
 
     if args.cmd == "packs":

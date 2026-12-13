@@ -150,20 +150,21 @@ def _auto_chem_subscripts(
                 full_tail = text[seg_off + d_e:]
                 if re.match(r"^(?:h\b|M\b|eq|equiv|%|Å|°)", full_tail):
                     continue
-                # Avoid subscripting if preceded by lowercase non-element suffix other than formula substituents (pin, Me, Et, Bu, Ph, Bn, Ac, Bz, Ts, Ms)
+                # Avoid subscripting if preceded by lowercase non-element suffix other than formula substituents (pin, Me, Et, Pr, Bu, Cy, Ph, Bn, Ar, Ac, Bz, Ts, Ms)
                 if d_s >= 2 and seg[d_s - 1].islower():
                     pre2 = seg[max(0, d_s - 2):d_s]
                     if not (
-                        pre2 in ("Cl", "Br", "Si", "Al", "Pd", "Pt", "Rh", "Ru", "Ir", "Ni", "Cu", "Zn", "Li", "Na", "Cs", "Fe", "Co", "Mn", "Mg", "Ca", "Sn", "Se", "Te", "Ge", "As", "Au", "Ag", "Hg", "Me", "Et", "Bu", "Ph", "Bn", "Ac", "Bz", "Ts", "Ms", "Ns", "Tf", "CF", "BF")
+                        pre2 in ("Cl", "Br", "Si", "Al", "Pd", "Pt", "Rh", "Ru", "Ir", "Ni", "Cu", "Zn", "Li", "Na", "Cs", "Fe", "Co", "Mn", "Mg", "Ca", "Sn", "Se", "Te", "Ge", "As", "Au", "Ag", "Hg", "Me", "Et", "Pr", "Bu", "Cy", "Ph", "Bn", "Ar", "Ac", "Bz", "Ts", "Ms", "Ns", "Tf", "CF", "BF")
                         or seg[:d_s].endswith("pin")
                     ):
                         continue
-                # Must be followed by end, upper, ')', 'pin', or '*' (or '(' right after ')', e.g. '(EtO)2(O)P')
+                # Must be followed by end, upper, ')', 'pin', '*', or branched isomer prefix like tBu/iPr/nBu/sBu
                 if after_d and not (
                     after_d[0].isupper()
                     or after_d[0] in (")", "*", "·", "\u00b7")
                     or (after_d[0] == "(" and seg[d_s - 1] == ")")
                     or after_d.startswith("pin")
+                    or (len(after_d) >= 2 and after_d[0] in ("t", "i", "n", "s") and after_d[1].isupper())
                 ):
                     continue
                 script_ranges.append((seg_off + d_s, seg_off + d_e, 32))

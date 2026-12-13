@@ -30,7 +30,7 @@
 
 | ✅ 非常擅长（开箱即用，出图即达科研/汇报水准） | ⚠️ 暂不适合（建议换专用软件） |
 | :--- | :--- |
-| • **通用有机合成、催化机理与组会/论文大图**：多步合成路线、**汇聚式竖向 T 型分支路线**（侧支制备与主箭头竖直交汇且自动避让试剂文字）、逆合成双线箭头（`⇒`）、反应不发生叉号箭头（`↛`，自动避让上方试剂如 `+ H₂O` 不压线）、**饱满近圆形催化循环与左右对称贴边文献级进出支箭**（仅进入底物采用无箭头平滑汇入弧、仅离去产物采用顺向切线离开弧、同一步同时进出自动合并为单条切线吻合弧，左右成对进出底物自动等高对齐，长催化剂方框自动换行不撑宽，所有文字标注与进出分子均严密贴边不压线，且支持**公共母核自动锁定对齐**）、机理对照实验与**失败底物灰化弱显**（自动将未反应底物置灰并保持黑色 `"N.D."` 标注）、条件优化筛选表（顶部自动生成总反应式、**长脚注自动折行不溢出页面**）、三行对齐底物范围（Scope）与网格**糖环行列对齐 + 末行自动居中 + 渐变彩球取代基与圆角等效图例框**、纵向多面板 `(a)/(b)` 自动左对齐、NOESY 相关性弧线外侧清晰标注、`16:9` 组会汇报嵌顶标题框与**大字号组会汇报样式（`presentation`）**<br/>• **学术论文 / 毕业论文 Word 紧致无框版式**：纯 Arial 字体、紧致按内容裁剪画布（无多余海报留白）、纯黑白三线条件筛选表（所有列与表头默认居中对齐，自动与宽顶部反应式齐平，长脚注自动折行，仅最优产率格深蓝加粗高亮）、多步合成路线自动折行续箭（**单糖与二糖多环质心中心线与底下标标题自动齐平**）、极简底物范围（顶部总反应式 + 超宽底物自动跨列混排 + 行内圆角图例与波浪断键 + 虚线分隔失败底物与左对齐自动折行脚注）、饱满圆弧催化循环<br/>• **纯本地 RDKit 化学计量核算与双通道实验记录本归档**：**手写/实验台草稿照片 → 标准记录本档案与高清黑白配图**——支持手机端 `ShellMind` 拍照直传或电脑拖图，自动精准核算分子式、分子量、当量、`mol%`、质量/体积与产率，再按日期与实验编号归档整套 `.cdxml`/`.cdx`/`.png`/`.svg`、计量数据与实验记录<br/>• **环内双键严格锁内、对称酸酐正 120° 羰基与迁移过渡态**：全面对齐桌面版 ChemDraw 环双键内侧规则，五/六元芳环、稠环（如萘环、异香豆素、MNBA）与氧鎓双键始终严密锁在环内不翻出；**对称酸酐 `(R–C(=O))₂O` 弯括号自动折叠**（如 `MNBA`、`Bz₂O`、`Boc₂O`，采用标准 `120°` 羰基键角与正立正六边形苯环，桥氧与右括号留足清爽间距）；卤素迁移（`[C···Br···C]‡` / `[C···Cl···C]‡` 等五元/三元虚线过渡态）、氨基迁移/Smiles 重排（`[C···N···C]‡`）、氢原子转移 HAT（`[C···H···N]‡`）、对称 `Ph₂P(O)H` 与严格 `180°` 共线内炔<br/>• **经典立体骨架与糖化学专长**：自动识别并绘制 **ChemDraw 尖底 3D 金刚烷椅式笼骨架**（含断键深度，自动兼容冗余桥头手性标记）与 **IUPAC A-B-C-D 标准甾体四环骨架**；舒展优雅的椅式糖构象（`⁴C₁` / `L-Rhap` 与 `L-Fucp` 自动匹配 `¹C₄`，`D-Manp` `C2` 竖直轴向键清爽越过环氧不碰字）与**六大文献级糖氧鎓离子构象家族**（取代氧鎓直画椅式、`⁴E` 信封、通用 `⁴H₃`/`³H₄` 半椅、立体电子侧面 `⁴H₃`/`³H₄` 半椅、配 `4,6-O`-苄叉的 `B₂,₅` 船式、通用截断式五/六元 Haworth 供体与氧鎓框架，叠加 `⁴H₅`/`⁵H₄` 糖烯半椅与 `E₃`/`³E`/`[3.3.0]` 紧凑呋喃氧鎓信封共 **29 套注册环模板**）；**`C1` 轴向键严格竖直不歪斜、`C2` 平伏取代基统一向左下舒展**，大体积 `C1`-芳基酮苷、`TCAI`、`ABz`、外环糖烯、`3°` 异头自由基与 `2-O`-重氮乙酸酯显式异头 `C1-H` 均清晰不碰字；**未指定 `α/β` 构型的异头碳自动绘制波浪键并自动避让杂原子字形**（如 `C1 ~~~ OAd`、`OABz` 留出干净呼吸间隙），兼容未指定 `E/Z` 的 `C=N` 肟或亚胺；紧凑 `1,2:3,4-` 二缩丙酮半乳糖、`Neu5Ac` 与 `Kdo` 甘油侧链、糖基甲酰胺、`Decoyinine` 外指双键、对称 Haworth 半缩酮与外侧 `-CH₂-X` 支链自然舒展；紧凑零交叉 `[3.3.0]` 双环及单环 `³E` 呋喃氧鎓信封 + 轨道与弯箭头、环穿插 `(OR)n` Markush 保护基、**ChemDraw 原生渐变立体彩球取代基与配套圆角等效图例框**（如粉色 `Man` 球配紫色粗体糖苷键与 `[球] ≡ [完整糖基 + 粗键 + 波浪断线]` 图例，且自动翻转 `C5–C6` 侧链避让）、**均一等长糖苷键与直立 `0°` 零交叉二糖/寡糖拼装**（乳糖、`(1→6)` 及 `(S)-CHF` 模拟物）、`1,2`-原酸酯 `⇌` 氧鎓离子<br/>• **74 种真化学缩写与 ChemDraw 原生互操作**：内置 **74 种标准保护基与基团缩写**（支持多跳自动折叠：`CCl₃`、`=N₂`、`NO₂`、`NHBoc`、`CF₃`、`Ac`, `Bz`, `Bn`, `TBS`, `TIPS`, `TES`, `OTES`, `OTIPS`, `PMB`, `Boc`, `Fmoc`, `Tf`, `OTf`, `NHTs`, `Bpin`, `OMe` 等）；导出严格 `.cdxml` 双击直开、真 Superatom 识别分子式、希腊字母自动映射 Symbol 字体与脚标规范排版不乱码、**左侧取代基自动镜像翻转**（如 `BnO-`、`F₃C-`、`O₂N-`、`MeO₂C-`、`Ph₃PAu-`、`Ph₃P-` 等自动防倒写）、双闸门防撞字压键与防环双键外翻/文字越界，且支持读入旧 `.cdxml` 一键切换 `ACS` / `RSC` / `Angew` / 毕业论文黑白 / `presentation` 大字号汇报样式 | • 蛋白大分子晶体结构、表面静电势图（建议用 PyMOL / ChimeraX）<br/>• 极不规则的多核金属簇、三维空间晶体堆积图<br/>• 全自动化谱图解析（NMR/HRMS 请先解析完再报结构画图） |
+| • **通用有机合成、催化机理与组会/论文大图**：多步合成路线、**汇聚式竖向 T 型分支路线**（侧支制备与主箭头竖直交汇且自动避让试剂文字）、逆合成双线箭头（`⇒`）、反应不发生叉号箭头（`↛`，自动避让上方试剂如 `+ H₂O` 不压线）、**饱满近圆形催化循环与左右对称贴边文献级进出支箭**（仅进入底物采用无箭头平滑汇入弧、仅离去产物采用顺向切线离开弧、同一步同时进出自动合并为单条切线吻合弧，左右成对进出底物自动等高对齐，长催化剂方框自动换行不撑宽，所有文字标注与进出分子均严密贴边不压线，且支持**公共母核自动锁定对齐**）、机理对照实验与**失败底物灰化弱显**（自动将未反应底物置灰并保持黑色 `"N.D."` 标注）、条件优化筛选表（顶部自动生成总反应式、**长脚注自动折行不溢出页面**）、三行对齐底物范围（Scope）与网格**糖环行列对齐 + 末行自动居中 + 渐变彩球取代基与圆角等效图例框**、纵向多面板 `(a)/(b)` 自动左对齐、NOESY 相关性弧线外侧清晰标注、`16:9` 组会汇报嵌顶标题框与**大字号组会汇报样式（`presentation`）**<br/>• **学术论文 / 毕业论文 Word 紧致无框与极简纯化学版式（`thesis_clean` / `thesis_minimal`）**：提供纯 Arial 字体、紧致按内容裁剪画布（无多余海报留白）、纯黑白三线条件筛选表（所有列与表头默认居中对齐，自动与宽顶部反应式齐平，长脚注自动折行）、多步合成路线自动折行续箭（**单糖与二糖多环质心中心线与底下标标题自动齐平**）、极简底物范围（顶部总反应式 + 超宽底物自动跨列混排 + 行内圆角图例与波浪断键 + 虚线分隔失败底物与左对齐自动折行脚注）与饱满圆弧催化循环；选用**纯化学极简论文模式（`thesis_minimal`）**还可一键去掉全部汇报装饰彩框与大横幅，自动简化多面板编号为干练的 `a)`/`b)`，催化循环默认去框、去中心大字、全黑纯线条（也可按需为单个节点单独开框或加中心标题），直出顶刊与学位论文质感<br/>• **旧 ChemDraw 图（`.cdx` / `.cdxml`）一键规范化清洗**：直接拖入课题组或师兄留下的老版桌面 ChemDraw `.cdx` / `.cdxml` 文件（内置纯本地二进制 `.cdx` 读写支持，无需安装 ChemDraw），一键剥离花哨汇报外框与顶底横幅（同时智能保留内部小图例/催化剂框）、统一彩字为纯黑、英文字体统一为 Arial（完整保留 Symbol 希腊字母与中文标注）、按目标键长等比缩放（如 `14.4 → 25.2 pt`）并紧致裁边，顺手修好外部化学式下标（如 `CCl₃`、`CF₃`、`NO₂`、`CO₂Me`）与无箭头辅助线段，同步导出 `.cdxml`/`.cdx`/`.svg`/`.png`<br/>• **纯本地 RDKit 化学计量核算与双通道实验记录本归档**：**手写/实验台草稿照片 → 标准记录本档案与高清黑白配图**——支持手机端 `ShellMind` 拍照直传或电脑拖图，自动精准核算分子式、分子量、当量、`mol%`、质量/体积与产率，再按日期与实验编号归档整套 `.cdxml`/`.cdx`/`.png`/`.svg`、计量数据与实验记录<br/>• **环内双键严格锁内、对称酸酐正 120° 羰基与迁移过渡态**：全面对齐桌面版 ChemDraw 环双键内侧规则，五/六元芳环、稠环（如萘环、异香豆素、MNBA）与氧鎓双键始终严密锁在环内不翻出；**对称酸酐 `(R–C(=O))₂O` 弯括号自动折叠**（如 `MNBA`、`Bz₂O`、`Boc₂O`，采用标准 `120°` 羰基键角与正立正六边形苯环，桥氧与右括号留足清爽间距）；卤素迁移（`[C···Br···C]‡` / `[C···Cl···C]‡` 等五元/三元虚线过渡态）、氨基迁移/Smiles 重排（`[C···N···C]‡`）、氢原子转移 HAT（`[C···H···N]‡`）、对称 `Ph₂P(O)H` 与严格 `180°` 共线内炔<br/>• **经典立体骨架与糖化学专长**：自动识别并绘制 **ChemDraw 尖底 3D 金刚烷椅式笼骨架**（含断键深度，自动兼容冗余桥头手性标记）与 **IUPAC A-B-C-D 标准甾体四环骨架**；舒展优雅的椅式糖构象（`⁴C₁` / `L-Rhap` 与 `L-Fucp` 自动匹配 `¹C₄`，`D-Manp` `C2` 竖直轴向键清爽越过环氧不碰字）与**六大文献级糖氧鎓离子构象家族**（取代氧鎓直画椅式、`⁴E` 信封、通用 `⁴H₃`/`³H₄` 半椅、立体电子侧面 `⁴H₃`/`³H₄` 半椅、配 `4,6-O`-苄叉的 `B₂,₅` 船式、通用截断式五/六元 Haworth 供体与氧鎓框架，叠加 `⁴H₅`/`⁵H₄` 糖烯半椅与 `E₃`/`³E`/`[3.3.0]` 紧凑呋喃氧鎓信封共 **29 套注册环模板**）；**`C1` 轴向键严格竖直不歪斜、`C2` 平伏取代基统一向左下舒展**，大体积 `C1`-芳基酮苷、`TCAI`、`PTFAI`（亚胺酯 `-OC(=NPh)CF₃` 默认外展反式构象不顶回糖环）、`ABz`、外环糖烯、`3°` 异头自由基与 `2-O`-重氮乙酸酯显式异头 `C1-H` 均清晰不碰字；**未指定 `α/β` 构型的异头碳自动绘制波浪键并自动避让杂原子字形**（如 `C1 ~~~ OAd`、`OABz` 留出干净呼吸间隙），兼容未指定 `E/Z` 的 `C=N` 肟或亚胺；紧凑 `1,2:3,4-` 二缩丙酮半乳糖、`Neu5Ac` 与 `Kdo` 甘油侧链、糖基甲酰胺、`Decoyinine` 外指双键、对称 Haworth 半缩酮与外侧 `-CH₂-X` 支链自然舒展；紧凑零交叉 `[3.3.0]` 双环及单环 `³E` 呋喃氧鎓信封 + 轨道与弯箭头、环穿插 `(OR)n` Markush 保护基、**ChemDraw 原生渐变立体彩球取代基与配套圆角等效图例框**（如粉色 `Man` 球配紫色粗体糖苷键与 `[球] ≡ [完整糖基 + 粗键 + 波浪断线]` 图例，且自动翻转 `C5–C6` 侧链避让）、**均一等长糖苷键与直立 `0°` 零交叉二糖/寡糖拼装**（乳糖、`(1→6)` 及 `(S)-CHF` 模拟物）、`1,2`-原酸酯 `⇌` 氧鎓离子<br/>• **74 种真化学缩写与 ChemDraw 原生互操作**：内置 **74 种标准保护基与基团缩写**（支持多跳自动折叠：`CCl₃`、`=N₂`、`NO₂`、`NHBoc`、`CF₃`、`Ac`, `Bz`, `Bn`, `TBS`, `TIPS`, `TES`, `OTES`, `OTIPS`, `PMB`, `Boc`, `Fmoc`, `Tf`, `OTf`, `NHTs`, `Bpin`, `OMe` 等）；导出严格 `.cdxml`（并原生支持 `.cdx` 互转）双击直开、真 Superatom 识别分子式、希腊字母自动映射 Symbol 字体与脚标规范排版不乱码、**左侧取代基自动镜像翻转**（如 `BnO-`、`F₃C-`、`O₂N-`、`MeO₂C-`、`Ph₃PAu-`、`Ph₃P-` 等自动防倒写）、双闸门防撞字压键与防环双键外翻/文字越界，且支持读入旧 `.cdx`/`.cdxml` 一键清洗并切换 `ACS` / `RSC` / `Angew` / 极简论文黑白 / `presentation` 大字号汇报样式 | • 蛋白大分子晶体结构、表面静电势图（建议用 PyMOL / ChimeraX）<br/>• 极不规则的多核金属簇、三维空间晶体堆积图<br/>• 全自动化谱图解析（NMR/HRMS 请先解析完再报结构画图） |
 
 ---
 
@@ -251,8 +251,8 @@
   -> 最新版一键脚本 `install.ps1` / `install.sh`（v2）会在安装前先做 **1.5 秒镜像测速**，并在访问清华源/阿里云源时自动设置 **`NO_PROXY="*"`** 彻底绕开 Windows 系统注册表代理（否则 `pip` 仍会偷偷走代理节点绕圈下载 60 MB 的 `rdkit`），同时保留实时进度条与 **180 秒总时长超时自动切源**；Windows 请用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` 执行；如果你电脑里已有装好 `rdkit` 的 Python 环境，还可以追加 `-PythonExe <路径>` 离线秒装。如果 GitHub 克隆慢，用右上角 `Download ZIP` 解压后让 AI 运行脚本即可。
 - **Q：我电脑上没买/没装 ChemDraw 也能用吗？**
   -> **完全可以！** ChemSmith 不依赖 ChemDraw 就能独立画出高清 `.png` 和 `.svg` 放进 PPT；同门或以后需要微调时，把同时生成的 `.cdxml` 发给装有 ChemDraw 的电脑就能打开编辑。
-- **Q：能直接出老版 `.cdx` 二进制文件吗？**
-  -> 默认生成 ChemDraw 原生可编辑的 **`.cdxml`**。只有当你电脑本来就装有 ChemDraw 命令行转码工具并配置了 `CHEMSMITH_CDX_CMD` 时，才会同时输出 `.cdx`。
+- **Q：能直接读写老版 `.cdx` 二进制文件吗？**
+  -> **可以！** ChemSmith 已内置纯本地 `.cdx` ↔ `.cdxml` 读写与清洗支持，无需安装 ChemDraw 即可直接清洗老版 `.cdx` 并同步导出 `.cdxml`、`.cdx`、`.svg` 与高清 `.png`。
 - **更多详细避坑说明**：请点开 [纯小白避坑图文指南 (docs/BEGINNER_GUIDE_ZH.md)](docs/BEGINNER_GUIDE_ZH.md)。
 
 ---
@@ -306,30 +306,35 @@ python -X utf8 -m unittest discover -s tests -p "test_*.py" -v
   }
   ```
 
-### 3. 五大核心 MCP 工具 / CLI / Python API
+### 3. 六大核心 MCP 工具 / CLI / Python API
 
 - **MCP Tools**：
   - `chem_draw`：将结构化 YAML/JSON 配方、SMILES、糖化学规格或扁平化填空参数（`title`、`kind`、`style_pack`、`reactants`、`products`、`reagent`、`condition`、`yield`）渲染为 `.cdxml` + `.svg` + `.png`（可选 `.cdx`）并执行双闸门质检；支持严格未知参数纠偏提示与 `row` / `col` / `grid` 自动子图排布。
   - `chem_verify`：校验已有 `.cdxml` 文件的 DTD 标签结构与立体几何合法性（Gate 1 + Gate 2），可选同步生成预览图。
   - `chem_read`：解析并读取已有 `.cdxml` 文件中的分子与文本对象，便于续画或风格改造。
-  - `chem_catalog`：列出已安装样式包（`standard_acs`、`rsc`、`angew`、`thesis_clean`、`presentation` 等）、19 套糖环模板（含 `60°` 侧壁 `4H3`/`3H4`/`4H5`/`5H4` 半椅、五元环 `E3`/`3E` 与双环 `envelope_330` / `bicyclic_330`）、12 类场景布局、全部 74 个内置缩写，以及 **`playbooks` 五大设计剧本**（`mechanism`、`control_experiments`、`condition_screening`、`substrate_scope`、`lab_notebook`，配合 Fast-Lane 极速直出与 Mentor 提问梳理模式）。
+  - `chem_catalog`：列出已安装样式包（`standard_acs`、`rsc`、`angew`、`thesis_clean`、`thesis_minimal`、`presentation` 等）、29 套糖环模板（涵盖六大文献氧鎓构象家族、`60°` 侧壁 `4H3`/`3H4`/`4H5`/`5H4` 半椅、五元环 `E3`/`3E` 与双环 `envelope_330` / `bicyclic_330`）、全部场景布局、全部 74 个内置缩写，以及 **`playbooks` 五大设计剧本**（`mechanism`、`control_experiments`、`condition_screening`、`substrate_scope`、`lab_notebook`，配合 Fast-Lane 极速直出与 Mentor 提问梳理模式）。
   - `chem_stoich`：纯本地 RDKit 化学计量与产率计算引擎，自动根据 SMILES（或显式分子量）计算分子式、精确分子量、当量、`mol%`、mmol、纯度校正投料质量（mg）、溶剂/液体体积（mL / uL）、理论产量与实际收率，并输出整洁 Markdown 投料表。
-  - `mcp --selftest` 自检同时包含 5 大工具全链路测试（含 `stoich_ok`、`playbooks_ok`）与真实 stdio JSON-RPC（`initialize` + `tools/list`）握手验证。
+  - `normalize_cdxml`：一键规范化清洗外部桌面 ChemDraw `.cdx` / `.cdxml` 文件（内置纯 Python `VjCD0100` 二进制 `.cdx` 编解码），剥离装饰外框与横幅同时保留内部小框、统一纯黑文字、统一拉丁字体为 Arial 并保留 Symbol 希腊字母与中文字体、按目标键长等比缩放、紧致裁边并可选导出 `.cdx`/`.svg`/`.png`。
+  - `mcp --selftest` 自检同时包含 6 大工具全链路测试（含 `stoich_ok`、`playbooks_ok`、`normalize_ok`）与真实 stdio JSON-RPC（`initialize` + `tools/list`）握手验证。
 - **CLI**（`render` 默认同时导出 `.cdxml`、`.svg` 与 `.png`，无需传 `--png`；如只需部分格式可加 `--no-svg` / `--no-png`）：
   ```bash
   python -X utf8 -m chemsmith packs
   python -X utf8 -m chemsmith render examples/09_halogen_migration.yml -o out/09.cdxml
   python -X utf8 -m chemsmith verify out/09.cdxml
   python -X utf8 -m chemsmith preview out/09.cdxml --png out/09_preview.png
+  python -X utf8 -m chemsmith normalize input.cdx -o out/clean.cdxml --bond-length 25.2 --cdx --svg --png --json
   python -X utf8 -m chemsmith stoich --json-input '[{"name":"PhBr","smiles":"Brc1ccccc1","role":"limiting","mmol":1.0}]' --json
   python -X utf8 -m chemsmith mcp --selftest
   ```
 - **Python API**：
   ```python
-  from chemsmith.recipe import render_recipe
+  from chemsmith import normalize_external_cdxml, render_recipe
 
   result = render_recipe(recipe_dict, out_cdxml="out/scheme.cdxml", emit_svg=True, emit_png=True)
   assert result["ok"]
+
+  norm = normalize_external_cdxml("legacy.cdx", "out/clean.cdxml", target_bond_length=25.2, write_cdx=True, write_png=True)
+  assert norm["ok"]
   ```
 
 ### 4. 四层纯净 MIT 架构

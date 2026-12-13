@@ -26,6 +26,54 @@ def _resolve_col(color_spec: Any, style: Dict[str, Any], default: int = 3) -> in
     return _resolve_color_idx(color_spec, style, default=default)
 
 
+def _is_minimal_thesis(style: Optional[Dict[str, Any]]) -> bool:
+    st = style or {}
+    return bool(st.get("minimal_thesis")) or str(st.get("name", "")).lower() == "thesis_minimal"
+
+
+def _is_thesis_style(style: Optional[Dict[str, Any]]) -> bool:
+    st = style or {}
+    return _is_minimal_thesis(st) or str(st.get("name", "")).lower() == "thesis_clean"
+
+
+def _resolve_suppress_decorations(scene_spec: Optional[Dict[str, Any]], style: Optional[Dict[str, Any]]) -> bool:
+    if isinstance(scene_spec, dict) and scene_spec.get("suppress_decorations") is not None:
+        return bool(scene_spec["suppress_decorations"])
+    return bool((style or {}).get("suppress_decorations", False))
+
+
+def _resolve_cycle_node_boxed(
+    item: Dict[str, Any],
+    scene_spec: Dict[str, Any],
+    style: Dict[str, Any],
+) -> bool:
+    if "box" in item and item["box"] is not None:
+        return bool(item["box"])
+    if "boxed_nodes" in scene_spec and scene_spec["boxed_nodes"] is not None:
+        return bool(scene_spec["boxed_nodes"])
+    if "cycle_box_nodes" in scene_spec and scene_spec["cycle_box_nodes"] is not None:
+        return bool(scene_spec["cycle_box_nodes"])
+    return bool(style.get("cycle_box_nodes", True))
+
+
+def _resolve_cycle_center_text(scene_spec: Dict[str, Any], style: Dict[str, Any]) -> str:
+    if "show_center_title" in scene_spec and scene_spec["show_center_title"] is not None:
+        show_center = bool(scene_spec["show_center_title"])
+    else:
+        show_center = bool(style.get("cycle_show_center_title", True))
+    if not show_center:
+        return ""
+    parts: List[str] = []
+    if scene_spec.get("center_label"):
+        parts.append(str(scene_spec["center_label"]))
+    else:
+        if scene_spec.get("center_title"):
+            parts.append(str(scene_spec["center_title"]))
+        if scene_spec.get("center_subtitle"):
+            parts.append(str(scene_spec["center_subtitle"]))
+    return "\n".join(p for p in parts if p)
+
+
 def translate_scene(scene: Any, dx: float, dy: float) -> None:
     """Shift an entire AssembledScene cleanly (molecules, arrows, curved centers, graphics, frames, dividers, captions)."""
     for mol in scene.molecules:
@@ -1255,9 +1303,10 @@ def apply_annotations(
                     entry_cc = (dx_c, dy_c, rad_pt)
                     if entry_cc not in cc_list:
                         cc_list.append(entry_cc)
+    is_minimal = _is_minimal_thesis(style)
     for ann in annotations:
         kind = ann.get("kind", "")
-        col_i = _resolve_col(ann.get("color", "accent_blue"), style, default=4)
+        col_i = _resolve_col(ann.get("color", "fg" if is_minimal else "accent_blue"), style, default=3 if is_minimal else 4)
 
         if kind == "orbital_2p":
             if "center" in ann:
@@ -1317,7 +1366,8 @@ def apply_annotations(
                 p0, p1 = p0_raw, p1_raw
             curv = float(ann.get("curvature", -0.32 if kind == "noesy" else 0.30))
             is_double = bool(ann.get("double_headed", kind == "noesy"))
-            default_col = _resolve_col(ann.get("color", "accent_rose" if kind == "noesy" else "accent_blue"), style, default=8)
+            fallback_ca = "fg" if is_minimal else ("accent_rose" if kind == "noesy" else "accent_blue")
+            default_col = _resolve_col(ann.get("color", fallback_ca), style, default=3 if is_minimal else 8)
             arr, apex, out_dir = build_curved_arrow_spec(
                 p0,
                 p1,
@@ -1430,7 +1480,8 @@ def apply_annotations(
             tail = _resolve_anchor_point(ann.get("tail"), asms, bond_len)
             head = _resolve_anchor_point(ann.get("head"), asms, bond_len)
             is_blocked = bool(ann.get("blocked", False))
-            acol = _resolve_col(ann.get("color", "optimal_red" if is_blocked else "accent_teal"), style, default=7)
+            fallback_atk = "fg" if is_minimal else ("optimal_red" if is_blocked else "accent_teal")
+            acol = _resolve_col(ann.get("color", fallback_atk), style, default=3 if is_minimal else 7)
             curv = float(ann.get("curvature", 0.0))
             if abs(curv) > 1e-3:
                 arr, apex, out_dir = build_curved_arrow_spec(
@@ -1625,7 +1676,7 @@ def apply_annotations(
                 p0, p1 = p0_raw, p1_raw
             n_el = int(ann.get("electrons", 2))
             htype = "HalfLeft" if n_el == 1 else str(ann.get("head_type", "Full"))
-            ep_col = _resolve_col(ann.get("color", "accent_blue"), style, default=4)
+            ep_col = _resolve_col(ann.get("color", "fg" if is_minimal else "accent_blue"), style, default=3 if is_minimal else 4)
             arr, _, _ = build_curved_arrow_spec(
                 p0,
                 p1,
@@ -1756,10 +1807,11 @@ def _build_three_line_optimization_table(
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Academic pure B&W 3-line condition screening table (0 boxes/fills/vertical rules)."""
     fg_col = _resolve_col("fg", style, default=3)
+    default_best_col = "fg" if _is_minimal_thesis(style) else "thesis_yield_navy"
     best_yield_col = _resolve_col(
-        table_spec.get("best_yield_color", table_spec.get("best_color", "thesis_yield_navy")),
+        table_spec.get("best_yield_color", table_spec.get("best_color", default_best_col)),
         style,
-        default=25,
+        default=fg_col if _is_minimal_thesis(style) else 25,
     )
     cell_size = float(table_spec.get("cell_size", style.get("caption_size", max(12.0, label_size - 2.0))))
     hdr_size = float(table_spec.get("header_size", cell_size))
@@ -2406,17 +2458,18 @@ def build_text_card(
             cur_y += 0.35 * sz
 
     # Anchor an explicit right-edge spacer? Estimate_spans_bbox already sets full text bbox!
-    card_opts = dict(scene_spec.get("card", {}))
-    card_opts.setdefault("style", scene_spec.get("border_style", "solid"))
-    card_opts.setdefault("color", scene_spec.get("border_color", "frame_slate"))
-    if "bg_color" in scene_spec:
-        card_opts.setdefault("bg_color", scene_spec["bg_color"])
-    if "min_width_bl" in scene_spec:
-        card_opts.setdefault("min_width_bl", scene_spec["min_width_bl"])
-    card_opts.setdefault("pad_x_bl", 0.75)
-    card_opts.setdefault("pad_top_bl", 0.55)
-    card_opts.setdefault("pad_bot_bl", 0.55)
-    wrap_card_around_scene(sc, card_opts, style, bond_len, label_size)
+    if not _resolve_suppress_decorations(scene_spec, style):
+        card_opts = dict(scene_spec.get("card", {}))
+        card_opts.setdefault("style", scene_spec.get("border_style", "solid"))
+        card_opts.setdefault("color", scene_spec.get("border_color", "frame_slate"))
+        if "bg_color" in scene_spec:
+            card_opts.setdefault("bg_color", scene_spec["bg_color"])
+        if "min_width_bl" in scene_spec:
+            card_opts.setdefault("min_width_bl", scene_spec["min_width_bl"])
+        card_opts.setdefault("pad_x_bl", 0.75)
+        card_opts.setdefault("pad_top_bl", 0.55)
+        card_opts.setdefault("pad_bot_bl", 0.55)
+        wrap_card_around_scene(sc, card_opts, style, bond_len, label_size)
     return sc
 
 
@@ -2619,7 +2672,12 @@ def layout_three_line_scope(
         groups = [{"title": "", "items": list(range(len(asms))), "per_row": int(scene_spec.get("per_row", 4))}]
     titles = list(scene_spec.get("titles", []))
     subtitles = list(scene_spec.get("subtitles", []))
-    rule_col = _resolve_col(scene_spec.get("rule_color", "slide_navy"), style, default=24)
+    is_minimal = _is_minimal_thesis(style)
+    rule_col = _resolve_col(
+        scene_spec.get("rule_color", "fg" if is_minimal else "slide_navy"),
+        style,
+        default=3 if is_minimal else 24,
+    )
     default_per_row = max(1, int(scene_spec.get("per_row", 4)))
     col_gap = float(scene_spec.get("col_gap_bl", 2.0)) * bond_len
     row_gap = float(scene_spec.get("row_gap_bl", 2.2)) * bond_len
@@ -2650,7 +2708,11 @@ def layout_three_line_scope(
         items = [int(i) for i in grp.get("items", []) if 0 <= int(i) < len(asms)]
         per_row = max(1, int(grp.get("per_row", default_per_row)))
         g_title = str(grp.get("title", ""))
-        g_col = _resolve_col(grp.get("title_color", "slide_navy"), style, default=24)
+        g_col = _resolve_col(
+            grp.get("title_color", "fg" if is_minimal else "slide_navy"),
+            style,
+            default=3 if is_minimal else 24,
+        )
         n_rows = max(1, math.ceil(len(items) / float(per_row))) if items else 1
         g_y0 = cur_y
 
@@ -3438,11 +3500,14 @@ def layout_catalytic_cycle(
     titles = list(scene_spec.get("titles", []))
     title_sz_node = max(11.5, label_size - 1.0)
 
-    # Build uniform node descriptors (molecule index, {mol: idx, ...} dict, OR rich-text catalyst node dict)
+    # Build uniform node descriptors (molecule index, {mol: idx, ...} dict, str, OR rich-text catalyst node dict)
+    is_minimal = _is_minimal_thesis(style)
     node_entries: List[Dict[str, Any]] = []
     for k, item in enumerate(raw_nodes):
+        if isinstance(item, str):
+            item = {"text": item}
         mol_idx_cand: Optional[int] = None
-        if isinstance(item, int) and 0 <= item < len(asms):
+        if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < len(asms):
             mol_idx_cand = item
         elif isinstance(item, dict) and item.get("mol") is not None and "text" not in item:
             mi_c = int(item["mol"])
@@ -3479,10 +3544,10 @@ def layout_catalytic_cycle(
                 "full_rel_vis": full_rel_vis,
             })
         elif isinstance(item, dict):
-            raw_txt = str(item.get("text", "Cat"))
+            raw_txt = str(item["text"]) if item.get("text") is not None else str(item.get("label", "Cat"))
             tsz = float(item.get("size", label_size + 0.5))
             face_t = int(item.get("face", 1))
-            is_boxed = bool(item.get("box"))
+            is_boxed = _resolve_cycle_node_boxed(item, scene_spec, style)
             raw_sub = str(item["subtitle"]) if item.get("subtitle") else ""
             sub_sz = max(10.5, label_size - 2.0)
 
@@ -3499,19 +3564,34 @@ def layout_catalytic_cycle(
 
             sp = parse_rich_text(txt, default_size=tsz, default_face=face_t, style=style)
             tw, th = estimate_spans_width_height(sp, default_size=tsz)
+            eb_main = _caption_effective_bbox(sp, 0.0, 0.0, "Center", tsz)
+            tw_eff = max(tw, eb_main[2] - eb_main[0])
+            th_eff = max(th, eb_main[3] - eb_main[1])
             sub_tw, sub_th = 0.0, 0.0
             if sub_txt:
                 sub_sp = parse_rich_text(sub_txt, default_size=sub_sz, style=style)
                 sub_tw, sub_th = estimate_spans_width_height(sub_sp, default_size=sub_sz)
-            pad_b = 0.45 * bond_len if is_boxed else 0.25 * bond_len
-            sub_gap = 0.35 * label_size if sub_txt else 0.0
-            content_h = th + sub_gap + sub_th
-            bw = max(tw, sub_tw) + (28.0 if is_boxed else 2.0 * pad_b)
-            bh = content_h + 2.0 * pad_b
+                eb_sub = _caption_effective_bbox(sub_sp, 0.0, 0.0, "Center", sub_sz)
+                sub_tw = max(sub_tw, eb_sub[2] - eb_sub[0])
+                sub_th = max(sub_th, eb_sub[3] - eb_sub[1])
+            if is_boxed:
+                pad_b = 0.45 * bond_len
+                sub_gap = 0.35 * label_size if sub_txt else 0.0
+                content_h = th + sub_gap + sub_th
+                bw = max(tw, sub_tw) + 28.0
+                bh = content_h + 2.0 * pad_b
+            else:
+                pad_x_u = 2.0
+                pad_y_u = 2.0
+                sub_gap = 0.30 * label_size if sub_txt else 0.0
+                content_h = th_eff + sub_gap + sub_th
+                bw = max(tw_eff, sub_tw) + 2.0 * pad_x_u
+                bh = content_h + 2.0 * pad_y_u
             tb = (-0.5 * bw, -0.5 * bh, 0.5 * bw, 0.5 * bh)
             node_entries.append({
                 "kind": "text",
                 "spec": item,
+                "is_boxed": is_boxed,
                 "wrapped_text": txt,
                 "wrapped_subtitle": sub_txt,
                 "sub_sz": sub_sz,
@@ -3531,7 +3611,7 @@ def layout_catalytic_cycle(
     is_clean_arc = (
         str(scene_spec.get("cycle_style", "")).lower() == "clean_arc"
         or (
-            str(style.get("name", "")).lower() == "thesis_clean"
+            _is_thesis_style(style)
             and str(scene_spec.get("cycle_style", "")).lower() != "poster"
         )
     )
@@ -3555,9 +3635,10 @@ def layout_catalytic_cycle(
         if 0 <= sk < n_cyc:
             step_has_io_or_lbl[sk] = True
 
+    center_txt = _resolve_cycle_center_text(scene_spec, style)
     center_lbl_box: Optional[Tuple[float, float, float, float]] = None
-    if scene_spec.get("center_label"):
-        c_txt_pre = str(scene_spec["center_label"])
+    if center_txt:
+        c_txt_pre = center_txt
         c_sz_pre = float(scene_spec.get("center_size", label_size))
         n_lines_pre = max(1, len(c_txt_pre.splitlines()))
         line_h_pre = 1.18 * c_sz_pre
@@ -3757,14 +3838,14 @@ def layout_catalytic_cycle(
         else:
             sp_d = ne["spec"]
             tsz = float(sp_d.get("size", label_size + 0.5))
-            def_node_col = "fg" if is_clean_arc else "section_navy"
-            tcol = _resolve_col(sp_d.get("color", def_node_col), style, default=3 if is_clean_arc else 13)
+            def_node_col = "fg" if (is_clean_arc or is_minimal) else "section_navy"
+            tcol = _resolve_col(sp_d.get("color", def_node_col), style, default=3 if (is_clean_arc or is_minimal) else 13)
             bw = b[2] - b[0]
             bh = b[3] - b[1]
             bx0, by0, bx1, by1 = cx_m - 0.5 * bw, cy_m - 0.5 * bh, cx_m + 0.5 * bw, cy_m + 0.5 * bh
             node_bboxes.append((bx0, by0, bx1, by1))
             node_vis_rects.append((bx0, by0, bx1, by1))
-            if sp_d.get("box"):
+            if ne.get("is_boxed"):
                 if sp_d.get("bg_color") and not is_clean_arc:
                     frames.append({
                         "kind": "rect",
@@ -3785,7 +3866,7 @@ def layout_catalytic_cycle(
                     "rect_type": "RoundEdge",
                     "corner_radius": 450 if is_clean_arc else 500,
                 })
-            txt_emit = ne.get("wrapped_text", str(sp_d.get("text", "")))
+            txt_emit = ne.get("wrapped_text", str(sp_d.get("text") if sp_d.get("text") is not None else sp_d.get("label", "")))
             sub_emit = ne.get("wrapped_subtitle", str(sp_d.get("subtitle") or ""))
             sub_sz_emit = float(ne.get("sub_sz", max(10.5, label_size - 2.0)))
             sub_gap_emit = float(ne.get("sub_gap", 0.35 * label_size if sub_emit else 0.0))
@@ -3807,7 +3888,7 @@ def layout_catalytic_cycle(
                     "x": cx_m,
                     "y": top_main + th_emit + sub_gap_emit + 0.72 * sub_sz_emit,
                     "justification": "Center",
-                    "color_idx": _resolve_col(sp_d.get("subtitle_color", "muted_gray"), style, default=11),
+                    "color_idx": _resolve_col(sp_d.get("subtitle_color", "fg" if is_minimal else "muted_gray"), style, default=3 if is_minimal else 11),
                     "size": sub_sz_emit,
                 })
 
@@ -4583,9 +4664,9 @@ def layout_catalytic_cycle(
                         lbl_item["n_hat"] = n_hat_p
                         lbl_item["t_hat"] = t_hat_p
 
-    # Optional center caption inside catalytic ring (e.g. "Cu(I)/Cu(II)" or "Au(I) Cycle")
-    if scene_spec.get("center_label"):
-        c_txt = str(scene_spec["center_label"])
+    # Optional center caption inside catalytic ring (omitted by default under thesis_minimal unless show_center_title=True)
+    if center_txt:
+        c_txt = center_txt
         c_sz = float(scene_spec.get("center_size", label_size))
         n_lines = max(1, len(c_txt.splitlines()))
         line_h = 1.18 * c_sz
@@ -4594,7 +4675,7 @@ def layout_catalytic_cycle(
             "x": 0.0,
             "y": 0.35 * c_sz - 0.5 * (n_lines - 1) * line_h,
             "justification": "Center",
-            "color_idx": _resolve_col(scene_spec.get("center_color", "fg" if is_clean_arc else "section_navy"), style, default=3 if is_clean_arc else 13),
+            "color_idx": _resolve_col(scene_spec.get("center_color", "fg" if (is_clean_arc or is_minimal) else "section_navy"), style, default=3 if (is_clean_arc or is_minimal) else 13),
             "face": 1,
             "size": c_sz,
         })
@@ -4632,14 +4713,14 @@ def layout_catalytic_cycle(
                     "x": 0.5 * (nb_t[0] + nb_t[2]),
                     "y": max(nb_t[3], vb_t[3]) + 0.98 * label_size,
                     "justification": "Center",
-                    "color_idx": _resolve_col(sb.get("color", "muted_gray"), style, default=11),
+                    "color_idx": _resolve_col(sb.get("color", "fg" if is_minimal else "muted_gray"), style, default=3 if is_minimal else 11),
                     "face": 1,
                     "size": max(11.0, label_size - 1.5),
                 })
         else:
             h_pt = (t_pt[0] + ux * dist_bl, t_pt[1] + uy * dist_bl)
 
-        sb_col = _resolve_col(sb.get("color", "optimal_red"), style, default=19)
+        sb_col = _resolve_col(sb.get("color", "fg" if is_minimal else "optimal_red"), style, default=3 if is_minimal else 19)
         is_dashed = (sb.get("style", "dashed") == "dashed") or bool(sb.get("dashed", False))
         arr_d: Dict[str, Any] = {
             "tail": t_pt,

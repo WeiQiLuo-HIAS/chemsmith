@@ -4,6 +4,26 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-13
+
+### Added
+- **Minimalist Pure-Chemistry `thesis_minimal` Style Preset (`assets/standard/styles.json`, `core/ir.py`, `recipe.py`, `layout/scene_layout.py`, `layout/scene_primitives.py`)**:
+  - Added `thesis_minimal` for minimalist academic/thesis figures with pure Arial typography, crisp `a)` / `b)` panel labels (`panel_label_style: "letter_paren"` stripping verbose slide banners/cards), unboxed catalytic cycles (`cycle_box_nodes: false`) with open interiors (`cycle_show_center_title: false`) and monochrome black arrows, and monochrome 3-line `condition_optimization` & `scope_grid` tables.
+  - Added per-scene and per-node opt-in overrides (`box: true`, `boxed_nodes`, `cycle_box_nodes`, `show_center_title: true`, `panel_label_style`, `suppress_decorations`) plus top-level recipe shorthand `style`.
+- **External ChemDraw `.cdx` / `.cdxml` Normalizer & Pure-Python Binary CDX Codec (`io/normalizer.py`, `io/__init__.py`, `__init__.py`, `cli.py`, `mcp_server.py`)**:
+  - Added `normalize_external_cdxml` (exported top-level from `chemsmith`), CLI subcommand `chemsmith normalize`, and 6th MCP tool `normalize_cdxml` (`chem_draw`, `chem_verify`, `chem_read`, `chem_catalog`, `chem_stoich`, `normalize_cdxml`).
+  - Built a clean-room pure-Python binary `.cdx` (`VjCD0100`) ↔ `.cdxml` codec (`cdx_bytes_to_cdxml_text`, `cdxml_text_to_cdx_bytes`, `cdx_to_cdxml`, `cdxml_to_cdx`) alongside one-step external file normalization: decorative outer slide frame/header bar stripping (preserving small interior legend/catalyst boxes), monochrome caption/full-document normalization, Latin font unification (preserving Symbol Greek & CJK fonts), proportional bond-length rescaling (e.g., `14.4 → 25.2 pt`), tight margin cropping, and optional `.cdx` / `.svg` / `.png` emission.
+
+### Fixed
+- **Superatom & External CDXML Chemical Formula Numeric Subscripts (`core/rich_text.py`, `io/cdxml_writer.py`, `canvas/vector_doc.py`)**:
+  - Extended `_auto_chem_subscripts` to handle branched alkyl prefixes (`CO2tBu`, `CO2iPr`, `PCy3`, `PiPr3`) alongside `CCl3`, `CF3`, `CO2Me`, `NO2` on both right- and left-facing `<n NodeType="Fragment"><t>` superatoms (`face="32"`).
+  - Updated `_render_cdxml_page_into` so externally authored desktop ChemDraw `<n>` atom/superatom `<t>` labels (plain `<s>CCl3</s>`, `<s>CF3</s>`, or ChemDraw Formula `face="96"`) automatically render crisp chemical subscripts in SVG/PNG while preserving left-side group flipping.
+- **Headless `<arrow ArrowheadHead="None">` Line Rendering (`canvas/vector_doc.py`, `render/svg_renderer.py`, `render/png_renderer.py`)**:
+  - Fixed `<arrow>` parsing and vector rendering so explicit `ArrowheadHead="None"` (case-insensitive), `ArrowheadType="None"`, and `ArrowheadTail="None"` emit zero unwanted arrowheads (rendering clean headless lines or tail-only arrows when `ArrowheadTail` is set) while preserving normal arrowheads.
+- **Outward Anti (`E`) Conformation for Unspecified `PTFAI` Imidate Donors (`core/sugar_truth.py`, `layout/mol_assembler.py`)**:
+  - Stopped `compile_sugar_spec` from inventing spurious `Z` double-bond stereo on unspecified substituent double bonds (such as `[*]OC(=Nc1ccccc1)C(F)(F)F`) during 3D stereo perception.
+  - Added `_orient_unspecified_imines_outward()` in `mol_assembler.py` so unspecified acyclic exocyclic imines (such as α- and β-pyranose `PTFAI` `-OC(=NPh)CF3` donors, folded or expanded) prefer the clean outward anti (`E`) conformation away from the sugar ring while preserving explicit `E`/`Z` double bonds and passing Gate 1 + Gate 2.
+
 ## [0.4.2] - 2026-12-13
 
 ### Added

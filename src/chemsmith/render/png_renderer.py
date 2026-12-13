@@ -164,8 +164,8 @@ def _arrow_head_polygons(
     ux, uy = dx / L, dy / L
     # Screen-left normal in y-down coordinates
     nx, ny = uy, -ux
-    st = (head_style or "").lower()
-    if not st:
+    st = (head_style or "").strip().lower()
+    if not st or st in ("none", "unspecified"):
         return []
     bx = x2 - ux * head_size
     by = y2 - uy * head_size
@@ -365,10 +365,12 @@ def render_png(
                         w2 = (ex - nx * (sep + 4.0 * s), ey - ny * (sep + 4.0 * s))
                         draw.line([(ex + nx * sep, ey + ny * sep), w1, (x2, y2), w2, (ex - nx * sep, ey - ny * sep)], fill=col, width=sw)
                 else:
-                    s_x1 = x1 + (ux * hs * 0.65 if item.tail_style else 0.0)
-                    s_y1 = y1 + (uy * hs * 0.65 if item.tail_style else 0.0)
-                    s_x2 = x2 - (ux * hs * 0.65 if item.head_style else 0.0)
-                    s_y2 = y2 - (uy * hs * 0.65 if item.head_style else 0.0)
+                    has_tail = (item.tail_style or "").strip().lower() not in ("", "none", "unspecified")
+                    has_head = (item.head_style or "").strip().lower() not in ("", "none", "unspecified")
+                    s_x1 = x1 + (ux * hs * 0.65 if has_tail else 0.0)
+                    s_y1 = y1 + (uy * hs * 0.65 if has_tail else 0.0)
+                    s_x2 = x2 - (ux * hs * 0.65 if has_head else 0.0)
+                    s_y2 = y2 - (uy * hs * 0.65 if has_head else 0.0)
                     if item.dash:
                         _draw_dashed_line(draw, (s_x1, s_y1), (s_x2, s_y2), col, sw, item.dash[0] * s, item.dash[1] * s)
                     else:

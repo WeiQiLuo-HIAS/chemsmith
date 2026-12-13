@@ -1,4 +1,4 @@
-"""Converged 5-tool stdio MCP server & synchronous dispatcher for ChemSmith."""
+"""Converged 6-tool stdio MCP server & synchronous dispatcher for ChemSmith."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from .core.ir import (
     verify_ir,
 )
 from .core.sugar_truth import compile_sugar_spec
-from .io import read_cdxml
+from .io import normalize_external_cdxml, read_cdxml
 from .packs import load_packs
 from .pipeline import draw_from_ir, preview_file, verify_file
 from .playbooks import PLAYBOOK_GENRES, get_playbooks
@@ -80,6 +80,23 @@ _CHEM_STOICH_KEYS = frozenset({
     "target_scale_mmol",
 })
 
+_NORMALIZE_CDXML_KEYS = frozenset({
+    "input_path",
+    "output_path",
+    "strip_outer_frames",
+    "monochrome_text",
+    "monochrome_all",
+    "font_name",
+    "label_size",
+    "caption_size",
+    "target_bond_length",
+    "tight_crop",
+    "margin_pt",
+    "write_cdx",
+    "write_svg",
+    "write_png",
+})
+
 _CHEM_CATALOG_SECTIONS = frozenset({
     "all",
     "styles",
@@ -111,6 +128,7 @@ _STYLE_PACK_ENUM = [
     "rsc",
     "angew",
     "thesis_clean",
+    "thesis_minimal",
     "presentation",
     "acs_1996",
     "angewandte_compact",
@@ -405,6 +423,38 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
         scale = args.get("scale_mmol") if args.get("scale_mmol") is not None else args.get("target_scale_mmol")
         return compute_stoichiometry(raw_entries, target_scale_mmol=scale)
 
+    if name == "normalize_cdxml":
+        if not args or not args.get("input_path"):
+            return {
+                "ok": False,
+                "error": "normalize_cdxml requires 'input_path' pointing to a .cdxml or .cdx file.",
+            }
+        err = _check_unknown_mcp_params(args, _NORMALIZE_CDXML_KEYS, "normalize_cdxml")
+        if err is not None:
+            return err
+        font_raw = args.get("font_name", "Arial")
+        font_val = (str(font_raw).strip() or None) if font_raw is not None else None
+        res_norm = normalize_external_cdxml(
+            input_path=args["input_path"],
+            output_path=args.get("output_path"),
+            strip_outer_frames=bool(args.get("strip_outer_frames", True)),
+            monochrome_text=bool(args.get("monochrome_text", True)),
+            monochrome_all=bool(args.get("monochrome_all", False)),
+            font_name=font_val,
+            label_size=float(args["label_size"]) if args.get("label_size") is not None else None,
+            caption_size=float(args["caption_size"]) if args.get("caption_size") is not None else None,
+            target_bond_length=float(args["target_bond_length"]) if args.get("target_bond_length") is not None else None,
+            tight_crop=bool(args.get("tight_crop", True)),
+            margin_pt=float(args.get("margin_pt", 12.0)),
+            write_cdx=bool(args.get("write_cdx", False)),
+            write_svg=bool(args.get("write_svg", False)),
+            write_png=bool(args.get("write_png", False)),
+        )
+        # Keep response concise when written to disk while preserving full XML on in-memory calls
+        if res_norm.get("output_path") is not None:
+            return {k: v for k, v in res_norm.items() if k != "cdxml_text"}
+        return res_norm
+
     raise ValueError(f"Unknown ChemSmith MCP tool: {name!r}")
 
 
@@ -431,7 +481,14 @@ def _read_jsonrpc_response(
 
 def run_mcp_stdio_handshake(timeout_sec: float = 15.0) -> Dict[str, Any]:
     """Run an interactive stdio JSON-RPC initialize + tools/list handshake."""
-    expected_tools = {"chem_draw", "chem_verify", "chem_read", "chem_catalog", "chem_stoich"}
+    expected_tools = {
+        "chem_draw",
+        "chem_verify",
+        "chem_read",
+        "chem_catalog",
+        "chem_stoich",
+        "normalize_cdxml",
+    }
     src_root = str(Path(__file__).resolve().parents[1])
     env = os.environ.copy()
     cur_pp = env.get("PYTHONPATH", "")
@@ -551,7 +608,7 @@ def _selftest_mcp_stdio() -> Dict[str, Any]:
 
 
 def selftest() -> Dict[str, Any]:
-    """Verify all 5 converged MCP tools and live stdio MCP handshake end-to-end."""
+    """Verify all 6 converged MCP tools and live stdio MCP handshake end-to-end."""
     with tempfile.TemporaryDirectory(prefix="chemsmith_mcp_test_") as tmp:
         cdxml_p = Path(tmp) / "selftest_glc.cdxml"
         cat_res = dispatch_tool("chem_catalog", {"section": "all"})
@@ -607,12 +664,22 @@ def selftest() -> Dict[str, Any]:
             },
         )
         read_res = dispatch_tool("chem_read", {"cdxml_path": str(cdxml_p)})
+        norm_p = Path(tmp) / "selftest_glc_norm.cdxml"
+        norm_res = dispatch_tool(
+            "normalize_cdxml",
+            {
+                "input_path": str(cdxml_p),
+                "output_path": str(norm_p),
+                "write_cdx": True,
+            },
+        )
 
         pb_ok = bool(
             pb_res.get("ok")
             and all(g in (pb_res.get("playbooks") or {}) for g in PLAYBOOK_GENRES)
         )
         stoich_ok = bool(stoich_res.get("ok"))
+        norm_ok = bool(norm_res.get("ok") and norm_p.is_file() and norm_p.with_suffix(".cdx").is_file())
         tools_ok = bool(
             cat_res.get("ok")
             and pb_ok
@@ -620,6 +687,7 @@ def selftest() -> Dict[str, Any]:
             and draw_res.get("ok")
             and ver_res.get("ok")
             and read_res.get("ok")
+            and norm_ok
         )
         out: Dict[str, Any] = {
             "ok": tools_ok,
@@ -630,6 +698,7 @@ def selftest() -> Dict[str, Any]:
             "draw_ok": draw_res.get("ok"),
             "verify_ok": ver_res.get("ok"),
             "read_mol_count": len(read_res.get("molecules", [])),
+            "normalize_ok": norm_ok,
         }
 
         if importlib.util.find_spec("mcp") is not None:
@@ -798,6 +867,86 @@ def create_server():
                     {"required": ["entries"]},
                     {"required": ["species"]},
                 ],
+            },
+        ),
+        Tool(
+            name="normalize_cdxml",
+            description=(
+                "Normalize an externally authored ChemDraw .cdxml or binary .cdx file in one step: "
+                "strip decorative outer slide borders/header bars (while preserving small interior legend boxes), "
+                "unify caption/text colors to pure black, unify Latin fonts (preserving CJK and Symbol fonts), "
+                "proportionally rescale to a target bond length, tight-crop margins, and optionally emit .cdx/.svg/.png."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "input_path": {
+                        "type": "string",
+                        "description": "Path to input .cdxml or binary .cdx file",
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional output .cdxml path (if omitted, returns normalized cdxml_text in memory without writing to disk)",
+                    },
+                    "strip_outer_frames": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Strip decorative outer slide border frames and top/bottom colored header bars",
+                    },
+                    "monochrome_text": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Recolor standalone caption/title text runs to pure black",
+                    },
+                    "monochrome_all": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Recolor all text, atoms, bonds, arrows, and non-orbital graphics to pure black",
+                    },
+                    "font_name": {
+                        "type": ["string", "null"],
+                        "default": "Arial",
+                        "description": "Target Latin font family (preserves Symbol and CJK fonts; null to skip)",
+                    },
+                    "label_size": {
+                        "type": "number",
+                        "description": "Optional atom label font size override in pt",
+                    },
+                    "caption_size": {
+                        "type": "number",
+                        "description": "Optional standalone caption/title font size override in pt",
+                    },
+                    "target_bond_length": {
+                        "type": "number",
+                        "description": "Optional target bond length in pt for proportional rescaling (e.g. 25.2)",
+                    },
+                    "tight_crop": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Tightly crop page coordinates and canvas bounds to surviving content",
+                    },
+                    "margin_pt": {
+                        "type": "number",
+                        "default": 12.0,
+                        "description": "Tight-crop page margin in pt",
+                    },
+                    "write_cdx": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Also emit binary .cdx alongside output_path",
+                    },
+                    "write_svg": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Also emit clean-room .svg preview alongside output_path",
+                    },
+                    "write_png": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Also emit clean-room .png preview alongside output_path",
+                    },
+                },
+                "required": ["input_path"],
             },
         ),
     ]

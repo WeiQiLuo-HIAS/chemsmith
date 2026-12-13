@@ -29,6 +29,14 @@ _INTENT_KEYS = (
     "scene",
 )
 
+_SCENE_TOPLEVEL_OVERRIDE_KEYS = (
+    "panel_label_style",
+    "boxed_nodes",
+    "cycle_box_nodes",
+    "show_center_title",
+    "suppress_decorations",
+)
+
 _RECIPE_ALLOWED_KEYS = frozenset({
     "output",
     "out_cdxml",
@@ -38,6 +46,7 @@ _RECIPE_ALLOWED_KEYS = frozenset({
     "ir",
     "generic_haworth",
     "intent",
+    "style",
     "emit_svg",
     "emit_png",
     "emit_cdx",
@@ -46,6 +55,7 @@ _RECIPE_ALLOWED_KEYS = frozenset({
     "subtitle",
     "_base_dir",
     *_INTENT_KEYS,
+    *_SCENE_TOPLEVEL_OVERRIDE_KEYS,
 })
 
 _ITEM_ALLOWED_KEYS = frozenset({
@@ -123,6 +133,18 @@ def _extract_intent_dict(data: Dict[str, Any]) -> Dict[str, Any]:
     for k in _INTENT_KEYS:
         if k in data and k not in base:
             base[k] = data[k]
+    if "style" in data and data["style"] is not None and "style_pack" not in base:
+        base["style_pack"] = data["style"]
+    scene_overrides = {
+        k: data[k]
+        for k in _SCENE_TOPLEVEL_OVERRIDE_KEYS
+        if k in data and data[k] is not None
+    }
+    if scene_overrides:
+        sc_base = dict(base.get("scene") or {"kind": "single"})
+        for k, v in scene_overrides.items():
+            sc_base.setdefault(k, v)
+        base["scene"] = sc_base
     return base
 
 

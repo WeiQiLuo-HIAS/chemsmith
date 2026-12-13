@@ -37,8 +37,11 @@ from .scene_graph import (
     merge_boxes,
 )
 from .scene_primitives import (
+    _is_minimal_thesis,
+    _is_thesis_style,
     _mol_visual_bbox,
     _preattach_markush_pg,
+    _resolve_suppress_decorations,
     apply_annotations as _apply_annotations,
     apply_slide_frame as _apply_slide_frame,
     apply_slide_header as _apply_slide_header,
@@ -51,6 +54,7 @@ from .scene_primitives import (
     layout_catalytic_cycle as _layout_catalytic_cycle,
     layout_three_line_scope as _layout_three_line_scope,
     scene_bbox as _scene_bbox,
+    scene_heteroatom_label_bounds as _scene_heteroatom_label_bounds,
     translate_scene as _translate_scene,
     wrap_card_around_scene as _wrap_card_around_scene,
     wrap_rich_text as _wrap_rich_text,
@@ -691,7 +695,7 @@ def _layout_reaction_row(
         align_mode = str(scene_spec["align"]).lower()
     elif has_shared_sugar:
         align_mode = "sugar_center"
-    elif str(style.get("name", "")).lower() == "thesis_clean" and any(_mol_has_ring(m) for m in asms):
+    elif _is_thesis_style(style) and any(_mol_has_ring(m) for m in asms):
         align_mode = "ring_center"
     else:
         align_mode = "bbox_center"
@@ -903,7 +907,7 @@ def _layout_reaction_row(
     wrap_after = int(wrap_after_raw) if wrap_after_raw is not None else None
     if scene_spec.get("max_width_pt") is not None:
         max_width_pt: Optional[float] = float(scene_spec["max_width_pt"])
-    elif str(style.get("name", "")).lower() == "thesis_clean" and num_steps >= 2:
+    elif _is_thesis_style(style) and num_steps >= 2:
         max_width_pt = float(style.get("max_content_width_pt", 520.0))
     else:
         max_width_pt = None
@@ -1795,7 +1799,7 @@ def _layout_minimal_scope_grid(
     dividers: List[Dict[str, Any]] = []
 
     cap_sz = float(style.get("caption_size", max(12.0, label_size - 1.5)))
-    per_row = max(1, int(scene_spec.get("per_row", 3 if str(style.get("name", "")).lower() == "thesis_clean" else 4)))
+    per_row = max(1, int(scene_spec.get("per_row", 3 if _is_thesis_style(style) else 4)))
     col_gap = float(scene_spec.get("col_gap_bl", 1.7)) * bond_len
     row_gap = float(scene_spec.get("row_gap_bl", 1.25)) * bond_len
 
@@ -2180,6 +2184,161 @@ _V040_BLOCK_EXTRA_KEYS = frozenset({
     "title",
 })
 _PANEL_LABEL_RE = re.compile(r"^\s*(?:\*\*|\*)?\s*(?:\([a-zA-Z0-9]+\)|[a-zA-Z]\))\s*")
+_PANEL_LETTER_PAREN_RE = re.compile(
+    r"^\s*\(([a-zA-Z])\)(?:\s+.*|\s*[:.\u2013\u2014]\s*.*|\s+-\s*.*)?$"
+)
+_PANEL_LETTER_RPAREN_RE = re.compile(r"^\s*([a-zA-Z])\)(?:\s*.*)?$")
+_PANEL_LETTER_PUNCT_RE = re.compile(r"^\s*([a-zA-Z])[\.:\-\u2013\u2014]\s*.*$")
+_PANEL_WORD_LETTER_RE = re.compile(
+    r"^\s*(?:panel|part)\s+\(?([a-zA-Z])\)?(?:[\).:\-\u2013\u2014\s].*)?$",
+    re.IGNORECASE,
+)
+
+
+def _strip_outer_md(text: str) -> str:
+    s = str(text or "").strip()
+    while len(s) >= 4 and s.startswith("**") and s.endswith("**") and "**" not in s[2:-2]:
+        s = s[2:-2].strip()
+    while len(s) >= 2 and s.startswith("*") and s.endswith("*") and "*" not in s[1:-1]:
+        s = s[1:-1].strip()
+    return s
+
+
+def _extract_panel_letter_token(raw_label: str) -> Optional[str]:
+    """Extract a leading panel letter token (e.g. '(a) ...', 'a) ...', 'A. ...', '(B) ...') as lowercase."""
+    s = _strip_outer_md(raw_label)
+    if not s:
+        return None
+    s_clean = re.sub(
+        r"^\s*(?:\*\*|\*)\s*([\(\)a-zA-Z\.:\-\u2013\u2014]+)\s*(?:\*\*|\*)",
+        r"\1",
+        s,
+    )
+    for pat in (
+        _PANEL_LETTER_PAREN_RE,
+        _PANEL_LETTER_RPAREN_RE,
+        _PANEL_LETTER_PUNCT_RE,
+        _PANEL_WORD_LETTER_RE,
+    ):
+        m = pat.match(s_clean)
+        if m:
+            return m.group(1).lower()
+    return None
+
+
+def _format_panel_label(raw_label: str, style_mode: str = "default") -> str:
+    """Format a panel label; under 'letter_paren'/'minimal', normalize verbose headers to crisp 'a)', 'b)', 'c)'."""
+    s_raw = str(raw_label or "").strip()
+    if not s_raw:
+        return ""
+    mode = str(style_mode or "default").strip().lower()
+    if mode not in ("letter_paren", "minimal"):
+        return s_raw
+    letter = _extract_panel_letter_token(s_raw)
+    if letter is not None:
+        return f"{letter})"
+    s_compact = _strip_outer_md(s_raw)
+    for sep in (": ", " \u2014 ", " \u2013 ", " - "):
+        if sep in s_compact:
+            head = s_compact.split(sep, 1)[0].strip()
+            if head and len(head) <= 12:
+                return head
+    return s_compact
+
+
+def _resolve_panel_label_style(
+    scene_spec: Optional[Dict[str, Any]],
+    style: Optional[Dict[str, Any]],
+    blk: Optional[Dict[str, Any]] = None,
+) -> str:
+    if isinstance(blk, dict) and blk.get("panel_label_style") is not None:
+        return str(blk["panel_label_style"]).strip().lower()
+    if isinstance(scene_spec, dict) and scene_spec.get("panel_label_style") is not None:
+        return str(scene_spec["panel_label_style"]).strip().lower()
+    return str((style or {}).get("panel_label_style", "default")).strip().lower()
+
+
+def _is_block_suppress_decorations(
+    blk: Dict[str, Any],
+    parent_suppress: bool,
+    style: Dict[str, Any],
+) -> bool:
+    if blk.get("suppress_decorations") is not None:
+        return bool(blk["suppress_decorations"])
+    sc_blk = _subblock_scene_dict(blk)
+    if isinstance(sc_blk, dict) and sc_blk.get("suppress_decorations") is not None:
+        return bool(sc_blk["suppress_decorations"])
+    return bool(parent_suppress)
+
+
+def _is_commentary_block(blk: Dict[str, Any]) -> bool:
+    sc_blk = _subblock_scene_dict(blk)
+    if isinstance(sc_blk, dict) and str(sc_blk.get("kind", "")).lower() == "text_card":
+        return True
+    if blk.get("commentary") and not blk.get("mol_indices") and not sc_blk:
+        return True
+    return False
+
+
+def _extract_block_panel_label(blk: Dict[str, Any], *, suppress_card: bool) -> Optional[str]:
+    sc_blk = _subblock_scene_dict(blk)
+    sub_kind = str((sc_blk or {}).get("kind", "")).lower()
+    keys = ("panel_label", "label") if sub_kind == "text_card" else ("panel_label", "label", "title")
+    for k in keys:
+        v = blk.get(k)
+        if v is not None and str(v).strip():
+            return str(v).strip()
+    if isinstance(sc_blk, dict):
+        for k in ("panel_label", "label"):
+            v = sc_blk.get(k)
+            if v is not None and str(v).strip():
+                return str(v).strip()
+    if suppress_card and isinstance(blk.get("card"), dict):
+        for ck in ("header", "capsule_title"):
+            v = blk["card"].get(ck)
+            if v is not None and str(v).strip() and _extract_panel_letter_token(str(v)) is not None:
+                return str(v).strip()
+    return None
+
+
+def _box_visual_top_left(
+    bx: Box,
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+) -> Tuple[float, float]:
+    sb = bx.full_bbox(pad=0.0)
+    bb = _box_body_bbox(bx, style, bond_len, label_size)
+    hb = _scene_heteroatom_label_bounds(bx.scene, style)
+    vx0 = min(sb[0], bb[0], hb[0] if hb is not None else sb[0])
+    vy0 = min(sb[1], bb[1], hb[1] if hb is not None else sb[1])
+    return (vx0, vy0)
+
+
+def _attach_panel_label_caption(
+    bx: Box,
+    pl_txt: str,
+    style: Dict[str, Any],
+    bond_len: float,
+    label_size: float,
+    *,
+    x_override: Optional[float] = None,
+    y_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    vx0, vy0 = _box_visual_top_left(bx, style, bond_len, label_size)
+    pl_gap = max(0.55 * bond_len, 0.95 * label_size)
+    cap_pl = {
+        "text": pl_txt,
+        "x": float(x_override) if x_override is not None else vx0,
+        "y": float(y_override) if y_override is not None else (vy0 - pl_gap),
+        "justification": "Left",
+        "color_idx": _resolve_color_idx("fg", style, default=3),
+        "face": 1,
+        "size": label_size,
+        "_caption_role": "panel_label",
+    }
+    bx.scene.captions.append(cap_pl)
+    return cap_pl
 
 
 def _strip_v040_scene_extras(raw: Any) -> Tuple[Any, Dict[str, Any]]:
@@ -2293,7 +2452,7 @@ def _box_body_bbox(
             xs.extend([gr["p1"][0], gr["p2"][0]])
             ys.extend([gr["p1"][1], gr["p2"][1]])
     for cap in sc.captions:
-        if cap.get("_caption_role") in ("mol_title", "mol_subtitle"):
+        if cap.get("_caption_role") in ("mol_title", "mol_subtitle", "panel_label"):
             continue
         sz = float(cap.get("size", label_size))
         fc = int(cap.get("face", 0))
@@ -2439,6 +2598,7 @@ def _layout_unframed_grid(
     bond_len: float,
     label_size: float,
     scaffold_registry: Any,
+    panel_labels: Optional[Sequence[Optional[str]]] = None,
 ) -> List[Tuple[float, float, float, float]]:
     """Lay out card-less molecule grid with row sugar ring_center_y, col ring_center_x, shared title baselines, and center_last_row."""
     n = len(boxes)
@@ -2507,7 +2667,12 @@ def _layout_unframed_grid(
 
         row_up = max(up_exts, default=0.0)
         row_dn = max(dn_exts, default=0.0)
-        row_cy = cur_y + row_up
+        row_has_pl = bool(panel_labels) and any(
+            i < len(panel_labels) and bool(panel_labels[i]) for i in idxs
+        )
+        pl_gap_g = max(0.55 * bond_len, 0.95 * label_size)
+        pl_headroom_g = (pl_gap_g + 0.85 * label_size) if row_has_pl else 0.0
+        row_cy = cur_y + pl_headroom_g + row_up
         row_mol_bottom = row_cy + row_dn
 
         is_centered_last = do_center_last and (r_i == n_rows - 1)
@@ -2536,6 +2701,22 @@ def _layout_unframed_grid(
                 c["box"].translate(dx, dy)
 
         _unify_row_captions_in_cells(row_cells, label_size=label_size, row_mol_bottom=row_mol_bottom)
+
+        if row_has_pl and panel_labels is not None:
+            row_vis_top = min(_box_visual_top_left(boxes[i], style, bond_len, label_size)[1] for i in idxs)
+            y_pl_row = row_vis_top - pl_gap_g
+            for i in idxs:
+                if i < len(panel_labels) and panel_labels[i]:
+                    vx0_i, _ = _box_visual_top_left(boxes[i], style, bond_len, label_size)
+                    _attach_panel_label_caption(
+                        boxes[i],
+                        str(panel_labels[i]),
+                        style,
+                        bond_len,
+                        label_size,
+                        x_override=vx0_i,
+                        y_override=y_pl_row,
+                    )
 
         row_bot = row_mol_bottom
         for i in idxs:
@@ -2606,6 +2787,8 @@ def _assemble_scene_impl(
         scene_spec["kind"] = "composite"
     kind = str(scene_spec.get("kind", "single")).lower()
     per_mol_intents = list(scene_spec.get("per_molecule_intents", []))
+    suppress_decor = _resolve_suppress_decorations(scene_spec, style)
+    panel_label_style = _resolve_panel_label_style(scene_spec, style)
 
     scaffold_registry = default_scaffold_registry()
 
@@ -2705,6 +2888,17 @@ def _assemble_scene_impl(
             s_sc = dict(bdict)
         else:
             s_sc = dict(bdict.get("scene", {"kind": "single"}))
+        for inherit_k in (
+            "suppress_decorations",
+            "panel_label_style",
+            "boxed_nodes",
+            "cycle_box_nodes",
+            "show_center_title",
+        ):
+            if bdict.get(inherit_k) is not None and inherit_k not in s_sc:
+                s_sc[inherit_k] = bdict[inherit_k]
+            elif scene_spec.get(inherit_k) is not None and inherit_k not in s_sc:
+                s_sc[inherit_k] = scene_spec[inherit_k]
         has_mol_idxs_key = "mol_indices" in bdict
         m_idxs = [int(i) for i in bdict.get("mol_indices", []) if 0 <= int(i) < len(irs)]
         sub_kind = str(s_sc.get("kind", "")).lower()
@@ -2780,10 +2974,18 @@ def _assemble_scene_impl(
         )
         return sc_res, next_fur, next_pyr
 
+    def _apply_scene_decorations(sc: AssembledScene, *, allow_card: bool = True) -> None:
+        if suppress_decor:
+            return
+        if allow_card and scene_spec.get("card"):
+            _wrap_card_around_scene(sc, scene_spec["card"], style, bond_len, label_size)
+        _apply_slide_header(sc, scene_spec.get("slide_header"), style, bond_len, label_size)
+        _apply_slide_frame(sc, scene_spec.get("slide_frame"), style, bond_len, label_size)
+
     def _finalize_scene(sc: AssembledScene) -> AssembledScene:
         sc.meta["tight_canvas"] = bool(scene_spec.get("tight_canvas", style.get("tight_canvas", False)))
         sc.meta["canvas_pad_pt"] = float(scene_spec.get("canvas_pad_pt", style.get("canvas_pad_pt", 14.0)))
-        sc.meta["has_slide_frame"] = bool(scene_spec.get("slide_frame"))
+        sc.meta["has_slide_frame"] = bool(scene_spec.get("slide_frame")) and not suppress_decor
         if flatten_affiliated:
             _flatten_affiliated_molecules(sc)
             for cap in sc.captions:
@@ -2793,8 +2995,7 @@ def _assemble_scene_impl(
     if kind == "text_card":
         sc_tc = _build_text_card(scene_spec, style, bond_len, label_size, AssembledScene)
         _apply_annotations(sc_tc, list(intent.annotations or []), style, bond_len, label_size)
-        _apply_slide_header(sc_tc, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(sc_tc, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(sc_tc, allow_card=False)
         return _finalize_scene(sc_tc)
 
     if kind == "substituent_legend":
@@ -2807,10 +3008,7 @@ def _assemble_scene_impl(
             resolve_donor_fn=_resolve_legend_donor,
         )
         _apply_annotations(sc_sl, list(intent.annotations or []), style, bond_len, label_size)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(sc_sl, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(sc_sl, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(sc_sl, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(sc_sl, allow_card=True)
         return _finalize_scene(sc_sl)
 
     if kind == "generic_haworth":
@@ -2865,10 +3063,7 @@ def _assemble_scene_impl(
         sc_gh = AssembledScene(style=style, molecules=[gh_mol], captions=gh_caps)
         _apply_annotations(sc_gh, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(sc_gh)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(sc_gh, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(sc_gh, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(sc_gh, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(sc_gh, allow_card=True)
         return _finalize_scene(sc_gh)
 
     if kind == "divergent":
@@ -2883,7 +3078,7 @@ def _assemble_scene_impl(
         def _build_div_block(bdict: Dict[str, Any]) -> AssembledScene:
             nonlocal div_fur, div_pyr
             sc_sub, div_fur, div_pyr = _assemble_subblock(bdict, fur_offset=div_fur, pyr_offset=div_pyr)
-            if bdict.get("card"):
+            if bdict.get("card") and not _is_block_suppress_decorations(bdict, suppress_decor, style):
                 _wrap_card_around_scene(sc_sub, bdict["card"], style, bond_len, label_size)
             return sc_sub
 
@@ -3026,10 +3221,7 @@ def _assemble_scene_impl(
 
         _apply_annotations(merged_div, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(merged_div)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(merged_div, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(merged_div, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(merged_div, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(merged_div, allow_card=True)
         return _finalize_scene(merged_div)
 
     if kind in ("composite", "row", "col", "grid"):
@@ -3083,6 +3275,38 @@ def _assemble_scene_impl(
         col_gap = float(scene_spec.get("col_gap_bl", scene_spec.get("gap_bl", 2.0))) * bond_len
         row_gap = float(scene_spec.get("row_gap_bl", scene_spec.get("gap_bl", 2.2))) * bond_len
 
+        # Under suppress_decorations=True (default in thesis_minimal), drop standalone prose commentary /
+        # summary callout cards (kind='text_card') when real chemistry panels are present, unless opted in.
+        orig_to_kept: Dict[int, int] = {}
+        has_non_commentary = any(not _is_commentary_block(b) for b in blocks)
+        filtered_blocks: List[Dict[str, Any]] = []
+        for orig_idx, blk in enumerate(blocks):
+            blk_sup = _is_block_suppress_decorations(blk, suppress_decor, style)
+            if blk_sup and has_non_commentary and _is_commentary_block(blk):
+                continue
+            orig_to_kept[orig_idx] = len(filtered_blocks)
+            filtered_blocks.append(blk)
+        blocks = filtered_blocks
+
+        blk_suppress_flags: List[bool] = [
+            _is_block_suppress_decorations(blk, suppress_decor, style) for blk in blocks
+        ]
+        blk_panel_labels: List[Optional[str]] = []
+        for blk, blk_sup in zip(blocks, blk_suppress_flags):
+            raw_pl = _extract_block_panel_label(blk, suppress_card=blk_sup)
+            if raw_pl:
+                eff_pl_style = _resolve_panel_label_style(scene_spec, style, blk=blk)
+                fmt_pl = _format_panel_label(raw_pl, eff_pl_style)
+                blk_panel_labels.append(fmt_pl if fmt_pl else None)
+            else:
+                blk_panel_labels.append(None)
+
+        def _blk_has_active_card(blk: Dict[str, Any], blk_sup: bool) -> bool:
+            return (not blk_sup) and _is_card_block(blk)
+
+        def _blk_has_active_nested_card_row(blk: Dict[str, Any], blk_sup: bool) -> bool:
+            return (not blk_sup) and _is_nested_row_of_cards(blk)
+
         raw_boxes: List[Box] = []
         blk_offsets: List[Tuple[int, int]] = []
         cur_fur, cur_pyr = 0, 0
@@ -3095,7 +3319,7 @@ def _assemble_scene_impl(
         if raw_boxes and comp_layout == "grid":
             n_cols_g = max(1, int(scene_spec.get("cols", 2)))
             center_last_g = bool(scene_spec.get("center_last_row", True))
-            has_grid_cards = any(_is_card_block(blk) for blk in blocks)
+            has_grid_cards = any(_blk_has_active_card(blk, bsup) for blk, bsup in zip(blocks, blk_suppress_flags))
             if not has_grid_cards:
                 block_bboxes = _layout_unframed_grid(
                     raw_boxes,
@@ -3108,15 +3332,17 @@ def _assemble_scene_impl(
                     bond_len=bond_len,
                     label_size=label_size,
                     scaffold_registry=scaffold_registry,
+                    panel_labels=blk_panel_labels if any(blk_panel_labels) else None,
                 )
             else:
+                eff_row_gap_g = max(row_gap, max(0.55 * bond_len, 0.95 * label_size) + 1.35 * label_size) if any(blk_panel_labels) else row_gap
                 block_bboxes = layout_grid(
                     raw_boxes,
                     cols=n_cols_g,
                     col_gap=col_gap,
-                    row_gap=row_gap,
+                    row_gap=eff_row_gap_g,
                     equal_size=scene_spec.get("equal_size", True),
-                    card_specs=[blk.get("card") for blk in blocks],
+                    card_specs=[None if bsup else blk.get("card") for blk, bsup in zip(blocks, blk_suppress_flags)],
                     wrap_card_fn=_wrap_card_around_scene,
                 )
                 n_rows_g = math.ceil(len(raw_boxes) / float(n_cols_g))
@@ -3159,8 +3385,24 @@ def _assemble_scene_impl(
                             row_mol_bottom=row_mol_bot,
                             max_y_clamp=card_bot_lim,
                         )
+                    if any(blk_panel_labels[i] for i in r_idxs):
+                        row_vis_top = min(_box_visual_top_left(raw_boxes[i], style, bond_len, label_size)[1] for i in r_idxs)
+                        y_pl_r = row_vis_top - max(0.55 * bond_len, 0.95 * label_size)
+                        for i in r_idxs:
+                            if blk_panel_labels[i]:
+                                vx0_i, _ = _box_visual_top_left(raw_boxes[i], style, bond_len, label_size)
+                                _attach_panel_label_caption(
+                                    raw_boxes[i],
+                                    str(blk_panel_labels[i]),
+                                    style,
+                                    bond_len,
+                                    label_size,
+                                    x_override=vx0_i,
+                                    y_override=y_pl_r,
+                                )
+                                block_bboxes[i] = raw_boxes[i].full_bbox(pad=0.0)
         elif raw_boxes and (direction == "row" or comp_layout == "row"):
-            has_row_cards = any(_is_card_block(blk) for blk in blocks)
+            has_row_cards = any(_blk_has_active_card(blk, bsup) for blk, bsup in zip(blocks, blk_suppress_flags))
             if not has_row_cards:
                 block_bboxes = _layout_unframed_row(
                     raw_boxes,
@@ -3174,10 +3416,13 @@ def _assemble_scene_impl(
             else:
                 eq_h = bool(scene_spec["equal_height"]) if "equal_height" in scene_spec else has_row_cards
                 eq_w_row = bool(scene_spec.get("equal_width", False))
-                nat_dims = [_measure_card_nat_dims(bx, blk.get("card"), bond_len) for blk, bx in zip(blocks, raw_boxes)]
+                nat_dims = [
+                    _measure_card_nat_dims(bx, None if bsup else blk.get("card"), bond_len)
+                    for blk, bx, bsup in zip(blocks, raw_boxes, blk_suppress_flags)
+                ]
                 target_row_h = max((h for _, h in nat_dims), default=0.0) if eq_h else 0.0
                 fixed_ws: List[Optional[float]] = [None] * len(blocks)
-                if target_row_w is not None and all(_is_card_block(blk) for blk in blocks):
+                if target_row_w is not None and all(_blk_has_active_card(blk, bsup) for blk, bsup in zip(blocks, blk_suppress_flags)):
                     cur_total_w = sum(w for w, _ in nat_dims) + max(0, len(blocks) - 1) * gap
                     excess_w = max(0.0, target_row_w - cur_total_w)
                     add_each = excess_w / float(len(blocks))
@@ -3185,15 +3430,15 @@ def _assemble_scene_impl(
                 elif eq_w_row and has_row_cards:
                     max_rw = max((w for w, _ in nat_dims), default=0.0)
                     fixed_ws = [max_rw] * len(blocks)
-                for idx_b, (blk, bx) in enumerate(zip(blocks, raw_boxes)):
-                    if blk.get("card"):
+                for idx_b, (blk, bx, bsup) in enumerate(zip(blocks, raw_boxes, blk_suppress_flags)):
+                    if (not bsup) and blk.get("card"):
                         c_opt = dict(blk["card"])
                         if eq_h and target_row_h > 0.0:
                             c_opt["fixed_height"] = target_row_h
                         if fixed_ws[idx_b] is not None:
                             c_opt["fixed_width"] = fixed_ws[idx_b]
                         _wrap_card_around_scene(bx.scene, c_opt, style, bond_len, label_size)
-                    elif str((_subblock_scene_dict(blk) or {}).get("kind", "")).lower() == "text_card":
+                    elif (not bsup) and str((_subblock_scene_dict(blk) or {}).get("kind", "")).lower() == "text_card":
                         tw_tc = fixed_ws[idx_b] if fixed_ws[idx_b] is not None else bx.width
                         th_tc = target_row_h if (eq_h and target_row_h > 0.0) else bx.height
                         bx.expand_base_frames(tw_tc, th_tc)
@@ -3220,46 +3465,78 @@ def _assemble_scene_impl(
                             row_mol_bottom=max(mol_bots),
                             max_y_clamp=card_bot_lim,
                         )
+            if any(blk_panel_labels):
+                row_vis_top = min(_box_visual_top_left(bx, style, bond_len, label_size)[1] for bx in raw_boxes)
+                y_pl_row = row_vis_top - max(0.55 * bond_len, 0.95 * label_size)
+                for idx_b, (bx, pl_txt) in enumerate(zip(raw_boxes, blk_panel_labels)):
+                    if pl_txt:
+                        vx0_b, _ = _box_visual_top_left(bx, style, bond_len, label_size)
+                        _attach_panel_label_caption(
+                            bx,
+                            pl_txt,
+                            style,
+                            bond_len,
+                            label_size,
+                            x_override=vx0_b,
+                            y_override=y_pl_row,
+                        )
+                        block_bboxes[idx_b] = bx.full_bbox(pad=0.0)
         elif raw_boxes:
-            has_col_cards = any(_is_card_block(blk) or _is_nested_row_of_cards(blk) for blk in blocks)
+            has_col_cards = any(
+                _blk_has_active_card(blk, bsup) or _blk_has_active_nested_card_row(blk, bsup)
+                for blk, bsup in zip(blocks, blk_suppress_flags)
+            )
             eq_w_col = bool(scene_spec["equal_width"]) if "equal_width" in scene_spec else has_col_cards
             if eq_w_col:
                 nat_ws: List[float] = []
-                for blk, bx in zip(blocks, raw_boxes):
-                    if _is_nested_row_of_cards(blk):
+                for blk, bx, bsup in zip(blocks, raw_boxes, blk_suppress_flags):
+                    if _blk_has_active_nested_card_row(blk, bsup):
                         cb_r = bx.card_bbox()
                         nat_ws.append(cb_r[2] - cb_r[0])
                     else:
-                        nat_ws.append(_measure_card_nat_dims(bx, blk.get("card"), bond_len)[0])
+                        nat_ws.append(_measure_card_nat_dims(bx, None if bsup else blk.get("card"), bond_len)[0])
                 target_col_w = max(nat_ws, default=0.0)
-                for idx_b, (blk, bx) in enumerate(zip(blocks, raw_boxes)):
-                    if blk.get("card"):
+                for idx_b, (blk, bx, bsup) in enumerate(zip(blocks, raw_boxes, blk_suppress_flags)):
+                    if (not bsup) and blk.get("card"):
                         c_opt = dict(blk["card"])
                         c_opt["fixed_width"] = target_col_w
                         _wrap_card_around_scene(bx.scene, c_opt, style, bond_len, label_size)
-                    elif str((_subblock_scene_dict(blk) or {}).get("kind", "")).lower() == "text_card":
+                    elif (not bsup) and str((_subblock_scene_dict(blk) or {}).get("kind", "")).lower() == "text_card":
                         bx.expand_base_frames(target_col_w, bx.height)
-                    elif _is_nested_row_of_cards(blk) and nat_ws[idx_b] < target_col_w - 1e-3:
+                    elif _blk_has_active_nested_card_row(blk, bsup) and nat_ws[idx_b] < target_col_w - 1e-3:
                         f_off, p_off = blk_offsets[idx_b]
                         sc_re, _, _ = _assemble_subblock(blk, row_target_w=target_col_w, fur_offset=f_off, pyr_offset=p_off)
                         raw_boxes[idx_b] = Box(sc_re, style, meta=blk)
             else:
-                for blk, bx in zip(blocks, raw_boxes):
-                    if blk.get("card"):
+                for blk, bx, bsup in zip(blocks, raw_boxes, blk_suppress_flags):
+                    if (not bsup) and blk.get("card"):
                         _wrap_card_around_scene(bx.scene, blk["card"], style, bond_len, label_size)
+            for bx, pl_txt in zip(raw_boxes, blk_panel_labels):
+                if pl_txt:
+                    _attach_panel_label_caption(bx, pl_txt, style, bond_len, label_size)
             if scene_spec.get("align") is not None:
                 col_align = str(scene_spec["align"])
-            elif any(_child_has_panel_label(blk, bx) for blk, bx in zip(blocks, raw_boxes)):
+            elif any(blk_panel_labels) or any(_child_has_panel_label(blk, bx) for blk, bx in zip(blocks, raw_boxes)):
                 col_align = "left"
             else:
                 col_align = "center"
             block_bboxes = layout_col(raw_boxes, gap=gap, align=col_align)
+            if any(blk_panel_labels) and col_align == "left" and block_bboxes:
+                flush_x = min(b[0] for b in block_bboxes)
+                for bx in raw_boxes:
+                    for cap in bx.scene.captions:
+                        if cap.get("_caption_role") == "panel_label":
+                            cap["x"] = flush_x
 
         merged = merge_boxes(raw_boxes, style)
 
         for ba in scene_spec.get("block_arrows", []):
-            fi = int(ba.get("from_block", ba.get("from", 0)))
-            ti = int(ba.get("to_block", ba.get("to", 1)))
+            fi_raw = int(ba.get("from_block", ba.get("from", 0)))
+            ti_raw = int(ba.get("to_block", ba.get("to", 1)))
+            if fi_raw not in orig_to_kept or ti_raw not in orig_to_kept:
+                continue
+            fi = orig_to_kept[fi_raw]
+            ti = orig_to_kept[ti_raw]
             if not (0 <= fi < len(block_bboxes) and 0 <= ti < len(block_bboxes)):
                 continue
             bf, bt = block_bboxes[fi], block_bboxes[ti]
@@ -3293,7 +3570,7 @@ def _assemble_scene_impl(
                 })
 
         banner_sp = scene_spec.get("top_banner")
-        if banner_sp and (merged.molecules or merged.frames or merged.captions):
+        if banner_sp and (not suppress_decor) and (merged.molecules or merged.frames or merged.captions):
             mb = _scene_bbox(merged, style, pad=0.0)
             if isinstance(banner_sp, str):
                 b_txt, b_sty, b_col, b_sz = banner_sp, "bar", _resolve_color_idx("section_navy", style, 13), label_size + 2.0
@@ -3327,10 +3604,7 @@ def _assemble_scene_impl(
 
         _apply_annotations(merged, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(merged)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(merged, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(merged, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(merged, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(merged, allow_card=True)
         return _finalize_scene(merged)
 
     item_style_overrides_by_mol: Dict[int, Dict[str, Any]] = {}
@@ -3487,18 +3761,14 @@ def _assemble_scene_impl(
         )
         _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
-        _apply_slide_header(scene, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(scene, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(scene, allow_card=False)
         return _finalize_scene(scene)
 
     if kind == "three_line_scope":
         scene = _layout_three_line_scope(asms, scene_spec, style, bond_len, label_size, AssembledScene)
         _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(scene, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(scene, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(scene, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(scene, allow_card=True)
         return _finalize_scene(scene)
 
     if kind == "catalytic_cycle":
@@ -3514,10 +3784,7 @@ def _assemble_scene_impl(
         )
         _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(scene, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(scene, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(scene, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(scene, allow_card=True)
         return _finalize_scene(scene)
 
     has_rxn_items = (kind == "reaction" and bool(scene_spec.get("items")))
@@ -3585,10 +3852,7 @@ def _assemble_scene_impl(
         scene = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
         _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(scene, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(scene, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(scene, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(scene, allow_card=True)
         return _finalize_scene(scene)
 
     if kind == "reaction":
@@ -3640,9 +3904,10 @@ def _assemble_scene_impl(
                     "justification": "Right", "color_idx": tc_col, "face": 1, "size": max(11.5, label_size - 0.5),
                 })
             if tc.get("note"):
+                default_tc_note_col = "fg" if _is_minimal_thesis(style) else "optimal_red"
                 captions.append({
                     "text": str(tc["note"]), "x": tc_x1, "y": tc_y + 1.25 * label_size,
-                    "justification": "Right", "color_idx": _resolve_color_idx(tc.get("note_color", "optimal_red"), style, 19),
+                    "justification": "Right", "color_idx": _resolve_color_idx(tc.get("note_color", default_tc_note_col), style, 3 if _is_minimal_thesis(style) else 19),
                     "size": max(11.0, label_size - 1.5),
                 })
 
@@ -3663,18 +3928,15 @@ def _assemble_scene_impl(
         scene = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
         _apply_annotations(scene, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(scene)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(scene, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(scene, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(scene, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(scene, allow_card=True)
         return _finalize_scene(scene)
 
     if kind == "panel_grid":
         rows_spec = list(scene_spec.get("rows", []))
         titles = list(scene_spec.get("titles", []))
-        banner_title = scene_spec.get("banner_title", "")
-        banner_col = _resolve_color_idx(scene_spec.get("banner_color", "section_navy"), style, default=13)
-        frame_col = _resolve_color_idx(scene_spec.get("frame_color", "frame_slate"), style, default=14)
+        banner_title = "" if suppress_decor else scene_spec.get("banner_title", "")
+        banner_col = _resolve_color_idx(scene_spec.get("banner_color", "fg" if _is_minimal_thesis(style) else "section_navy"), style, default=3 if _is_minimal_thesis(style) else 13)
+        frame_col = _resolve_color_idx(scene_spec.get("frame_color", "fg" if _is_minimal_thesis(style) else "frame_slate"), style, default=3 if _is_minimal_thesis(style) else 14)
 
         bboxes = [m.bbox(pad=0.35 * bond_len) for m in asms]
         item_gap = 1.4 * bond_len
@@ -3691,7 +3953,8 @@ def _assemble_scene_impl(
             for pspec in panels:
                 items = [int(i) for i in pspec.get("items", []) if 0 <= int(i) < len(asms)]
                 mol_w_sum = sum((bboxes[i][2] - bboxes[i][0]) for i in items) + max(0, len(items) - 1) * item_gap
-                hdr_w = max(80.0, len(pspec.get("title", "")) * 0.62 * label_size)
+                pt_eff = _format_panel_label(pspec.get("title", ""), panel_label_style) if pspec.get("title") else ""
+                hdr_w = max(80.0, len(pt_eff) * 0.62 * label_size)
                 pw = max(mol_w_sum, hdr_w) + 2.0 * panel_pad_x
                 p_widths.append(pw)
                 for i in items:
@@ -3737,15 +4000,16 @@ def _assemble_scene_impl(
             cur_px = frame_x0
             pos_by_i = {i: (dx_tr, dy_tr, nb) for i, dx_tr, dy_tr, nb in item_positions}
             for p_idx, (pspec, pw) in enumerate(zip(panels, p_widths_scaled)):
-                ptitle = pspec.get("title", "")
+                ptitle_raw = pspec.get("title", "")
+                ptitle = _format_panel_label(ptitle_raw, panel_label_style) if ptitle_raw else ""
                 if ptitle:
                     captions.append({
                         "text": ptitle,
                         "x": cur_px + 0.75 * panel_pad_x,
                         "y": row_y0 + row_pad_y + 0.85 * label_size,
                         "justification": "Left",
-                        "color_idx": banner_col,
-                        "face": 3,
+                        "color_idx": 3 if _is_minimal_thesis(style) else banner_col,
+                        "face": 1 if _is_minimal_thesis(style) else 3,
                         "size": label_size,
                     })
                 items = [int(i) for i in pspec.get("items", []) if 0 <= int(i) < len(asms)]
@@ -3805,7 +4069,7 @@ def _assemble_scene_impl(
                 "face": 3,
                 "size": b_size,
             })
-        else:
+        elif not suppress_decor:
             frames.append({
                 "kind": "rect",
                 "x0": frame_x0,
@@ -3819,8 +4083,7 @@ def _assemble_scene_impl(
         sc_pg = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
         _apply_annotations(sc_pg, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(sc_pg)
-        _apply_slide_header(sc_pg, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(sc_pg, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(sc_pg, allow_card=False)
         return _finalize_scene(sc_pg)
 
     if is_minimal_scope:
@@ -3835,10 +4098,7 @@ def _assemble_scene_impl(
         )
         _apply_annotations(sc_sg, list(intent.annotations or []), style, bond_len, label_size)
         _maybe_attach_substituent_legend(sc_sg)
-        if scene_spec.get("card"):
-            _wrap_card_around_scene(sc_sg, scene_spec["card"], style, bond_len, label_size)
-        _apply_slide_header(sc_sg, scene_spec.get("slide_header"), style, bond_len, label_size)
-        _apply_slide_frame(sc_sg, scene_spec.get("slide_frame"), style, bond_len, label_size)
+        _apply_scene_decorations(sc_sg, allow_card=True)
         return _finalize_scene(sc_sg)
 
     per_row = max(1, int(scene_spec.get("per_row", 4)))
@@ -3907,8 +4167,5 @@ def _assemble_scene_impl(
     sc_sg = AssembledScene(style=style, molecules=asms, arrows=arrows, captions=captions, frames=frames, dividers=dividers, graphics=graphics)
     _apply_annotations(sc_sg, list(intent.annotations or []), style, bond_len, label_size)
     _maybe_attach_substituent_legend(sc_sg)
-    if scene_spec.get("card"):
-        _wrap_card_around_scene(sc_sg, scene_spec["card"], style, bond_len, label_size)
-    _apply_slide_header(sc_sg, scene_spec.get("slide_header"), style, bond_len, label_size)
-    _apply_slide_frame(sc_sg, scene_spec.get("slide_frame"), style, bond_len, label_size)
+    _apply_scene_decorations(sc_sg, allow_card=True)
     return _finalize_scene(sc_sg)

@@ -49,8 +49,8 @@ def _arrow_head_polygons(
     ux, uy = dx / L, dy / L
     # Screen-left normal in y-down coordinates
     nx, ny = uy, -ux
-    st = (head_style or "").lower()
-    if not st:
+    st = (head_style or "").strip().lower()
+    if not st or st in ("none", "unspecified"):
         return []
     bx = x2 - ux * head_size
     by = y2 - uy * head_size
@@ -188,10 +188,12 @@ def render_svg_text(vdoc: VectorDoc) -> str:
                         w2 = (ex - nx * (sep + 4.0), ey - ny * (sep + 4.0))
                         parts.append(f'<polyline points="{ex + nx * sep:.2f},{ey + ny * sep:.2f} {w1[0]:.2f},{w1[1]:.2f} {tip_p[0]:.2f},{tip_p[1]:.2f} {w2[0]:.2f},{w2[1]:.2f} {ex - nx * sep:.2f},{ey - ny * sep:.2f}" fill="none" stroke="{escape(item.stroke)}" stroke-width="{item.width:.2f}" stroke-linejoin="round"/>')
                 else:
-                    s_x1 = item.x1 + (ux * item.head_size * 0.65 if item.tail_style else 0.0)
-                    s_y1 = item.y1 + (uy * item.head_size * 0.65 if item.tail_style else 0.0)
-                    s_x2 = item.x2 - (ux * item.head_size * 0.65 if item.head_style else 0.0)
-                    s_y2 = item.y2 - (uy * item.head_size * 0.65 if item.head_style else 0.0)
+                    has_tail = (item.tail_style or "").strip().lower() not in ("", "none", "unspecified")
+                    has_head = (item.head_style or "").strip().lower() not in ("", "none", "unspecified")
+                    s_x1 = item.x1 + (ux * item.head_size * 0.65 if has_tail else 0.0)
+                    s_y1 = item.y1 + (uy * item.head_size * 0.65 if has_tail else 0.0)
+                    s_x2 = item.x2 - (ux * item.head_size * 0.65 if has_head else 0.0)
+                    s_y2 = item.y2 - (uy * item.head_size * 0.65 if has_head else 0.0)
                     parts.append(
                         f'<line x1="{s_x1:.2f}" y1="{s_y1:.2f}" x2="{s_x2:.2f}" y2="{s_y2:.2f}" '
                         f'stroke="{escape(item.stroke)}" stroke-width="{item.width:.2f}" stroke-linecap="round"{dash_a}/>'

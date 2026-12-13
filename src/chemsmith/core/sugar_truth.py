@@ -536,6 +536,15 @@ def _attach_smiles_branch_3d(
                         sa0_rw = anchor_idx if sat[0] == star_idx else local_to_rw[sat[0]]
                         sa1_rw = anchor_idx if sat[1] == star_idx else local_to_rw[sat[1]]
                         recorded_stereo["double_bonds"].append((d1_rw, d2_rw, sa0_rw, sa1_rw, bs))
+                elif (
+                    b.GetBondType() == Chem.BondType.DOUBLE
+                    and bs == Chem.BondStereo.STEREONONE
+                    and b.GetBeginAtomIdx() != star_idx
+                    and b.GetEndAtomIdx() != star_idx
+                ):
+                    recorded_stereo.setdefault("unspec_double_bonds", []).append(
+                        (local_to_rw[b.GetBeginAtomIdx()], local_to_rw[b.GetEndAtomIdx()])
+                    )
         return root_rw
 
     # Simple local 3D placement using BFS distance from root (preserving explicit H & valence)
@@ -566,6 +575,8 @@ def _attach_smiles_branch_3d(
         nb = rw.GetBondBetweenAtoms(u_rw, v_rw)
         if nb is not None:
             nb.SetIsAromatic(b.GetIsAromatic())
+        if recorded_stereo is not None and b.GetBondType() == Chem.BondType.DOUBLE:
+            recorded_stereo.setdefault("unspec_double_bonds", []).append((u_rw, v_rw))
 
     root_rw = local_to_rw[root_local]
     rw.AddBond(anchor_idx, root_rw, Chem.BondType.SINGLE)
@@ -641,7 +652,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
     motif_specs: List[Tuple[str, SugarTruthEntry, str, Dict[str, int], Dict[str, str], List[Any], str]] = []
     # map residue.position -> (carbon_rw_idx, exocyclic_O_or_N_or_None, dir_vec)
     site_attach_points: Dict[Tuple[str, str], Tuple[int, Optional[int], Tuple[float, float, float]]] = {}
-    recorded_stereo: Dict[str, List[Any]] = {"tetrahedral": [], "double_bonds": []}
+    recorded_stereo: Dict[str, List[Any]] = {"tetrahedral": [], "double_bonds": [], "unspec_double_bonds": []}
 
     def _attach(anchor_idx: int, direction: Tuple[float, float, float], smi_star: str, pref: str) -> int:
         return _attach_smiles_branch_3d(
@@ -1166,6 +1177,16 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                         else Chem.BondDir.ENDUPRIGHT
                     )
                     Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+
+    # Clear any spurious E/Z double-bond stereo inferred from arbitrary 3D placement of unspecified substituent double bonds
+    for u_rw, v_rw in recorded_stereo.get("unspec_double_bonds", []):
+        db = mol.GetBondBetweenAtoms(u_rw, v_rw)
+        if db is not None and db.GetBondType() == Chem.BondType.DOUBLE:
+            db.SetStereo(Chem.BondStereo.STEREONONE)
+            for end_idx in (u_rw, v_rw):
+                for adj_b in mol.GetAtomWithIdx(end_idx).GetBonds():
+                    if adj_b.GetIdx() != db.GetIdx() and adj_b.GetBondDir() != Chem.BondDir.NONE:
+                        adj_b.SetBondDir(Chem.BondDir.NONE)
 
     # Fix Neu5Ac C7/C8 CIP to exact (R, R) if needed
     # (3D glycerol coords above give C7=R, C8=R — verify and enforce)

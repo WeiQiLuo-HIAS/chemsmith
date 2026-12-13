@@ -1855,9 +1855,17 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         lw_a = float(arr.get("line_width", 1.5))
         lt_a = str(arr.get("line_type", "")).lower()
         dash_a = (4.5, 3.2) if "dashed" in lt_a else None
-        ht_a = str(arr.get("head_type", "Full"))
-        tt_a = str(arr.get("tail_type", ""))
-        astyle_a = str(arr.get("arrow_style", "Solid"))
+        ht_raw_a = str(arr.get("head_type", "Full") or "").strip()
+        tt_raw_a = str(arr.get("tail_type", "") or "").strip()
+        astyle_raw_a = str(arr.get("arrow_style", "Solid") or "Solid").strip()
+        if astyle_raw_a.lower() == "none":
+            ht_a = ""
+            tt_a = ""
+            astyle_a = "Solid"
+        else:
+            ht_a = "" if ht_raw_a.lower() in ("", "none", "unspecified") else ht_raw_a
+            tt_a = "" if tt_raw_a.lower() in ("", "none", "unspecified") else tt_raw_a
+            astyle_a = "Solid" if (not ht_a and not tt_a and astyle_raw_a.lower() in ("hollow", "angle")) else astyle_raw_a
         hscale = max(0.75, float(arr.get("head_size", 1000)) / 1000.0)
         h_size = 7.5 * hscale
         h_wid = 4.2 * hscale
@@ -2121,7 +2129,45 @@ def _render_cdxml_page_into(
     def sy(y: float) -> float:
         return y - oy
 
-    def _parse_t(t_el: ET.Element, fallback_col: int = 3) -> Tuple[Tuple[Tuple[VTextRun, ...], ...], str, float, float]:
+    def _expand_chem_run(r: VTextRun) -> List[VTextRun]:
+        if r.is_symbol or r.script != "normal":
+            return [r]
+        if not any(ch.isdigit() for ch in r.text) and "Rf" not in r.text:
+            return [r]
+        base_face = (1 if r.bold else 0) | (2 if r.italic else 0)
+        spans_sub = parse_atom_label(
+            r.text,
+            default_color_idx=3,
+            default_size=r.size,
+            style={"label_font_id": 3, "symbol_font_id": 7, "color_indices": {}},
+        )
+        if not spans_sub:
+            return [r]
+        out_r: List[VTextRun] = []
+        for sp in spans_sub:
+            fc_s = int(sp.get("face", 0)) | base_face
+            is_sym_s = int(sp.get("font", 3)) == 7
+            scr_s = "super" if (fc_s & 64) else ("sub" if (fc_s & 32) else "normal")
+            out_r.append(
+                VTextRun(
+                    text=str(sp.get("text", "")),
+                    font_family="Symbol" if is_sym_s else r.font_family,
+                    size=r.size,
+                    color=r.color,
+                    bold=bool(fc_s & 1),
+                    italic=bool(fc_s & 2),
+                    script=scr_s,
+                    is_symbol=is_sym_s,
+                )
+            )
+        return out_r or [r]
+
+    def _parse_t(
+        t_el: ET.Element,
+        fallback_col: int = 3,
+        *,
+        expand_formula_flag: bool = True,
+    ) -> Tuple[Tuple[Tuple[VTextRun, ...], ...], str, float, float]:
         tx, ty = _parse_xy_str(t_el.attrib.get("p"))
         just = t_el.attrib.get("Justification", t_el.attrib.get("LabelJustification", "Left")).lower()
         lines: List[List[VTextRun]] = [[]]
@@ -2139,12 +2185,14 @@ def _render_cdxml_page_into(
                 if idx_p > 0:
                     lines.append([])
                 if part:
-                    lines[-1].append(
-                        VTextRun(
-                            text=part, font_family=ffam, size=sz, color=col,
-                            bold=bool(fc & 1), italic=bool(fc & 2), script=script, is_symbol=is_sym,
-                        )
+                    run_obj = VTextRun(
+                        text=part, font_family=ffam, size=sz, color=col,
+                        bold=bool(fc & 1), italic=bool(fc & 2), script=script, is_symbol=is_sym,
                     )
+                    if expand_formula_flag and is_formula and not is_sym:
+                        lines[-1].extend(_expand_chem_run(run_obj))
+                    else:
+                        lines[-1].append(run_obj)
         return tuple(tuple(ln) for ln in lines if ln or len(lines) == 1), just, sx(tx), sy(ty)
 
     def _iter_page_children(container: ET.Element):
@@ -2317,15 +2365,23 @@ def _render_cdxml_page_into(
         elif child.tag == "arrow":
             tail_pt = _parse_xy_str(child.attrib.get("Tail3D"))
             head_pt = _parse_xy_str(child.attrib.get("Head3D"))
-            if "ArrowheadHead" in child.attrib:
-                ht_raw = child.attrib["ArrowheadHead"].strip()
-                ht = "" if ht_raw.lower() in ("", "none", "unspecified") else ht_raw
-            elif "ArrowheadTail" in child.attrib or "ArrowheadType" not in child.attrib:
+            astyle_raw = child.attrib.get("ArrowheadType", "Solid").strip()
+            astyle_low = astyle_raw.lower()
+            tt_raw = child.attrib.get("ArrowheadTail", "").strip()
+            tt = "" if tt_raw.lower() in ("", "none", "unspecified") else tt_raw
+            if astyle_low == "none":
                 ht = ""
+                tt = ""
+                astyle = "Solid"
             else:
-                ht = "Full"
-            tt = child.attrib.get("ArrowheadTail", "")
-            astyle = child.attrib.get("ArrowheadType", "Solid")
+                if "ArrowheadHead" in child.attrib:
+                    ht_raw = child.attrib["ArrowheadHead"].strip()
+                    ht = "" if ht_raw.lower() in ("", "none", "unspecified") else ht_raw
+                elif tt or "ArrowheadType" not in child.attrib:
+                    ht = ""
+                else:
+                    ht = "Full"
+                astyle = "Solid" if (not ht and not tt and astyle_low in ("hollow", "angle")) else (astyle_raw or "Solid")
             lw_a = float(child.attrib.get("LineWidth", "1.5"))
             lt_a = child.attrib.get("LineType", "").lower()
             dash_a = (4.5, 3.2) if "dashed" in lt_a else None
@@ -2452,7 +2508,16 @@ def _render_cdxml_page_into(
                         nd["suppress_inline_charge"] = True
                 if nd["t_elem"] is not None:
                     labeled_f.add(nid)
-                    lines_n, just_n, ntx, nty = _parse_t(nd["t_elem"], fallback_col=nd["color_idx"])
+                    s_elems_n = nd["t_elem"].findall(".//s")
+                    has_explicit_script_n = any(
+                        (int(se.attrib.get("face", "0")) & 96) in (32, 64)
+                        for se in s_elems_n
+                    )
+                    lines_n, just_n, ntx, nty = _parse_t(
+                        nd["t_elem"],
+                        fallback_col=nd["color_idx"],
+                        expand_formula_flag=has_explicit_script_n,
+                    )
                     nb_ids_n = [x for x in adj_f.get(nid, []) if x in fnodes]
                     left_geom_n = False
                     if len(nb_ids_n) == 1:
@@ -2463,6 +2528,7 @@ def _render_cdxml_page_into(
                         if len_n > 1e-4 and dx_n < -0.35 * len_n:
                             left_geom_n = True
                     is_left_node = (nd.get("label_just") or just_n).lower() == "right" or left_geom_n
+                    did_flip_n = False
                     if (
                         nd["node_type"] in ("Fragment", "GenericNickname", "Nickname")
                         and is_left_node
@@ -2472,17 +2538,26 @@ def _render_cdxml_page_into(
                         r0 = lines_n[0][0]
                         flipped_txt = _flip_superatom_for_left(r0.text, skip_if_reversed=True)
                         if flipped_txt != r0.text:
-                            spans_fl = parse_atom_label(
-                                flipped_txt,
-                                default_color_idx=nd["color_idx"],
-                                default_size=r0.size,
-                                style={"label_font_id": 3, "symbol_font_id": 7, "color_indices": {}},
+                            flipped_run = VTextRun(
+                                text=flipped_txt,
+                                font_family=r0.font_family,
+                                size=r0.size,
+                                color=r0.color,
+                                bold=r0.bold,
+                                italic=r0.italic,
+                                script=r0.script,
+                                is_symbol=r0.is_symbol,
                             )
-                            ctmp = {int(nd["color_idx"]): r0.color}
-                            lines_n = _runs_from_spans(spans_fl, ctmp, r0.font_family, 7, "Symbol")
+                            lines_n = (tuple(_expand_chem_run(flipped_run)),)
+                            did_flip_n = True
                             if left_geom_n and just_n != "right":
                                 just_n = "right"
                                 ntx = sx(float(nd["x"]) + 0.36 * r0.size)
+                    if not did_flip_n and not has_explicit_script_n and lines_n:
+                        lines_n = tuple(
+                            tuple(er for r_i in ln_i for er in _expand_chem_run(r_i))
+                            for ln_i in lines_n
+                        )
                     if lines_n:
                         vt_n = VText(x=ntx, y=nty, lines=lines_n, align=just_n, halo_fill=None, z=36.0)
                         resolved_f_vtexts[nid] = vt_n
