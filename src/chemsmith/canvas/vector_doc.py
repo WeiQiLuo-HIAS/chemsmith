@@ -178,6 +178,43 @@ class VOrbital:
     stroke_width: float = 1.2
     dash: Optional[Tuple[float, float]] = None
     z: float = 0.0
+    shaded: bool = False
+    fill_opacity: float = 0.28
+    double_lobe: bool = False
+
+
+def _make_orbital_vitem(
+    cx: float,
+    cy: float,
+    tip_x: float,
+    tip_y: float,
+    orbital_type: str,
+    color_hex: str,
+    stroke_width: float,
+    *,
+    lobe_width: float = 0.38,
+    z: float = 12.0,
+) -> VOrbital:
+    """Build a ChemDraw-authentic VOrbital (empty, shaded gradient cloud, filled, single-lobe or double-lobe p)."""
+    ot = str(orbital_type or "lobe").strip().lower().replace("-", "").replace("_", "")
+    is_double = ot in ("p", "pshaded", "pfilled", "d", "dshaded", "dfilled")
+    is_shaded = "shaded" in ot
+    is_filled = "filled" in ot
+    has_fill = is_shaded or is_filled
+    return VOrbital(
+        cx=cx,
+        cy=cy,
+        tip_x=tip_x,
+        tip_y=tip_y,
+        lobe_width=lobe_width,
+        fill=color_hex if has_fill else None,
+        stroke=color_hex,
+        stroke_width=stroke_width,
+        z=z,
+        shaded=is_shaded,
+        fill_opacity=0.34 if is_shaded else (0.30 if is_filled else 0.0),
+        double_lobe=is_double,
+    )
 
 
 @dataclass(frozen=True)
@@ -545,11 +582,12 @@ def _emit_symbol_items(
         else:
             utx, uty = 0.0, 1.0
         half_s = 0.5 * float(spacing or 3.2)
-        dr = max(0.7, min(2.4, float(dot_radius or 1.1)))
+        dr = max(0.8, min(3.2, float(dot_radius or 1.4)))
         items.append(VDot(cx=cx - half_s * utx, cy=cy - half_s * uty, r=dr, fill=color_hex, z=z))
         items.append(VDot(cx=cx + half_s * utx, cy=cy + half_s * uty, r=dr, fill=color_hex, z=z))
         return
-    items.append(VDot(cx=cx, cy=cy, r=2.0, fill=color_hex, z=z))
+    er = max(1.1, min(3.2, float(dot_radius or 2.0)))
+    items.append(VDot(cx=cx, cy=cy, r=er, fill=color_hex, z=z))
 
 
 def _color_table_from_style(style: Dict[str, Any]) -> Dict[int, str]:
@@ -1384,10 +1422,17 @@ def _ensure_items_within_viewbox(
             max_x = max(max_x, it.x1 + m_b, it.x2 + m_b)
             max_y = max(max_y, it.y1 + m_b, it.y2 + m_b)
         elif isinstance(it, VOrbital):
-            min_x = min(min_x, it.cx, it.tip_x)
-            min_y = min(min_y, it.cy, it.tip_y)
-            max_x = max(max_x, it.cx, it.tip_x)
-            max_y = max(max_y, it.cy, it.tip_y)
+            l_orb = math.hypot(it.tip_x - it.cx, it.tip_y - it.cy)
+            bw_o = l_orb * it.lobe_width + it.stroke_width
+            xs_o = [it.cx, it.tip_x]
+            ys_o = [it.cy, it.tip_y]
+            if it.double_lobe:
+                xs_o.append(2.0 * it.cx - it.tip_x)
+                ys_o.append(2.0 * it.cy - it.tip_y)
+            min_x = min(min_x, min(xs_o) - bw_o)
+            min_y = min(min_y, min(ys_o) - bw_o)
+            max_x = max(max_x, max(xs_o) + bw_o)
+            max_y = max(max_y, max(ys_o) + bw_o)
 
     if min_x == float("inf"):
         return doc_w, doc_h
@@ -1855,21 +1900,8 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         elif gkind == "orbital_lobe":
             cx, cy = gr["center"]
             tx_o, ty_o = gr["tip"]
-            otype = str(gr.get("orbital_type", "pFilled")).lower()
-            is_filled = "filled" in otype or "shaded" in otype
-            items.append(
-                VOrbital(
-                    cx=sx(cx),
-                    cy=sy(cy),
-                    tip_x=sx(tx_o),
-                    tip_y=sy(ty_o),
-                    lobe_width=0.38,
-                    fill=gcol if is_filled else None,
-                    stroke=gcol,
-                    stroke_width=glw,
-                    z=18.0,
-                )
-            )
+            otype = str(gr.get("orbital_type", "lobeShaded"))
+            items.append(_make_orbital_vitem(sx(cx), sy(cy), sx(tx_o), sy(ty_o), otype, gcol, glw, z=12.0))
         elif gkind == "bracket":
             p1, p2 = gr["p1"], gr["p2"]
             btype = str(gr.get("bracket_type", "Square"))
@@ -2376,15 +2408,8 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
             elif gkind == "orbital_lobe":
                 cx_m, cy_m = gr["center"]
                 tx_om, ty_om = gr["tip"]
-                otype = str(gr.get("orbital_type", "pFilled")).lower()
-                is_filled = "filled" in otype or "shaded" in otype
-                items.append(
-                    VOrbital(
-                        cx=sx(cx_m), cy=sy(cy_m), tip_x=sx(tx_om), tip_y=sy(ty_om),
-                        lobe_width=0.38, fill=gcol if is_filled else None,
-                        stroke=gcol, stroke_width=glw, z=18.0,
-                    )
-                )
+                otype = str(gr.get("orbital_type", "lobeShaded"))
+                items.append(_make_orbital_vitem(sx(cx_m), sy(cy_m), sx(tx_om), sy(ty_om), otype, gcol, glw, z=12.0))
             elif gkind == "bracket":
                 p1_m, p2_m = gr["p1"], gr["p2"]
                 btype = str(gr.get("bracket_type", "Square"))
@@ -3148,13 +3173,7 @@ def _render_cdxml_page_into(
                         )
                     )
                 else:
-                    items.append(
-                        VOrbital(
-                            sx(cx), sy(cy), sx(tx_o), sy(ty_o),
-                            fill=col_c if ("filled" in ot or "shaded" in ot) else None,
-                            stroke=col_c, stroke_width=lw_g, z=18.0,
-                        )
-                    )
+                    items.append(_make_orbital_vitem(sx(cx), sy(cy), sx(tx_o), sy(ty_o), ot, col_c, lw_g, z=12.0))
             elif gtype == "Bracket":
                 x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
                 lip_pt = max(4.5, min(10.0, float(child.attrib.get("LipSize", "60")) / 9.0))
@@ -3174,14 +3193,21 @@ def _render_cdxml_page_into(
             elif gtype == "Symbol":
                 x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
                 stype_c = child.attrib.get("SymbolType", "Electron")
+                sym_dot_r = max(1.25, min(2.8, max(0.082 * bond_len, 1.28 * line_width)))
                 if "electron" in stype_c.lower():
                     explicit_electron_pts.append((sx(x0), sy(y0)))
                 if "lonepair" in stype_c.lower() or "lone_pair" in stype_c.lower():
                     tdx_lp, tdy_lp = x1 - x0, y1 - y0
                     tlen_lp = math.hypot(tdx_lp, tdy_lp)
                     tan_lp = (tdx_lp / tlen_lp, tdy_lp / tlen_lp) if tlen_lp > 1e-4 else (0.0, 1.0)
-                    sp_lp = tlen_lp if 1.5 <= tlen_lp <= 8.0 else 3.2
-                    _emit_symbol_items(items, sx(x0), sy(y0), stype_c, 10.0, col_c, z=42.0, tangent=tan_lp, spacing=sp_lp, dot_radius=1.1)
+                    lp_r = max(1.15, min(2.6, sym_dot_r * 0.94))
+                    min_sp = 2.15 * lp_r
+                    max_sp = max(8.0, 0.55 * bond_len)
+                    def_sp = max(3.2 * lp_r, 0.25 * bond_len)
+                    sp_lp = tlen_lp if (min_sp <= tlen_lp <= max_sp) else def_sp
+                    _emit_symbol_items(items, sx(x0), sy(y0), stype_c, 10.0, col_c, z=42.0, tangent=tan_lp, spacing=sp_lp, dot_radius=lp_r)
+                elif "electron" in stype_c.lower():
+                    _emit_symbol_items(items, sx(x0), sy(y0), stype_c, abs(x1 - x0) or 10.0, col_c, z=42.0, dot_radius=sym_dot_r)
                 else:
                     _emit_symbol_items(items, sx(x0), sy(y0), stype_c, abs(x1 - x0) or 10.0, col_c, z=42.0)
 
@@ -3226,13 +3252,7 @@ def _render_cdxml_page_into(
                     )
                 )
             else:
-                items.append(
-                    VOrbital(
-                        sx(cx), sy(cy), sx(tx_o), sy(ty_o),
-                        fill=col_c if ("filled" in ot or "shaded" in ot) else None,
-                        stroke=col_c, stroke_width=lw_o, z=18.0,
-                    )
-                )
+                items.append(_make_orbital_vitem(sx(cx), sy(cy), sx(tx_o), sy(ty_o), ot, col_c, lw_o, z=12.0))
 
         elif child.tag == "arrow":
             tail_pt = _parse_xy_str(child.attrib.get("Tail3D"))

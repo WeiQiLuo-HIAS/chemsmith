@@ -4,6 +4,21 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-15
+
+### Added
+- **Native Electronic Symbol & Orbital Decoration Primitives (`workbench/mol.py`, `workbench/ops.py`)**:
+  - Upgraded `Mol.decorate()` so `lone_pair`, `radical`, `circled_plus`, and `circled_minus` emit native ChemDraw `<graphic GraphicType="Symbol" SymbolType="..."/>` elements positioned along the atom's widest open exterior angular bisector (instead of floating punctuation text), with full translation/flip/rotation/bbox and byte-exact `.csmith.json` round-trip support.
+  - Added one-word reactive-intermediate primitives: `carbene` / `carbene_shaded` (shaded orbital cloud + native `LonePair` inside), `orbital` / `lobe_shaded` / `lobe` / `lobe_filled`, and double-lobe `p_orbital` / `p_shaded` / `p` / `p_filled`.
+- **Anti-Shortcut Electronic Symbol Lint (`gates/geometry_gate.py`)**:
+  - Added a soft `text_pseudo_electronic_symbol` warning when standalone `":"`, `"•"`, or `"·"` text sits directly adjacent to a molecule atom, nudging agents toward native `LonePair`/`Electron` symbols.
+
+### Fixed
+- **Proportional `BondLength`/`LineWidth` Scaling for `LonePair` and `Electron` Symbols (`canvas/vector_doc.py`)**:
+  - Replaced hardcoded `dot_radius=1.1` / `r=2.0` constants with proportional document scaling (`max(0.082 * bond_len, 1.28 * line_width)`), making lone pairs and radical electrons crisp and well-balanced at both compact ACS (`14.4 pt`) and large thesis (`25.2 pt`) scales while respecting explicit tangent spacing.
+- **ChemDraw-Authentic Shaded, Filled, Empty & Double-Lobe `Orbital` Rendering (`canvas/vector_doc.py`, `render/png_renderer.py`, `render/svg_renderer.py`)**:
+  - Added soft translucent radial-gradient cloud shading for `lobeShaded` / `pShaded` / `sp3Shaded` (in both SVG `<radialGradient>` and PNG), true symmetric two-lobe rendering for `p` / `pShaded` / `pFilled`, transparent empty-outline rendering (`fill="none"`) for `lobe` / `p`, and background-aware layering (`z=12.0`) so orbital clouds sit gently behind bonds and electron dots without obscuring sugar rings.
+
 ## [0.5.5] - 2026-12-15
 
 ### Added

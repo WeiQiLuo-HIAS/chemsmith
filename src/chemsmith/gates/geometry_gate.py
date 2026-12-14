@@ -1537,3 +1537,29 @@ def _validate_geometry_page(
                     "items": [{"id": id1, "text": t1}, {"id": id2, "text": t2}],
                     "clearance_pt": round(clr_pt, 2),
                 })
+
+    # 8. Anti-shortcut lint: floating punctuation text (':', '•', '·', '••') placed right next to an atom
+    # instead of native ChemDraw SymbolType='LonePair' / 'Electron' or Mol.decorate(site, 'lone_pair'|'radical'|'carbene').
+    _PSEUDO_ELECTRON_TEXTS = {":", "\u2022", "\u00b7", "\u2022\u2022", "\u00b7\u00b7", ".."}
+    page_atom_pts: List[Tuple[float, float]] = [
+        _parse_xy(n_el.attrib.get("p"))
+        for frag_el in page.findall("fragment")
+        for n_el in frag_el.findall("n")
+        if "p" in n_el.attrib
+    ]
+    for t_el in page.findall("t"):
+        t_txt = "".join(s.text or "" for s in t_el.findall("s")).strip()
+        if t_txt not in _PSEUDO_ELECTRON_TEXTS or "p" not in t_el.attrib:
+            continue
+        tx_p, ty_p = _parse_xy(t_el.attrib.get("p"))
+        near_atom = any(
+            math.hypot(tx_p - ax_p, ty_p - ay_p) <= 0.85 * bl
+            for ax_p, ay_p in page_atom_pts
+        )
+        if near_atom:
+            warnings.append({
+                "code": "text_pseudo_electronic_symbol",
+                "text": t_txt,
+                "id": t_el.attrib.get("id", ""),
+                "hint": "Use native SymbolType='LonePair'/'Electron' or Mol.decorate(site, 'lone_pair'|'radical'|'carbene') instead of floating punctuation text.",
+            })

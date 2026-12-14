@@ -2195,132 +2195,266 @@ class Mol:
             nd["label_offset"] = _label_anchor_offset(just, sz)
         return self
 
+    def _widest_exterior_dir(self, nid: str) -> Tuple[float, float]:
+        """Return unit vector (ux, uy) bisecting the widest open exterior angular gap around atom `nid`."""
+        nd = self._nodes[nid]
+        sx, sy = float(nd["x"]), float(nd["y"])
+        adj = self._adj_map()
+        angs: List[float] = []
+        for nb, _ in adj.get(nid, []):
+            nb_nd = self._nodes.get(nb)
+            if nb_nd is None:
+                continue
+            dx = float(nb_nd["x"]) - sx
+            dy = float(nb_nd["y"]) - sy
+            if math.hypot(dx, dy) > 1e-4:
+                angs.append(math.atan2(dy, dx))
+        if not angs:
+            return (0.0, -1.0)
+        if len(angs) == 1:
+            a = angs[0] + math.pi
+            return (math.cos(a), math.sin(a))
+        angs.sort()
+        best_gap = -1.0
+        best_mid = -0.5 * math.pi
+        for i in range(len(angs)):
+            a0 = angs[i]
+            a1 = angs[(i + 1) % len(angs)]
+            gap = (a1 - a0) % (2.0 * math.pi)
+            if gap > best_gap:
+                best_gap = gap
+                best_mid = a0 + 0.5 * gap
+        return (math.cos(best_mid), math.sin(best_mid))
+
     def decorate(
         self,
         site: str,
         kind: str,
         *,
-        pos: Union[str, Tuple[float, float]] = "auto",
+        pos: Union[str, float, int, Tuple[float, float]] = "auto",
         color: str = "black",
         size: Optional[float] = None,
         radius: Optional[float] = None,
+        length_bl: Optional[float] = None,
+        orbital_type: Optional[str] = None,
     ) -> "Mol":
-        """Add chemical decoration on a site: 'lone_pair', 'radical', 'circled_plus', 'circled_minus', 'highlight'."""
+        """Add native CDXML chemical decoration on a site: 'lone_pair', 'radical', 'carbene', 'orbital'/'lobe_shaded'/'p_shaded', 'circled_plus', 'circled_minus', 'highlight'."""
         self._record_edit(
             "decorate",
             (site, kind),
-            {"pos": pos, "color": color, "size": size, "radius": radius},
+            {
+                "pos": pos,
+                "color": color,
+                "size": size,
+                "radius": radius,
+                "length_bl": length_bl,
+                "orbital_type": orbital_type,
+            },
         )
         nid = self._resolve_site_id(site)
         nd = self._nodes[nid]
-        sx, sy = nd["x"], nd["y"]
+        sx, sy = float(nd["x"]), float(nd["y"])
         k = str(kind or "").strip().lower().replace("-", "_")
+        col_hex = normalize_hex_color(color)
+        bl = float(self.bond_length)
 
-        def resolve_offset(default_dx: float, default_dy: float) -> Tuple[float, float]:
+        def _dir_from_pos(default_uv: Tuple[float, float]) -> Tuple[float, float]:
+            if isinstance(pos, (int, float)):
+                rad = math.radians(float(pos))
+                return (math.cos(rad), math.sin(rad))
             if isinstance(pos, (tuple, list)) and len(pos) >= 2:
-                return (float(pos[0]), float(pos[1]))
+                ln = math.hypot(float(pos[0]), float(pos[1]))
+                if ln > 1e-4:
+                    return (float(pos[0]) / ln, float(pos[1]) / ln)
+                return default_uv
             p = str(pos or "auto").strip().lower().replace("-", "_")
             if p == "auto":
-                return (default_dx, default_dy)
-            presets = {
-                "above": (0.0, -10.0),
-                "top": (0.0, -10.0),
-                "below": (0.0, 15.5),
-                "bottom": (0.0, 15.5),
-                "left": (-12.0, 3.0),
-                "right": (12.0, 3.0),
-                "top_right": (12.0, -5.5),
-                "up_right": (12.0, -5.5),
-                "top_left": (-12.0, -5.5),
-                "up_left": (-12.0, -5.5),
-                "bottom_right": (11.0, 12.0),
-                "bottom_left": (-11.0, 12.0),
+                return default_uv
+            dir_presets = {
+                "above": (0.0, -1.0),
+                "top": (0.0, -1.0),
+                "up": (0.0, -1.0),
+                "below": (0.0, 1.0),
+                "bottom": (0.0, 1.0),
+                "down": (0.0, 1.0),
+                "left": (-1.0, 0.0),
+                "right": (1.0, 0.0),
+                "top_right": (0.7071, -0.7071),
+                "up_right": (0.7071, -0.7071),
+                "top_left": (-0.7071, -0.7071),
+                "up_left": (-0.7071, -0.7071),
+                "bottom_right": (0.7071, 0.7071),
+                "down_right": (0.7071, 0.7071),
+                "bottom_left": (-0.7071, 0.7071),
+                "down_left": (-0.7071, 0.7071),
             }
-            return presets.get(p, (default_dx, default_dy))
+            return dir_presets.get(p, default_uv)
+
+        def resolve_offset(default_dist_bl: float) -> Tuple[float, float, Tuple[float, float]]:
+            ext_uv = self._widest_exterior_dir(nid)
+            if isinstance(pos, (tuple, list)) and len(pos) >= 2:
+                ox_v, oy_v = float(pos[0]), float(pos[1])
+                ln_v = math.hypot(ox_v, oy_v)
+                uv_v = (ox_v / ln_v, oy_v / ln_v) if ln_v > 1e-4 else ext_uv
+                return (ox_v, oy_v, uv_v)
+            uv = _dir_from_pos(ext_uv)
+            dist = default_dist_bl * bl
+            return (uv[0] * dist, uv[1] * dist, uv)
 
         if k in ("lone_pair", "lonepair", "lp"):
-            dx, dy = resolve_offset(0.0, -9.0)
+            dx_o, dy_o, uv = resolve_offset(0.36)
+            # Tangent perpendicular to exterior bisector; spacing scales cleanly with bond_length
+            sp_lp = max(4.2, 0.26 * bl)
+            tx_v, ty_v = -uv[1] * sp_lp, uv[0] * sp_lp
             self._decorations.append(
                 {
-                    "kind": "text_symbol",
-                    "subtype": "lone_pair",
-                    "x": sx + dx,
-                    "y": sy + dy,
-                    "text": "\u2022\u2022",
-                    "bold": True,
-                    "color": normalize_hex_color(color),
-                    "size": float(size if size is not None else 9.5),
+                    "kind": "symbol",
+                    "symbol_type": "LonePair",
+                    "x": sx + dx_o,
+                    "y": sy + dy_o,
+                    "x2": sx + dx_o + tx_v,
+                    "y2": sy + dy_o + ty_v,
+                    "color": col_hex,
                 }
             )
             return self
 
         if k in ("radical", "dot", "electron"):
-            # Clear native Radical attribute so VectorDoc does not double-draw an extra black dot
             nd["radical"] = 0
-            dx, dy = resolve_offset(1.0, 15.5)
+            dx_o, dy_o, _ = resolve_offset(0.36)
             self._decorations.append(
                 {
-                    "kind": "text_symbol",
-                    "subtype": "radical",
-                    "x": sx + dx,
-                    "y": sy + dy,
-                    "text": "\u2022",
-                    "bold": True,
-                    "color": normalize_hex_color(color),
-                    "size": float(size if size is not None else 18.0),
+                    "kind": "symbol",
+                    "symbol_type": "Electron",
+                    "x": sx + dx_o,
+                    "y": sy + dy_o,
+                    "x2": sx + dx_o + 4.0,
+                    "y2": sy + dy_o + 4.0,
+                    "color": col_hex,
+                }
+            )
+            return self
+
+        if k in ("carbene", "carbene_shaded", "carbene_filled"):
+            # One-word pit-of-success glycosylidene carbene: soft shaded orbital cloud + crisp native LonePair inside
+            uv = _dir_from_pos(self._widest_exterior_dir(nid))
+            orb_len = float(length_bl if length_bl is not None else 0.88) * bl
+            ot_eff = str(orbital_type or ("lobeFilled" if k == "carbene_filled" else "lobeShaded"))
+            self._decorations.append(
+                {
+                    "kind": "orbital",
+                    "orbital_type": ot_eff,
+                    "x": sx,
+                    "y": sy,
+                    "tip_x": sx + uv[0] * orb_len,
+                    "tip_y": sy + uv[1] * orb_len,
+                    "color": col_hex,
+                    "line_width": 1.15,
+                }
+            )
+            lp_dist = 0.56 * orb_len
+            sp_lp = max(4.2, 0.25 * bl)
+            tx_v, ty_v = -uv[1] * sp_lp, uv[0] * sp_lp
+            self._decorations.append(
+                {
+                    "kind": "symbol",
+                    "symbol_type": "LonePair",
+                    "x": sx + uv[0] * lp_dist,
+                    "y": sy + uv[1] * lp_dist,
+                    "x2": sx + uv[0] * lp_dist + tx_v,
+                    "y2": sy + uv[1] * lp_dist + ty_v,
+                    "color": col_hex,
+                }
+            )
+            return self
+
+        _ORB_KIND_MAP = {
+            "orbital": "lobeShaded",
+            "orbital_shaded": "lobeShaded",
+            "lobe_shaded": "lobeShaded",
+            "sp3_shaded": "lobeShaded",
+            "lobe": "lobe",
+            "orbital_empty": "lobe",
+            "empty_orbital": "lobe",
+            "lobe_filled": "lobeFilled",
+            "orbital_filled": "lobeFilled",
+            "p_orbital": "pShaded",
+            "p_shaded": "pShaded",
+            "p": "p",
+            "p_empty": "p",
+            "p_filled": "pFilled",
+        }
+        if k in _ORB_KIND_MAP:
+            uv = _dir_from_pos(self._widest_exterior_dir(nid))
+            orb_len = float(length_bl if length_bl is not None else 0.88) * bl
+            ot_eff = str(orbital_type or _ORB_KIND_MAP[k])
+            self._decorations.append(
+                {
+                    "kind": "orbital",
+                    "orbital_type": ot_eff,
+                    "x": sx,
+                    "y": sy,
+                    "tip_x": sx + uv[0] * orb_len,
+                    "tip_y": sy + uv[1] * orb_len,
+                    "color": col_hex,
+                    "line_width": 1.15,
                 }
             )
             return self
 
         if k in ("circled_plus", "circle_plus", "plus", "cation"):
             nd["charge"] = 0
-            dx, dy = resolve_offset(12.0, -5.5)
+            dx_o, dy_o, _ = resolve_offset(0.48)
+            r_c = float(size if size is not None else max(8.5, 0.36 * bl))
             self._decorations.append(
                 {
-                    "kind": "text_symbol",
-                    "subtype": "circled_plus",
-                    "x": sx + dx,
-                    "y": sy + dy,
-                    "text": "\u2295",
-                    "bold": False,
-                    "color": normalize_hex_color(color),
-                    "size": float(size if size is not None else 13.5),
+                    "kind": "symbol",
+                    "symbol_type": "CirclePlus",
+                    "x": sx + dx_o,
+                    "y": sy + dy_o,
+                    "x2": sx + dx_o + r_c,
+                    "y2": sy + dy_o + r_c,
+                    "color": col_hex,
                 }
             )
             return self
 
         if k in ("circled_minus", "circle_minus", "minus", "anion"):
             nd["charge"] = 0
-            dx, dy = resolve_offset(12.0, -5.5)
+            dx_o, dy_o, _ = resolve_offset(0.48)
+            r_c = float(size if size is not None else max(8.5, 0.36 * bl))
             self._decorations.append(
                 {
-                    "kind": "text_symbol",
-                    "subtype": "circled_minus",
-                    "x": sx + dx,
-                    "y": sy + dy,
-                    "text": "\u2296",
-                    "bold": False,
-                    "color": normalize_hex_color(color),
-                    "size": float(size if size is not None else 13.5),
+                    "kind": "symbol",
+                    "symbol_type": "CircleMinus",
+                    "x": sx + dx_o,
+                    "y": sy + dy_o,
+                    "x2": sx + dx_o + r_c,
+                    "y2": sy + dy_o + r_c,
+                    "color": col_hex,
                 }
             )
             return self
 
         if k in ("highlight", "halo", "soft_highlight"):
-            dx, dy = resolve_offset(0.0, 0.0)
+            dx_o = float(pos[0]) if (isinstance(pos, (tuple, list)) and len(pos) >= 2) else 0.0
+            dy_o = float(pos[1]) if (isinstance(pos, (tuple, list)) and len(pos) >= 2) else 0.0
             self._decorations.append(
                 {
                     "kind": "highlight",
-                    "x": sx + dx,
-                    "y": sy + dy,
-                    "radius": float(radius if radius is not None else 0.48 * self.bond_length),
+                    "x": sx + dx_o,
+                    "y": sy + dy_o,
+                    "radius": float(radius if radius is not None else 0.48 * bl),
                     "color": resolve_highlight_hex(color),
                     "opacity": 0.30,
                 }
             )
             return self
 
-        raise ValueError(f"Unknown decoration kind {kind!r}.")
+        raise ValueError(
+            f"Unknown decoration kind {kind!r}; supported kinds: "
+            "lone_pair, radical, carbene, carbene_shaded, orbital/lobe_shaded/lobe/p_shaded/p, circled_plus, circled_minus, highlight."
+        )
 
     # ------------------------------------------------------------------
     # Rigid & Symmetry Transforms
@@ -2340,6 +2474,18 @@ class Mol:
                 dec["y1"] += dy
                 dec["x2"] += dx
                 dec["y2"] += dy
+            elif dec.get("kind") == "orbital":
+                dec["x"] += dx
+                dec["y"] += dy
+                dec["tip_x"] += dx
+                dec["tip_y"] += dy
+            elif dec.get("kind") == "symbol":
+                dec["x"] += dx
+                dec["y"] += dy
+                if "x2" in dec:
+                    dec["x2"] += dx
+                if "y2" in dec:
+                    dec["y2"] += dy
             else:
                 dec["x"] += dx
                 dec["y"] += dy
@@ -2506,6 +2652,13 @@ class Mol:
                 nx1, nx2 = 2.0 * cx - dec["x1"], 2.0 * cx - dec["x2"]
                 # Swap p1 <-> p2 so inward-facing curved/square bracket flips cleanly across vertical axis
                 dec["x1"], dec["y1"], dec["x2"], dec["y2"] = nx2, dec["y2"], nx1, dec["y1"]
+            elif dec.get("kind") == "orbital":
+                dec["x"] = 2.0 * cx - dec["x"]
+                dec["tip_x"] = 2.0 * cx - dec["tip_x"]
+            elif dec.get("kind") == "symbol":
+                dec["x"] = 2.0 * cx - dec["x"]
+                if "x2" in dec:
+                    dec["x2"] = 2.0 * cx - dec["x2"]
             else:
                 dec["x"] = 2.0 * cx - dec["x"]
                 if dec.get("just") == "Left":
@@ -2536,6 +2689,13 @@ class Mol:
             if dec.get("kind") == "bracket":
                 ny1, ny2 = 2.0 * cy - dec["y1"], 2.0 * cy - dec["y2"]
                 dec["x1"], dec["y1"], dec["x2"], dec["y2"] = dec["x2"], ny2, dec["x1"], ny1
+            elif dec.get("kind") == "orbital":
+                dec["y"] = 2.0 * cy - dec["y"]
+                dec["tip_y"] = 2.0 * cy - dec["tip_y"]
+            elif dec.get("kind") == "symbol":
+                dec["y"] = 2.0 * cy - dec["y"]
+                if "y2" in dec:
+                    dec["y2"] = 2.0 * cy - dec["y2"]
             else:
                 dec["y"] = 2.0 * cy - dec["y"]
         return self
@@ -2559,6 +2719,13 @@ class Mol:
             if dec.get("kind") == "bracket":
                 dec["x1"], dec["y1"] = rot_pt(dec["x1"], dec["y1"])
                 dec["x2"], dec["y2"] = rot_pt(dec["x2"], dec["y2"])
+            elif dec.get("kind") == "orbital":
+                dec["x"], dec["y"] = rot_pt(dec["x"], dec["y"])
+                dec["tip_x"], dec["tip_y"] = rot_pt(dec["tip_x"], dec["tip_y"])
+            elif dec.get("kind") == "symbol":
+                dec["x"], dec["y"] = rot_pt(dec["x"], dec["y"])
+                if "x2" in dec and "y2" in dec:
+                    dec["x2"], dec["y2"] = rot_pt(dec["x2"], dec["y2"])
             else:
                 dec["x"], dec["y"] = rot_pt(dec["x"], dec["y"])
         return self
@@ -2628,6 +2795,23 @@ class Mol:
                 lip_pad = 6.0
                 xs.extend([min(dec["x1"], dec["x2"]) - lip_pad, max(dec["x1"], dec["x2"]) + lip_pad])
                 ys.extend([min(dec["y1"], dec["y2"]) - 2.0, max(dec["y1"], dec["y2"]) + 2.0])
+            elif dec["kind"] == "orbital":
+                ox_o, oy_o = float(dec["x"]), float(dec["y"])
+                tx_o, ty_o = float(dec["tip_x"]), float(dec["tip_y"])
+                l_o = math.hypot(tx_o - ox_o, ty_o - oy_o)
+                bw_o = 0.38 * l_o + 2.0
+                xs.extend([min(ox_o, tx_o) - bw_o, max(ox_o, tx_o) + bw_o])
+                ys.extend([min(oy_o, ty_o) - bw_o, max(oy_o, ty_o) + bw_o])
+                ot_o = str(dec.get("orbital_type", "")).lower()
+                if ot_o in ("p", "pshaded", "pfilled"):
+                    rx_o, ry_o = 2.0 * ox_o - tx_o, 2.0 * oy_o - ty_o
+                    xs.extend([rx_o - bw_o, rx_o + bw_o])
+                    ys.extend([ry_o - bw_o, ry_o + bw_o])
+            elif dec["kind"] == "symbol":
+                sx_s, sy_s = float(dec["x"]), float(dec["y"])
+                pad_s = max(4.5, 0.24 * self.bond_length)
+                xs.extend([sx_s - pad_s, sx_s + pad_s])
+                ys.extend([sy_s - pad_s, sy_s + pad_s])
             else:
                 sz_d = float(dec.get("size", 12.0))
                 just_d = str(dec.get("just", "Center") or "Center")
@@ -2678,6 +2862,33 @@ class Mol:
                             "Center3D": f"{cx:.2f} {cy:.2f} 0",
                             "MajorAxisEnd3D": f"{cx + r:.2f} {cy:.2f} 0",
                             "MinorAxisEnd3D": f"{cx:.2f} {cy + r:.2f} 0",
+                            "color": str(cidx),
+                        },
+                    )
+                )
+            elif dec["kind"] == "orbital":
+                cidx = color_table.register(dec.get("color", "#000000"))
+                ox_o = float(dec["x"]) + dx
+                oy_o = float(dec["y"]) + dy
+                tx_o = float(dec["tip_x"]) + dx
+                ty_o = float(dec["tip_y"]) + dy
+                l_o = math.hypot(tx_o - ox_o, ty_o - oy_o)
+                bw_o = 0.38 * l_o
+                bg_elems.append(
+                    ET.Element(
+                        "graphic",
+                        {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Orbital",
+                            "OrbitalType": str(dec.get("orbital_type", "lobeShaded")),
+                            "Center3D": f"{ox_o:.2f} {oy_o:.2f} 0",
+                            "MajorAxisEnd3D": f"{tx_o:.2f} {ty_o:.2f} 0",
+                            "BoundingBox": (
+                                f"{min(ox_o, tx_o) - bw_o:.2f} {min(oy_o, ty_o) - bw_o:.2f} "
+                                f"{max(ox_o, tx_o) + bw_o:.2f} {max(oy_o, ty_o) + bw_o:.2f}"
+                            ),
+                            "LineWidth": f"{float(dec.get('line_width', 1.15)):.2f}",
                             "color": str(cidx),
                         },
                     )
@@ -2822,6 +3033,25 @@ class Mol:
                             ),
                             "color": str(cidx),
                             "LineWidth": f"{float(dec.get('line_width', 1.30)):.2f}",
+                        },
+                    )
+                )
+            elif dec["kind"] == "symbol":
+                cidx = color_table.register(dec.get("color", "#000000"))
+                sx_s = float(dec["x"]) + dx
+                sy_s = float(dec["y"]) + dy
+                x2_s = float(dec.get("x2", dec["x"] + 4.0)) + dx
+                y2_s = float(dec.get("y2", dec["y"] + 4.0)) + dy
+                fg_elems.append(
+                    ET.Element(
+                        "graphic",
+                        {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Symbol",
+                            "SymbolType": str(dec.get("symbol_type", "Electron")),
+                            "BoundingBox": f"{sx_s:.2f} {sy_s:.2f} {x2_s:.2f} {y2_s:.2f}",
+                            "color": str(cidx),
                         },
                     )
                 )

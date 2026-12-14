@@ -286,9 +286,14 @@ def render_svg_text(vdoc: VectorDoc) -> str:
                     )
 
         elif isinstance(item, VOrbital):
-            dx, dy = item.tip_x - item.cx, item.tip_y - item.cy
-            L = math.hypot(dx, dy)
-            if L > 1e-4:
+            lobe_tips = [(item.tip_x, item.tip_y)]
+            if item.double_lobe:
+                lobe_tips.append((2.0 * item.cx - item.tip_x, 2.0 * item.cy - item.tip_y))
+            for idx_lb, (ltx_i, lty_i) in enumerate(lobe_tips):
+                dx, dy = ltx_i - item.cx, lty_i - item.cy
+                L = math.hypot(dx, dy)
+                if L <= 1e-4:
+                    continue
                 ux, uy = dx / L, dy / L
                 nx, ny = -uy, ux
                 bw = L * item.lobe_width
@@ -298,12 +303,31 @@ def render_svg_text(vdoc: VectorDoc) -> str:
                 c4x, c4y = item.cx + ux * (L * 0.65) - nx * bw, item.cy + uy * (L * 0.65) - ny * bw
                 d_str = (
                     f"M {item.cx:.2f} {item.cy:.2f} "
-                    f"C {c1x:.2f} {c1y:.2f} {c2x:.2f} {c2y:.2f} {item.tip_x:.2f} {item.tip_y:.2f} "
+                    f"C {c1x:.2f} {c1y:.2f} {c2x:.2f} {c2y:.2f} {ltx_i:.2f} {lty_i:.2f} "
                     f"C {c3x:.2f} {c3y:.2f} {c4x:.2f} {c4y:.2f} {item.cx:.2f} {item.cy:.2f} Z"
                 )
-                fill_o = escape(item.fill) if item.fill else "#FFFFFF"
-                op_a = ' fill-opacity="0.22"' if item.fill else ""
-                parts.append(f'<path d="{d_str}" fill="{fill_o}"{op_a} stroke="{escape(item.stroke)}" stroke-width="{item.stroke_width:.2f}"/>')
+                base_op = float(item.fill_opacity) * (0.45 if (item.double_lobe and idx_lb == 1) else 1.0)
+                if item.fill and item.shaded:
+                    gid = f"orb_grad_{len(parts)}_{idx_lb}"
+                    parts.append(
+                        f'<defs><radialGradient id="{gid}" cx="50%" cy="50%" r="62%" fx="38%" fy="38%">'
+                        f'<stop offset="0%" stop-color="#FFFFFF" stop-opacity="{base_op * 0.55:.2f}"/>'
+                        f'<stop offset="58%" stop-color="{escape(item.fill)}" stop-opacity="{base_op * 0.85:.2f}"/>'
+                        f'<stop offset="100%" stop-color="{escape(item.fill)}" stop-opacity="{min(0.65, base_op * 1.25):.2f}"/>'
+                        f"</radialGradient></defs>"
+                    )
+                    parts.append(
+                        f'<path d="{d_str}" fill="url(#{gid})" stroke="{escape(item.stroke)}" stroke-width="{item.stroke_width:.2f}"/>'
+                    )
+                elif item.fill:
+                    parts.append(
+                        f'<path d="{d_str}" fill="{escape(item.fill)}" fill-opacity="{base_op:.2f}" '
+                        f'stroke="{escape(item.stroke)}" stroke-width="{item.stroke_width:.2f}"/>'
+                    )
+                else:
+                    parts.append(
+                        f'<path d="{d_str}" fill="none" stroke="{escape(item.stroke)}" stroke-width="{item.stroke_width:.2f}"/>'
+                    )
 
         elif isinstance(item, VDot):
             parts.append(f'<circle cx="{item.cx:.2f}" cy="{item.cy:.2f}" r="{item.r:.2f}" fill="{escape(item.fill)}"/>')

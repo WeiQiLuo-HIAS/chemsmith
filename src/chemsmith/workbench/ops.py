@@ -472,6 +472,8 @@ def run_workbench_ops(
                 color=str(step.get("color", "black")),
                 size=float(step["size"]) if step.get("size") is not None else None,
                 radius=float(step["radius"]) if step.get("radius") is not None else None,
+                length_bl=float(step["length_bl"]) if step.get("length_bl") is not None else None,
+                orbital_type=step.get("orbital_type"),
             )
 
         elif op == "flip_h":

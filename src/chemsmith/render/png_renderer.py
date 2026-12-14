@@ -479,32 +479,70 @@ def render_png(
         elif isinstance(item, VOrbital):
             cx, cy = px(item.cx), py(item.cy)
             tx_o, ty_o = px(item.tip_x), py(item.tip_y)
-            dx, dy = tx_o - cx, ty_o - cy
-            L = math.hypot(dx, dy)
-            if L > 1e-4:
-                ux, uy = dx / L, dy / L
-                nx, ny = -uy, ux
-                bw = L * item.lobe_width
-                p0 = (cx, cy)
-                p1 = (cx + ux * (L * 0.65) + nx * bw, cy + uy * (L * 0.65) + ny * bw)
-                p2 = (cx + ux * (L * 1.05) + nx * (bw * 0.55), cy + uy * (L * 1.05) + ny * (bw * 0.55))
-                p3 = (tx_o, ty_o)
-                p4 = (cx + ux * (L * 1.05) - nx * (bw * 0.55), cy + uy * (L * 1.05) - ny * (bw * 0.55))
-                p5 = (cx + ux * (L * 0.65) - nx * bw, cy + uy * (L * 0.65) - ny * bw)
 
-                def _cubic(a, b, c, d, t):
-                    mt = 1.0 - t
-                    return (
-                        mt**3 * a[0] + 3 * mt**2 * t * b[0] + 3 * mt * t**2 * c[0] + t**3 * d[0],
-                        mt**3 * a[1] + 3 * mt**2 * t * b[1] + 3 * mt * t**2 * c[1] + t**3 * d[1],
-                    )
+            def _cubic(a, b, c, d, t):
+                mt = 1.0 - t
+                return (
+                    mt**3 * a[0] + 3 * mt**2 * t * b[0] + 3 * mt * t**2 * c[0] + t**3 * d[0],
+                    mt**3 * a[1] + 3 * mt**2 * t * b[1] + 3 * mt * t**2 * c[1] + t**3 * d[1],
+                )
 
-                pts_orb = [_cubic(p0, p1, p2, p3, k / 16.0) for k in range(17)] + [_cubic(p3, p4, p5, p0, k / 16.0) for k in range(1, 17)]
+            def _lobe_poly(lx0: float, ly0: float, ltx: float, lty: float, scale_f: float = 1.0, center_shift: float = 0.0) -> List[Tuple[float, float]]:
+                dx_l, dy_l = ltx - lx0, lty - ly0
+                L_l = math.hypot(dx_l, dy_l)
+                if L_l <= 1e-4:
+                    return []
+                ux_l, uy_l = dx_l / L_l, dy_l / L_l
+                nx_l, ny_l = -uy_l, ux_l
+                ox_l = lx0 + ux_l * (L_l * center_shift)
+                oy_l = ly0 + uy_l * (L_l * center_shift)
+                Ls = L_l * scale_f
+                bw_l = Ls * item.lobe_width
+                p0 = (ox_l, oy_l)
+                p1 = (ox_l + ux_l * (Ls * 0.65) + nx_l * bw_l, oy_l + uy_l * (Ls * 0.65) + ny_l * bw_l)
+                p2 = (ox_l + ux_l * (Ls * 1.05) + nx_l * (bw_l * 0.55), oy_l + uy_l * (Ls * 1.05) + ny_l * (bw_l * 0.55))
+                p3 = (ox_l + ux_l * Ls, oy_l + uy_l * Ls)
+                p4 = (ox_l + ux_l * (Ls * 1.05) - nx_l * (bw_l * 0.55), oy_l + uy_l * (Ls * 1.05) - ny_l * (bw_l * 0.55))
+                p5 = (ox_l + ux_l * (Ls * 0.65) - nx_l * bw_l, oy_l + uy_l * (Ls * 0.65) - ny_l * bw_l)
+                return [_cubic(p0, p1, p2, p3, k / 16.0) for k in range(17)] + [_cubic(p3, p4, p5, p0, k / 16.0) for k in range(1, 17)]
+
+            lobe_tips = [(tx_o, ty_o)]
+            if item.double_lobe:
+                lobe_tips.append((2.0 * cx - tx_o, 2.0 * cy - ty_o))
+
+            for idx_lb, (ltx_i, lty_i) in enumerate(lobe_tips):
+                pts_outer = _lobe_poly(cx, cy, ltx_i, lty_i)
+                if not pts_outer:
+                    continue
                 if item.fill:
-                    draw.polygon(pts_orb, fill=_hex_to_rgba(item.fill, 56))
-                else:
-                    draw.polygon(pts_orb, fill=(255, 255, 255, 230))
-                draw.line(pts_orb + [pts_orb[0]], fill=_hex_to_rgba(item.stroke, 255), width=max(1, int(round(item.stroke_width * s))))
+                    r_f, g_f, b_f, _ = _hex_to_rgba(item.fill, 255)
+                    # On double-lobe p orbitals, shade the primary lobe and keep the opposite phase lighter/crisp
+                    base_op = float(item.fill_opacity) * (0.45 if (item.double_lobe and idx_lb == 1) else 1.0)
+                    if item.shaded:
+                        # Soft ChemDraw-style shaded orbital cloud: translucent outer rim fading smoothly to pale highlight
+                        n_sh = 12
+                        for k_sh in range(n_sh):
+                            t_sh = k_sh / float(n_sh - 1)
+                            sc_sh = 1.0 - 0.72 * (t_sh ** 0.9)
+                            sh_off = 0.56 * (1.0 - sc_sh)
+                            pts_sh = _lobe_poly(cx, cy, ltx_i, lty_i, scale_f=sc_sh, center_shift=sh_off)
+                            if not pts_sh:
+                                continue
+                            # Blend color smoothly toward white at lobe highlight while keeping low soft alpha
+                            wb = 0.25 + 0.70 * (t_sh ** 1.1)
+                            rc = int(round(r_f + (255 - r_f) * wb))
+                            gc = int(round(g_f + (255 - g_f) * wb))
+                            bc = int(round(b_f + (255 - b_f) * wb))
+                            al = max(12, min(140, int(round(255.0 * base_op * (1.0 - 0.45 * t_sh)))))
+                            draw.polygon(pts_sh, fill=(rc, gc, bc, al))
+                    else:
+                        al_f = max(24, min(200, int(round(255.0 * base_op))))
+                        draw.polygon(pts_outer, fill=(r_f, g_f, b_f, al_f))
+                draw.line(
+                    pts_outer + [pts_outer[0]],
+                    fill=_hex_to_rgba(item.stroke, 255),
+                    width=max(1, int(round(item.stroke_width * s))),
+                )
 
         elif isinstance(item, VDot):
             cx, cy = px(item.cx), py(item.cy)
