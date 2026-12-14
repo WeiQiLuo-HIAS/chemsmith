@@ -132,7 +132,7 @@ class TestV035Rules(unittest.TestCase):
         self.assertAlmostEqual(lobes_4h3["C4"]["down"][0][0], 165.0, places=1)
         self.assertTrue(112.0 <= lobes_4h3["C2"]["down"][0][0] <= 118.0, f"C2 eq-DOWN expected 112..118 deg, got {lobes_4h3['C2']['down'][0][0]}")
         self.assertAlmostEqual(lobes_4h3["C5"]["up"][0][0], -118.0, places=1)
-        self.assertAlmostEqual(lobes_4h3["C2"]["up"][0][0], -94.0, places=1)
+        self.assertAlmostEqual(lobes_4h3["C2"]["up"][0][0], -90.0, places=1)
 
         # Verify 6-ring 4H3 + 3H4 restore flush C2->C1 WedgeEnd, while 5-ring E3 + 3E + [3.3.0] keep plain C2->C1, and all pass G1+G2+vf
         oxo_cases = [

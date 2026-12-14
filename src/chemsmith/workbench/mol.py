@@ -2294,7 +2294,9 @@ class Mol:
 
         for nid in self._nodes:
             node_id_map[nid] = alloc_id()
-        for idx_b, bd in enumerate(self._bonds):
+        # Emit bonds in ascending original Z order so CrossingBonds preserve exact front/rear layering!
+        ordered_bonds = sorted(enumerate(self._bonds), key=lambda pair: (int(pair[1].get("z", 1) or 1), pair[0]))
+        for idx_b, bd in ordered_bonds:
             old_bid = bd.get("id") or f"b_{idx_b}"
             bond_id_map[old_bid] = alloc_id()
 
@@ -2378,7 +2380,9 @@ class Mol:
                 )
                 spans_to_s_elements(t_el, spans, color_table, default_size=sz)
 
-        for idx_b, bd in enumerate(self._bonds):
+        # Emit bonds in ascending original Z order so CrossingBonds preserve exact front/rear layering!
+        ordered_bonds = sorted(enumerate(self._bonds), key=lambda pair: (int(pair[1].get("z", 1) or 1), pair[0]))
+        for idx_b, bd in ordered_bonds:
             if bd["b"] not in node_id_map or bd["e"] not in node_id_map:
                 continue
             old_bid = bd.get("id") or f"b_{idx_b}"

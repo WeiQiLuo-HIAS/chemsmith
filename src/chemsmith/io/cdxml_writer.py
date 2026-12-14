@@ -640,8 +640,10 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                     lines.append("    </n>")
                 else:
                     nt_attr = f' NodeType="{nt_val}"' if nt_val not in ("", "Element") else ""
+                    lj_val = str(nd.get("label_justification") or "").strip().capitalize()
+                    lj_attr = f' LabelJustification="{lj_val}"' if lj_val in ("Left", "Right", "Center") else ""
                     lines.append(
-                        f'    <n id="{nid}" p="{px} {py}" Z="{nz}"{nt_attr}{el_attr}{chg_attr}{rad_attr}{iso_attr}{nh_attr}{col_attr}{ldisp_attr}/>'
+                        f'    <n id="{nid}" p="{px} {py}" Z="{nz}"{nt_attr}{el_attr}{chg_attr}{rad_attr}{iso_attr}{nh_attr}{col_attr}{ldisp_attr}{lj_attr}/>'
                     )
 
         # Write bonds

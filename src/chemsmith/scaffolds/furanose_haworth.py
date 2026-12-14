@@ -516,6 +516,7 @@ class FuranoseHaworthPlugin:
                 for nb in _c1_nbs_pre
             )
         )
+        label_just_hints: Dict[str, str] = {}
 
         for role in ("C1", "C2", "C3", "C4"):
             cid = amap[role]
@@ -571,10 +572,11 @@ class FuranoseHaworthPlugin:
                     elif role == "C2":
                         if vis_up:
                             if _is_3e_trans_2u_3d:
-                                ang_2u = math.radians(-88.0 if is_left else -92.0)
+                                uv_n = (0.0, -1.0)
+                                label_just_hints[nb] = "Left" if is_left else "Right"
                             else:
                                 ang_2u = math.radians(-28.0 if is_left else -152.0)
-                            uv_n = (math.cos(ang_2u), math.sin(ang_2u))
+                                uv_n = (math.cos(ang_2u), math.sin(ang_2u))
                         else:
                             uv_n = (0.0, 1.0)
                     else:  # role == "C4"
@@ -628,25 +630,21 @@ class FuranoseHaworthPlugin:
                         else:
                             uv_n = (0.0, -1.0)
                     elif role in ("C2", "C3") and (not has_cis_down_23_h) and vis_up is False:
+                        # Strictly vertical (+90.0 deg, dx == 0.0): control BnO/HO (Right) vs OBn/OH (Left)
+                        # purely via explicit semantic LabelJustification — NEVER tilt chemical bonds!
+                        uv_n = (0.0, +1.0)
                         if role == "C2" and _c1_has_vis_down:
                             # When C1 also carries a DOWN substituent (e.g. Remdesivir C1-OH / C1-CN),
-                            # subtle 2.5-deg inward lean on C2-DOWN selects Right-justified BnO/HO cleanly LEFT
-                            # into the open bay under C3-C2 (zero collision with C1-DOWN, preserving o2_x - o3_x > c2_x - c3_x).
-                            x_in = +1.0 if is_left else -1.0
-                            tilt_rad = math.radians(2.5)
-                            uv_n = (x_in * math.sin(tilt_rad), math.cos(tilt_rad))
+                            # face C2-DOWN cleanly LEFT into the open bay under C3-C2 (away from C1-DOWN).
+                            label_just_hints[nb] = "Left" if is_left else "Right"
                         else:
-                            # Subtle 4-deg outward splay on downward C2/C3 keeps left-vertex C3-BnO left-facing
-                            # and right-vertex C2-OBn right-facing with crisp spacing under the C3-C2 bold edge,
-                            # without pushing upward C3-OH (e.g. D-Manf) into the C4-C5 sidechain!
-                            x_out = -1.0 if cx < 0.0 else +1.0
-                            tilt_rad = math.radians(4.0)
-                            uv_n = (x_out * math.sin(tilt_rad), math.cos(tilt_rad))
+                            # Left front-edge vertex (C3 in standard view) faces LEFT (Right-justified BnO/HO);
+                            # right front-edge vertex (C2 in standard view) faces RIGHT (Left-justified OBn/OH).
+                            label_just_hints[nb] = "Right" if cx < 0.0 else "Left"
                     elif role == "C3" and vis_up is True and (not is_dbl) and not spiro_pair:
-                        # Subtle 1.5-deg outward lean selects Right-justified BnO/BzO cleanly away from O4
-                        # while staying visually vertical and clearing the -122 deg C4-C5 elbow arm.
-                        ang_c3_u = math.radians(-88.5 if is_left else -91.5)
-                        uv_n = (math.cos(ang_c3_u), math.sin(ang_c3_u))
+                        # Strictly vertical (-90.0 deg, dx == 0.0) with outward semantic label justification away from O4.
+                        uv_n = (0.0, -1.0)
+                        label_just_hints[nb] = "Left" if is_left else "Right"
                     else:
                         uv_n = (0.0, -1.0 if vis_up else +1.0)
                 cross_key = None
@@ -863,7 +861,12 @@ class FuranoseHaworthPlugin:
             extra_crossing_pairs=extra_crossings,
             z_overrides=z_overrides,
             internal_atom_ids=internal_ids,
-            meta={"view": view, "plugin": "furanose", "protected_tail_ids": protected_tail_ids},
+            meta={
+                "view": view,
+                "plugin": "furanose",
+                "protected_tail_ids": protected_tail_ids,
+                "label_just_hints": label_just_hints,
+            },
         )
 
     def _layout_flat_pentagon(

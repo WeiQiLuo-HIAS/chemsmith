@@ -241,7 +241,7 @@ def derive_chair_exo_priors(
                     eq_deg = 180.0
                 elif role == "C2":
                     eq_deg = sgn_xf * 115.0
-                    ax_deg = sgn_xf * -94.0
+                    ax_deg = sgn_xf * -90.0
             else:
                 # Exact 60-deg-sidewall 3H4 oxocarbenium half-chair mirror (L-series):
                 # C4 eq UP (-165 deg), C5 eq DOWN (180 deg), C2 eq UP (-15 deg), C3 eq DOWN (+115 deg).
@@ -253,7 +253,7 @@ def derive_chair_exo_priors(
                     eq_deg = sgn_xf * -15.0
                 elif role == "C3":
                     eq_deg = sgn_xf * 115.0
-                    ax_deg = sgn_xf * -94.0
+                    ax_deg = sgn_xf * -90.0
             if min(_adiff_deg(eq_deg, ext1), _adiff_deg(eq_deg, ext2)) < 14.0:
                 eq_deg = 180.0 if min(_adiff_deg(180.0, ext1), _adiff_deg(180.0, ext2)) >= 14.0 else (sgn_xf * -165.0)
         elif glycal and not is_yflip:
@@ -348,7 +348,7 @@ def _specialized_oxo_lobes(
     if oxo_kind == "4E":
         return {
             "C1": {"up": ((sgn * -15.0,), 1.00, False), "down": ((sgn * 90.0,), 1.00, True)},
-            "C2": {"up": ((sgn * -94.0,), 1.65, True), "down": ((sgn * 115.0, sgn * 118.0, sgn * 112.0), 1.00, False)},
+            "C2": {"up": ((sgn * -90.0,), 1.65, True), "down": ((sgn * 115.0, sgn * 118.0, sgn * 112.0), 1.00, False)},
             "C3": {"up": ((sgn * -158.0,), 1.00, False), "down": ((sgn * 90.0,), 1.00, True)},
             "C4": {"up": ((sgn * -90.0,), 1.00, True), "down": ((sgn * 165.0,), 1.00, False)},
             "C5": {"up": ((sgn * -118.0, sgn * -75.0), 1.00, False), "down": ((sgn * 90.0,), 1.27, True)},

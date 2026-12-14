@@ -3568,6 +3568,7 @@ def _assemble_core(
     z_overrides: Dict[Tuple[str, str], int] = {}
     extra_display_h: Dict[str, Dict[str, Any]] = {}
     locked_oxo_meta: Dict[str, Tuple[str, str, float]] = {}
+    scaffold_label_just_hints: Dict[str, str] = {}
     energy_report: Optional[Dict[str, Any]] = None
     bond_pairs_all = [(b.a, b.b) for b in ir.bonds if b.a in kept_ids and b.b in kept_ids]
     adj_kept = {aid: [n for n in adj.get(aid, []) if n in kept_ids] for aid in kept_ids}
@@ -3998,6 +3999,8 @@ def _assemble_core(
                 str(locked.meta.get("view", "default")),
                 float(base_opts.get("rotate_deg", 0.0)),
             )
+        if isinstance((locked.meta or {}).get("label_just_hints"), dict):
+            scaffold_label_just_hints.update(locked.meta["label_just_hints"])
         adj_kept = adj_win
         bond_pairs_all = bp_win
         energy_report = {"total": rep.total, "terms": rep.terms, "hotspots": rep.hotspots}
@@ -4019,6 +4022,7 @@ def _assemble_core(
             diagnostics=diagnostics,
             extra_display_h=extra_display_h,
             locked_oxo_meta=locked_oxo_meta,
+            scaffold_label_just_hints=scaffold_label_just_hints,
             pose_seed=_active_seed,
         )
         energy_report = {"total": rep.total, "terms": rep.terms, "hotspots": rep.hotspots}
@@ -4483,6 +4487,11 @@ def _assemble_core(
         )
         stereo_swap_parity ^= s_tf
         dp_swap_parity ^= d_tf
+        if transform_norm in ("rotate_180_h", "mirror_h", "flip_h", "hflip") and scaffold_label_just_hints:
+            scaffold_label_just_hints = {
+                k_h: ("Right" if v_h == "Left" else ("Left" if v_h == "Right" else v_h))
+                for k_h, v_h in scaffold_label_just_hints.items()
+            }
         # Keep oxocarbenium circled-charge offset synced if a discrete rotation was applied
         m_rot_oxo = re.fullmatch(r"rotate_(-?\d+(?:\.\d+)?)", transform_norm)
         if m_rot_oxo and locked_oxo_meta:
@@ -4734,6 +4743,46 @@ def _assemble_core(
                 "radius": rad_c,
                 "color_idx": int(nd_o5.get("color_idx", base_mol_col)),
             })
+
+    # Apply explicit semantic label justification hints from scaffold templates (e.g. strictly vertical
+    # Haworth C3-BnO/HO facing left and C2-OBn/OH facing right with zero bond tilt) BEFORE collision relief.
+    if not has_explicit_coords and scaffold_label_just_hints:
+        from ..core.rich_text import flip_left_chem_label
+        dy_sh = 0.39 * label_size
+        for target_nid, just_req in scaffold_label_just_hints.items():
+            if target_nid not in nodes_out:
+                continue
+            nd_sh = nodes_out[target_nid]
+            j_norm = str(just_req).strip().capitalize()
+            if j_norm not in ("Left", "Right"):
+                continue
+            nx_sh, ny_sh = float(nd_sh["x"]), float(nd_sh["y"])
+            if nd_sh.get("node_type") == "Fragment" and isinstance(nd_sh.get("fragment_data"), dict):
+                fd_sh = nd_sh["fragment_data"]
+                if fd_sh.get("text_layout", {}).get("preserve_ltr"):
+                    continue
+                lbl_sh = str(fd_sh.get("label") or "")
+                if j_norm == "Right":
+                    fd_sh["text_layout"] = {
+                        "justification": "Right",
+                        "x": nx_sh + 0.39 * label_size,
+                        "y": ny_sh + dy_sh,
+                        "reversed_visual": True,
+                        "preserve_ltr": False,
+                    }
+                else:
+                    fac_sh = 0.33 if (lbl_sh and lbl_sh[0] in ("S", "N", "F", "I", "l")) else 0.39
+                    fd_sh["text_layout"] = {
+                        "justification": "Left",
+                        "x": nx_sh - fac_sh * label_size,
+                        "y": ny_sh + dy_sh,
+                        "reversed_visual": False,
+                        "preserve_ltr": False,
+                    }
+            else:
+                nd_sh["label_justification"] = j_norm
+                if j_norm == "Right" and nd_sh.get("custom_text"):
+                    nd_sh["custom_text"] = flip_left_chem_label(str(nd_sh["custom_text"]))
 
     # General post-folding collision relief: flip near-vertical flippable superatom labels
     # (e.g. OBn <-> BnO on acyclic polyols or crowded Haworth sites) when flipping eliminates a label/bond clash.
@@ -5759,6 +5808,7 @@ def _assemble_multi_scaffolds(
     diagnostics: List[Dict[str, Any]],
     extra_display_h: Optional[Dict[str, Dict[str, Any]]] = None,
     locked_oxo_meta: Optional[Dict[str, Tuple[str, str, float]]] = None,
+    scaffold_label_just_hints: Optional[Dict[str, str]] = None,
     pose_seed: Optional[Any] = None,
 ):
     """Unified 5-term energy two-wing glycosidic assembly + discrete branched x_flip + global relaxation."""
@@ -7246,6 +7296,11 @@ def _assemble_multi_scaffolds(
         extra_display_h.update(win_h_map)
     if locked_oxo_meta is not None and win_oxo_meta:
         locked_oxo_meta.update(win_oxo_meta)
+    if scaffold_label_just_hints is not None:
+        for lk_b in base_locked:
+            lj_b = (lk_b.meta or {}).get("label_just_hints")
+            if isinstance(lj_b, dict):
+                scaffold_label_just_hints.update(lj_b)
 
     if not chosen_ok:
         diagnostics.append({

@@ -747,7 +747,13 @@ def _heteroatom_display(
     y = float(nd["y"])
     ty = y + 0.35 * label_size
 
-    h_on_left = _heteroatom_h_on_left(x, y, nbr_xs, nbr_pts=nbr_pts)
+    explicit_lj = str(nd.get("label_just") or "").strip().lower()
+    if explicit_lj == "right":
+        h_on_left = True
+    elif explicit_lj == "left":
+        h_on_left = False
+    else:
+        h_on_left = _heteroatom_h_on_left(x, y, nbr_xs, nbr_pts=nbr_pts)
 
     runs: List[VTextRun] = []
 
@@ -3031,7 +3037,8 @@ def _render_cdxml_page_into(
                 if "roundedge" in rt and crad <= 0:
                     crad = 600.0
                 r_pt = min(0.48 * min(abs(x1 - x0), abs(y1 - y0)), crad / 75.0) if crad > 0 else 0.0
-                z_rect = (62.0 if (fill_s and "roundedge" in rt) else 2.0) + z_el * 1e-4
+                is_white_pill = fill_s and ("roundedge" in rt) and col_c.strip().upper() in ("#FFFFFF", "#FFF")
+                z_rect = (62.0 if is_white_pill else 2.0) + z_el * 1e-4
                 items.append(
                     VRect(
                         sx(min(x0, x1)), sy(min(y0, y1)), sx(max(x0, x1)), sy(max(y0, y1)),

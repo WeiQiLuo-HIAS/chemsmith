@@ -4,6 +4,17 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-15
+
+### Fixed
+- **Strict `±90.0°` Vertical Haworth Furanose & Pyranose Axial Bonds via Semantic Label Justification (`scaffolds/furanose_haworth.py`, `scaffolds/pyranose_chair.py`, `layout/mol_assembler.py`, `io/cdxml_writer.py`, `canvas/vector_doc.py`)**:
+  - Removed all artificial `1.5°–4.0°` bond tilts previously used on Haworth furanose `C2`/`C3` vertical bonds (`94°`/`86°`, `92.5°`, `-91.5°`/`-88.5°`, `3E` `-92°`/`-88°`) and pyranosyl oxocarbenium `4H3`/`3H4`/`4E` axial shafts (`-94.0°`), locking all vertical/axial shafts to exact `±90.000°` (`dx == 0.0`).
+  - Controlled left/right substituent text orientation (`BnO`/`HO` on `C3` facing left; `OBn`/`OH` on `C2` facing right, or left away from `C1-DOWN` on Remdesivir) cleanly through explicit semantic `label_just_hints` (`LabelJustification`) across superatom `Fragment`s and plain heteroatom `Element`s in both CDXML export and SVG/PNG rendering.
+- **Preserved `CrossingBonds` Front/Rear Z-Order in Workbench `Mol` Export (`workbench/mol.py`)**:
+  - Emitted `<b Z="..."/>` elements sorted by original bond `z` in `Mol.to_xml_elements()` so crossed bonds (such as `4H3` oxocarbenium `C2-OBn` crossing rear `O5-C5`) always retain exact front/rear layering in Workbench canvases.
+- **Tinted `RoundEdge` Background Cards Stay Behind Arrows (`canvas/vector_doc.py`)**:
+  - Restricted elevated `z = 62.0` layering on `RoundEdge Filled` rectangles strictly to pure white (`#FFFFFF`) arc-masking pills; tinted rounded background cards (e.g. `#E0E7EF`) now render at `z = 2.0` cleanly behind arrows (`z = 50.0`) and molecules.
+
 ## [0.5.3] - 2026-12-15
 
 ### Added
