@@ -41,8 +41,12 @@ def _default_pack_roots(
             for seg in env_dir.split(os.pathsep):
                 if seg.strip():
                     roots.append(Path(seg.strip()).expanduser())
-        home_packs = Path.home() / ".chemsmith" / "packs"
-        roots.append(home_packs)
+        env_home = os.environ.get("CHEMSMITH_HOME", "").strip()
+        if env_home:
+            roots.append(Path(env_home).expanduser() / "packs")
+        else:
+            home_packs = Path.home() / ".chemsmith" / "packs"
+            roots.append(home_packs)
     if extra_dirs:
         roots.extend(Path(p).expanduser() for p in extra_dirs)
     return roots

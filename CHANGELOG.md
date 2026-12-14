@@ -4,6 +4,27 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+### Added
+- **Reversible Live Canvas Document (`.csmith.json`) & In-Place Live Editing (`workbench/canvas.py`, `workbench/mol.py`, `workbench/ops.py`)**:
+  - Added lossless `Canvas.to_doc()` / `Canvas.from_doc()` / `Canvas.save_doc()` / `Canvas.load_doc()` and `Mol.to_doc()` / `Mol.from_doc()` (`schema_version: "0.5.1"`), preserving stable semantic object IDs, `semantic_role` tags (`reactant`, `product`, `failed_product`, `intermediate`, `reaction_arrow`, `footnote`, `citation`, `title`, `subtitle`, `section_header`), tags, groups, presets, frames, rich spans, folded superatom inner fragments, and exact coordinates for bit-for-bit identical `.cdxml` round-trips.
+  - Added optional `emit_doc=True` sidecar export to `Canvas.save(...)`, `run_workbench_ops(...)`, CLI `chemsmith workbench --emit-doc`, and MCP `draw_workbench`, plus `load_doc` reloading and in-place canvas edit methods/ops (`recolor`, `dim`, `set_text`, `set_style`, `set_role`, `remove`, and `ItemHandle.mol`).
+  - Added chemical motif introspection on `Mol` (`dominant_color`, `is_dimmed`, `has_explicit_terminal_me`, `detect_motifs` detecting `diacetonide_furanose`, `acetonide`, `exo_glycal`, `pyranose`, `furanose`, `oxocarbenium`, `aromatic`).
+- **Semantic Edit Diff & Rationale-Annotated Corpus Journal (`workbench/journal.py`, CLI `chemsmith feedback`)**:
+  - Added `diff_docs(before_doc, after_doc)` emitting clean semantic deltas (`dim`, `recolor`, `show_terminal_me`, `set_style`, `set_text`, `move`, `resize_arrow`, `set_role`, `flip_h`/`flip_v`/`rotate`, `set_frame`, `add`, `remove`) enriched with proximity-computed `nearby_labels`, detected chemical `motifs`, and `is_long_text` context.
+  - Added `record_edit_feedback(...)`, `load_journal(...)`, and opt-in `export_anonymized_corpus(...)` appending structured 4-tuple records (`context`, `delta`, `rationale: {categories, note}`, `scope: "this_figure_only" | "local_lab_preference" | "universal_chemistry_rule"`) to strictly local `~/.chemsmith/corpus/edit_journal.jsonl` (or `$CHEMSMITH_HOME/corpus/`) with optional aligned `(intent, before_doc, events, after_doc)` trajectory archiving.
+- **Local Learned Preference Pack & Cold-Start Feedback Loop (`workbench/prefs.py`, `workbench/paths.py`, CLI `chemsmith prefs`, MCP `chem_catalog` & `draw_workbench`)**:
+  - Added `promote_preferences_from_journal(...)`, `pin_preference_rule(...)`, `load_preferences(...)`, `apply_preferences_to_canvas(...)`, and `format_preference_brief(...)`, distilling recurring or pinned `local_lab_preference` / `universal_chemistry_rule` rationales (while strictly excluding `this_figure_only` edits) into `~/.chemsmith/packs/learned/preferences.json`.
+  - Cold-start `Canvas` / `run_workbench_ops` / `draw_workbench` sessions automatically apply matching deterministic local rules (such as dimming `failed_product` molecules to `#808080`, labeling explicit `Me`/`=CH2` on acetonide furanoses, and applying lab slide font sizes) without clobbering explicit user overrides (opt-out via `use_local_prefs=False`), while `Canvas.from_doc()` defaults `use_local_prefs=False` to preserve saved documents identically.
+  - Added CLI subcommands `chemsmith feedback` and `chemsmith prefs (list | brief | promote | journal | export)`, added `section="preferences"` to MCP `chem_catalog`, and added `load_doc`, `emit_doc`, `use_local_prefs`, and `feedback` hooks to MCP `draw_workbench` while preserving the converged 7-tool MCP surface.
+  - Persisted architectural specification in `docs/DESIGN_V051_HUMAN_IN_THE_LOOP.md`.
+
+### Fixed
+- **Vertical Arrow Label Clearance & Default Footnote Left-Alignment (`workbench/canvas.py`)**:
+  - Offset vertical reaction arrow `above`/`below` labels cleanly to the right/left sides of vertical shafts instead of colliding directly across the arrow line.
+  - Defaulted `Canvas.text(..., at=(x, y), semantic_role="footnote" | "citation" | "long_note" | "section_header")` to `just="Left"` when `just` is omitted, preventing long left-margin notes from extending past `x = 0` and shifting locked 16:9 slides rightward.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added

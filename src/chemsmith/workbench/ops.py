@@ -78,6 +78,9 @@ def run_workbench_ops(
     emit_cdx: Optional[bool] = None,
     emit_png: Optional[bool] = None,
     emit_svg: Optional[bool] = None,
+    emit_doc: Optional[bool] = None,
+    load_doc: Optional[Union[str, Path, Dict[str, Any]]] = None,
+    use_local_prefs: Optional[bool] = None,
     width_px: Optional[int] = None,
     margin_pt: Optional[float] = None,
     margin_px: Optional[int] = None,
@@ -87,11 +90,17 @@ def run_workbench_ops(
     white_frame: Optional[bool] = None,
     center_in_frame: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Execute a flat list of Workbench JSON ops (Mol + Canvas) and export CDXML/CDX/PNG/SVG."""
+    """Execute a flat list of Workbench JSON ops (Mol + Canvas) and export CDXML/CDX/PNG/SVG/.csmith.json."""
     if not isinstance(spec, dict):
         raise ValueError("Workbench spec must be a dict with an 'ops' list.")
     ops = spec.get("ops")
-    if not isinstance(ops, list) or not ops:
+    eff_load_doc = load_doc if load_doc is not None else spec.get("load_doc")
+    if ops is None:
+        if eff_load_doc is not None:
+            ops = []
+        else:
+            raise ValueError("Workbench spec must provide a non-empty 'ops' list.")
+    if not isinstance(ops, list) or (not ops and eff_load_doc is None):
         raise ValueError("Workbench spec must provide a non-empty 'ops' list.")
 
     cv_opts = spec.get("canvas") if isinstance(spec.get("canvas"), dict) else {}
@@ -111,66 +120,97 @@ def run_workbench_ops(
     eff_fh_raw = _pick(frame_height_pt, "frame_height_pt", "canvas_frame_height_pt")
     eff_wf_raw = _pick(white_frame, "white_frame")
     eff_cf_raw = _pick(center_in_frame, "center_in_frame")
+    eff_prefs_raw = _pick(use_local_prefs, "use_local_prefs")
 
     eff_fw = float(eff_fw_raw) if eff_fw_raw is not None else None
     eff_fh = float(eff_fh_raw) if eff_fh_raw is not None else None
     eff_wf = bool(eff_wf_raw) if eff_wf_raw is not None else None
     eff_cf = bool(eff_cf_raw) if eff_cf_raw is not None else None
 
-    slide_sec = cv_opts.get("section_title")
-    slide_title = cv_opts.get("title")
-    slide_sub = cv_opts.get("subtitle")
-    if (
-        eff_preset.strip().lower().replace("-", "_") in ("slide_16_9", "slide", "ppt", "ppt_16_9", "16_9")
-        and any(v is not None and str(v).strip() for v in (slide_sec, slide_title, slide_sub))
-    ):
-        cv = Canvas.for_slide(
-            str(slide_sec or ""),
-            title=str(slide_title or ""),
-            subtitle=str(slide_sub or ""),
-            accent_color=str(cv_opts.get("accent_color", "#004080")),
-            subtitle_color=str(cv_opts.get("subtitle_color", "#094AB4")),
-        )
-        if cv_opts.get("bond_length") is not None:
-            cv.bond_length = float(cv_opts["bond_length"])
-        if cv_opts.get("label_size") is not None:
-            cv.label_size = float(cv_opts["label_size"])
-        if cv_opts.get("caption_size") is not None:
-            cv.caption_size = float(cv_opts["caption_size"])
-        if cv_opts.get("line_width") is not None:
-            cv.line_width = float(cv_opts["line_width"])
-        if cv_opts.get("bold_width") is not None:
-            cv.bold_width = float(cv_opts["bold_width"])
+    if eff_load_doc is not None:
+        eff_use_prefs = bool(eff_prefs_raw) if eff_prefs_raw is not None else False
+        cv = Canvas.from_doc(eff_load_doc, use_local_prefs=eff_use_prefs)
+        if preset is not None:
+            cv.preset = eff_preset
         if eff_fw is not None:
             cv.frame_width_pt = eff_fw
+            cv._explicit_frame_width = True
         if eff_fh is not None:
             cv.frame_height_pt = eff_fh
+            cv._explicit_frame_height = True
         if eff_wf is not None:
             cv.white_frame = eff_wf
+            cv._explicit_white_frame = True
         if eff_cf is not None:
             cv.center_in_frame = eff_cf
+            cv._explicit_center_in_frame = True
     else:
-        cv = Canvas(
-            preset=eff_preset,
-            bond_length=float(cv_opts.get("bond_length", 25.2)),
-            label_size=float(cv_opts["label_size"]) if cv_opts.get("label_size") is not None else None,
-            caption_size=float(cv_opts["caption_size"]) if cv_opts.get("caption_size") is not None else None,
-            line_width=float(cv_opts.get("line_width", 1.59)),
-            bold_width=float(cv_opts.get("bold_width", 3.66)),
-            frame_width_pt=eff_fw,
-            frame_height_pt=eff_fh,
-            white_frame=eff_wf,
-            center_in_frame=eff_cf,
-        )
+        eff_use_prefs = True if eff_prefs_raw is None else bool(eff_prefs_raw)
+        slide_sec = cv_opts.get("section_title")
+        slide_title = cv_opts.get("title")
+        slide_sub = cv_opts.get("subtitle")
+        if (
+            eff_preset.strip().lower().replace("-", "_") in ("slide_16_9", "slide", "ppt", "ppt_16_9", "16_9")
+            and any(v is not None and str(v).strip() for v in (slide_sec, slide_title, slide_sub))
+        ):
+            cv = Canvas.for_slide(
+                str(slide_sec or ""),
+                title=str(slide_title or ""),
+                subtitle=str(slide_sub or ""),
+                accent_color=str(cv_opts.get("accent_color", "#004080")),
+                subtitle_color=str(cv_opts.get("subtitle_color", "#094AB4")),
+                doc_id=spec.get("doc_id") or cv_opts.get("doc_id"),
+                use_local_prefs=eff_use_prefs,
+            )
+            if cv_opts.get("bond_length") is not None:
+                cv.bond_length = float(cv_opts["bond_length"])
+            if cv_opts.get("label_size") is not None:
+                cv.label_size = float(cv_opts["label_size"])
+            if cv_opts.get("caption_size") is not None:
+                cv.caption_size = float(cv_opts["caption_size"])
+            if cv_opts.get("line_width") is not None:
+                cv.line_width = float(cv_opts["line_width"])
+            if cv_opts.get("bold_width") is not None:
+                cv.bold_width = float(cv_opts["bold_width"])
+            if eff_fw is not None:
+                cv.frame_width_pt = eff_fw
+                cv._explicit_frame_width = True
+            if eff_fh is not None:
+                cv.frame_height_pt = eff_fh
+                cv._explicit_frame_height = True
+            if eff_wf is not None:
+                cv.white_frame = eff_wf
+                cv._explicit_white_frame = True
+            if eff_cf is not None:
+                cv.center_in_frame = eff_cf
+                cv._explicit_center_in_frame = True
+        else:
+            cv = Canvas(
+                preset=eff_preset,
+                bond_length=float(cv_opts.get("bond_length", 25.2)),
+                label_size=float(cv_opts["label_size"]) if cv_opts.get("label_size") is not None else None,
+                caption_size=float(cv_opts["caption_size"]) if cv_opts.get("caption_size") is not None else None,
+                line_width=float(cv_opts.get("line_width", 1.59)),
+                bold_width=float(cv_opts.get("bold_width", 3.66)),
+                frame_width_pt=eff_fw,
+                frame_height_pt=eff_fh,
+                white_frame=eff_wf,
+                center_in_frame=eff_cf,
+                doc_id=spec.get("doc_id") or cv_opts.get("doc_id"),
+                use_local_prefs=eff_use_prefs,
+            )
 
     mols: Dict[str, Mol] = {}
-    handles: Dict[str, HandleLike] = dict(cv._named)
+    handles: Dict[str, HandleLike] = dict(cv._by_id)
+    handles.update(cv._named)
 
     def get_mol(key: Any) -> Mol:
         k = str(key)
-        if k not in mols:
-            raise KeyError(f"Unknown Mol name {k!r}; known mols: {sorted(mols.keys())}")
-        return mols[k]
+        if k in mols:
+            return mols[k]
+        if k in handles and isinstance(handles[k], ItemHandle):
+            return handles[k].mol
+        raise KeyError(f"Unknown Mol name {k!r}; known mols: {sorted(mols.keys())}")
 
     for idx, step in enumerate(ops):
         if not isinstance(step, dict) or not step.get("op"):
@@ -258,22 +298,33 @@ def run_workbench_ops(
             )
 
         elif op == "recolor":
-            m = get_mol(step["mol"])
-            m.recolor(str(step["color"]), sites=step.get("sites"))
+            if step.get("target") is not None and str(step["target"]) in handles:
+                cv.recolor(_resolve_handle(step["target"], handles), str(step["color"]), sites=step.get("sites"))
+            elif step.get("mol") is not None and str(step["mol"]) in mols:
+                get_mol(step["mol"]).recolor(str(step["color"]), sites=step.get("sites"))
+            else:
+                tgt = step.get("target") or step.get("mol")
+                cv.recolor(_resolve_handle(tgt, handles), str(step["color"]), sites=step.get("sites"))
 
         elif op == "dim":
-            m = get_mol(step["mol"])
-            m.dim(str(step.get("color", "#808080")))
+            col = str(step.get("color", "#808080"))
+            if step.get("target") is not None and str(step["target"]) in handles:
+                cv.dim(_resolve_handle(step["target"], handles), col)
+            elif step.get("mol") is not None and str(step["mol"]) in mols:
+                get_mol(step["mol"]).dim(col)
+            else:
+                tgt = step.get("target") or step.get("mol")
+                cv.dim(_resolve_handle(tgt, handles), col)
 
         elif op == "show_terminal_me":
-            m = get_mol(step["mol"])
+            m = get_mol(step.get("mol") or step.get("target"))
             m.show_terminal_me(
                 include_alkene_ch2=bool(step.get("include_alkene_ch2", False)),
                 label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
             )
 
         elif op == "decorate":
-            m = get_mol(step["mol"])
+            m = get_mol(step.get("mol") or step.get("target"))
             pos_v = step.get("pos", "auto")
             if isinstance(pos_v, list) and len(pos_v) == 2:
                 pos_v = (float(pos_v[0]), float(pos_v[1]))
@@ -287,13 +338,13 @@ def run_workbench_ops(
             )
 
         elif op == "flip_h":
-            get_mol(step["mol"]).flip_h(preserve_stereo=bool(step.get("preserve_stereo", True)))
+            get_mol(step.get("mol") or step.get("target")).flip_h(preserve_stereo=bool(step.get("preserve_stereo", True)))
 
         elif op == "flip_v":
-            get_mol(step["mol"]).flip_v(preserve_stereo=bool(step.get("preserve_stereo", True)))
+            get_mol(step.get("mol") or step.get("target")).flip_v(preserve_stereo=bool(step.get("preserve_stereo", True)))
 
         elif op == "rotate":
-            get_mol(step["mol"]).rotate(float(step.get("deg", 0.0)))
+            get_mol(step.get("mol") or step.get("target")).rotate(float(step.get("deg", 0.0)))
 
         elif op == "place":
             m = get_mol(step["mol"])
@@ -313,7 +364,10 @@ def run_workbench_ops(
                 align_right=_resolve_handle_or_float(step.get("align_right"), handles, attr="right"),
                 align_cx=_resolve_handle_or_float(step.get("align_cx"), handles, attr="cx"),
                 gap=float(step.get("gap", 24.0)),
+                semantic_role=step.get("semantic_role") or step.get("role"),
+                tags=step.get("tags"),
             )
+            handles[h.id] = h
             if alias:
                 handles[str(alias)] = h
 
@@ -323,6 +377,45 @@ def run_workbench_ops(
                 dx=float(step.get("dx", 0.0)),
                 dy=float(step.get("dy", 0.0)),
             )
+
+        elif op == "set_text":
+            cv.set_text(
+                _resolve_handle(step["target"], handles),
+                content=step.get("content") if "content" in step else step.get("text"),
+                above=step.get("above"),
+                below=step.get("below"),
+                size=float(step["size"]) if step.get("size") is not None else None,
+                bold=bool(step["bold"]) if step.get("bold") is not None else None,
+                italic=bool(step["italic"]) if step.get("italic") is not None else None,
+                color=step.get("color"),
+                just=step.get("just"),
+            )
+
+        elif op == "set_style":
+            cv.set_style(
+                _resolve_handle(step["target"], handles),
+                size=float(step["size"]) if step.get("size") is not None else None,
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                color=step.get("color"),
+                line_width=float(step["line_width"]) if step.get("line_width") is not None else None,
+                bold=bool(step["bold"]) if step.get("bold") is not None else None,
+                italic=bool(step["italic"]) if step.get("italic") is not None else None,
+                just=step.get("just"),
+                semantic_role=step.get("semantic_role") if "semantic_role" in step else step.get("role"),
+                tags=step.get("tags"),
+            )
+
+        elif op == "set_role":
+            cv.set_role(
+                _resolve_handle(step["target"], handles),
+                step.get("semantic_role") if "semantic_role" in step else step.get("role"),
+                tags=step.get("tags"),
+            )
+
+        elif op == "remove":
+            removed = cv.remove(_resolve_handle(step["target"], handles))
+            for rid in removed:
+                handles.pop(rid, None)
 
         elif op == "align":
             tgts = [_resolve_handle(t, handles) for t in (step.get("targets") or step.get("items") or [])]
@@ -358,7 +451,10 @@ def run_workbench_ops(
                 color=str(step.get("color", "black")),
                 line_width=float(step.get("line_width", 1.4)),
                 name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "bracket",
+                tags=step.get("tags"),
             )
+            handles[h.id] = h
             if alias:
                 handles[str(alias)] = h
 
@@ -384,7 +480,10 @@ def run_workbench_ops(
                 line_gap=float(step["line_gap"]) if step.get("line_gap") is not None else None,
                 parallel_sep=float(step.get("parallel_sep", 13.5)),
                 name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "reaction_arrow",
+                tags=step.get("tags"),
             )
+            handles[h.id] = h
             if alias:
                 handles[str(alias)] = h
 
@@ -409,7 +508,12 @@ def run_workbench_ops(
                 gap=float(step.get("gap", 18.0)),
                 label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
                 parallel_sep=float(step.get("parallel_sep", 13.5)),
+                semantic_role=step.get("semantic_role") or step.get("role"),
+                tags=step.get("tags"),
+                arrow_name=step.get("arrow_name"),
+                arrow_role=step.get("arrow_role") or "reaction_arrow",
             )
+            handles[h.id] = h
             if alias:
                 handles[str(alias)] = h
 
@@ -424,7 +528,10 @@ def run_workbench_ops(
                 line_width=float(step.get("line_width", 1.35)),
                 head_size=int(step.get("head_size", 800)),
                 name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "curved_arrow",
+                tags=step.get("tags"),
             )
+            handles[h.id] = h
             if alias:
                 handles[str(alias)] = h
 
@@ -458,7 +565,10 @@ def run_workbench_ops(
                 dx=float(step.get("dx", 0.0)),
                 dy=float(step.get("dy", 0.0)),
                 name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role"),
+                tags=step.get("tags"),
             )
+            handles[h.id] = h
             if alias:
                 handles[str(alias)] = h
 
@@ -483,7 +593,10 @@ def run_workbench_ops(
                 line_width=float(step.get("line_width", 0.9)),
                 dashed=bool(step.get("dashed", False)),
                 name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "divider",
+                tags=step.get("tags"),
             )
+            handles[h.id] = h
             if alias:
                 handles[str(alias)] = h
 
@@ -499,6 +612,7 @@ def run_workbench_ops(
         emit_cdx=bool(spec.get("emit_cdx", True)) if emit_cdx is None else bool(emit_cdx),
         emit_png=bool(spec.get("emit_png", True)) if emit_png is None else bool(emit_png),
         emit_svg=bool(spec.get("emit_svg", False)) if emit_svg is None else bool(emit_svg),
+        emit_doc=bool(spec.get("emit_doc", False)) if emit_doc is None else bool(emit_doc),
         width_px=int(width_px if width_px is not None else spec.get("width_px", 2400)),
         margin_pt=float(margin_pt if margin_pt is not None else spec.get("margin_pt", 24.0)),
         margin_px=int(margin_px if margin_px is not None else spec.get("margin_px", 42)),

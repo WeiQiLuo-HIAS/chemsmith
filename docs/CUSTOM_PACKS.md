@@ -347,3 +347,31 @@ print(res["cdxml"], res["cdx"], res["png"])
 - **Multiple roots:** Separate multiple pack directories with `:` (Linux/macOS) or `;` (Windows). Later directories override earlier ones when style names or abbreviation labels collide.
 - **Encoding hygiene:** Always save all `*.json` pack files as **UTF-8 without BOM** (especially on Windows) so symbols such as `°C`, `α`, `β`, `→`, and `Δ` load cleanly across macOS, Linux, and Windows.
 - **Quick sanity check:** Run `chemsmith packs` after adding or editing any pack to confirm your pack name appears in `loaded_packs`, your custom presets appear in `styles`, and `abbreviation_count` increases as expected.
+
+---
+
+## 7. Learned Local Preferences & Rationale-Annotated Feedback (`v0.5.1`)
+
+ChemSmith can also learn your research group's drawing habits automatically from real micro-adjustments without touching core source files:
+
+1. **Save reversible project documents (`.csmith.json`)** alongside `.cdxml`/`.cdx`/`.png` using `cv.save(..., emit_doc=True)`, `chemsmith workbench --emit-doc`, or MCP `draw_workbench(..., emit_doc=True)`.
+2. **Reload and tweak semantically** via `Canvas.load_doc("draft.csmith.json")` or `chemsmith workbench --load-doc draft.csmith.json`.
+3. **Record semantic diffs + human rationales** into `~/.chemsmith/corpus/edit_journal.jsonl` (strictly local and private; override root via `$CHEMSMITH_HOME`):
+   ```bash
+   chemsmith feedback \
+     --before draft.csmith.json \
+     --after final.csmith.json \
+     --category visual_hierarchy \
+     --category group_house_style \
+     --note "Dim failed (N.D.) target structures in #808080 on 16:9 slides." \
+     --scope local_lab_preference \
+     --pin
+   ```
+4. **Inspect or brief active preferences** stored at `~/.chemsmith/packs/learned/preferences.json`:
+   ```bash
+   chemsmith prefs list
+   chemsmith prefs brief --preset slide_16_9
+   chemsmith prefs promote --min-count 2
+   ```
+
+Every cold-start `Canvas` / `draw_workbench` session automatically applies enabled rules from `preferences.json` (opt out anytime via `use_local_prefs=False` or `--no-local-prefs`), while `chem_catalog(section="preferences")` and `chemsmith prefs brief` give any AI agent your lab's distilled human rationales before drawing. See [`DESIGN_V051_HUMAN_IN_THE_LOOP.md`](DESIGN_V051_HUMAN_IN_THE_LOOP.md) for the full schema.

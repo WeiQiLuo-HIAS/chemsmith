@@ -231,6 +231,7 @@ class Mol:
         role_ids: Optional[Dict[str, str]] = None,
         stamp_recipe: Optional[Dict[str, Any]] = None,
         edit_log: Optional[List[Tuple[str, Tuple[Any, ...], Dict[str, Any]]]] = None,
+        transform_history: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self._nodes: Dict[str, Dict[str, Any]] = nodes
         self._bonds: List[Dict[str, Any]] = bonds
@@ -242,6 +243,7 @@ class Mol:
         self._role_ids: Dict[str, str] = dict(role_ids or {})
         self._stamp_recipe: Optional[Dict[str, Any]] = copy.deepcopy(stamp_recipe) if stamp_recipe else None
         self._edit_log: List[Tuple[str, Tuple[Any, ...], Dict[str, Any]]] = list(edit_log or [])
+        self._transform_history: List[Dict[str, Any]] = [copy.deepcopy(t) for t in (transform_history or [])]
         self._replaying: bool = False
         if not self._role_ids:
             rinfo = self._detect_sugar_ring()
@@ -602,6 +604,7 @@ class Mol:
                 (mname, tuple(a.clone() if isinstance(a, Mol) else copy.deepcopy(a) for a in args), copy.deepcopy(kw))
                 for mname, args, kw in self._edit_log
             ],
+            transform_history=self._transform_history,
         )
         out._next_id_num = self._next_id_num
         return out
@@ -1590,9 +1593,7 @@ class Mol:
         )
         return self
 
-    def recolor(self, color: str, *, sites: Optional[Sequence[str]] = None) -> "Mol":
-        """Recolor entire molecule or selected sites & their incident bonds."""
-        self._record_edit("recolor", (color,), {"sites": list(sites) if sites is not None else None})
+    def _apply_recolor(self, color: str, *, sites: Optional[Sequence[str]] = None) -> "Mol":
         col_hex = normalize_hex_color(color)
         if sites is None:
             for nd in self._nodes.values():
@@ -1617,9 +1618,16 @@ class Mol:
                 bd["color"] = col_hex
         return self
 
+    def recolor(self, color: str, *, sites: Optional[Sequence[str]] = None) -> "Mol":
+        """Recolor entire molecule or selected sites & their incident bonds."""
+        self._record_edit("recolor", (color,), {"sites": list(sites) if sites is not None else None})
+        return self._apply_recolor(color, sites=sites)
+
     def dim(self, color: str = "#808080") -> "Mol":
         """Fluent shorthand for dimming failed / N.D. target molecules."""
-        return self.recolor(color)
+        col_hex = normalize_hex_color(color)
+        self._record_edit("dim", (col_hex,), {})
+        return self._apply_recolor(col_hex, sites=None)
 
     def show_terminal_me(
         self,
@@ -1881,6 +1889,7 @@ class Mol:
 
     def flip_h(self, *, preserve_stereo: bool = True) -> "Mol":
         """True 3D horizontal flip (`transform="rotate_180_h"`, solid front bold) with 2D chirality-preserving fallback."""
+        self._transform_history.append({"op": "flip_h", "preserve_stereo": bool(preserve_stereo)})
         if preserve_stereo and self._try_3d_restamp_flip("h"):
             return self
         cx = self.ring_cx
@@ -1909,6 +1918,7 @@ class Mol:
 
     def flip_v(self, *, preserve_stereo: bool = True) -> "Mol":
         """True 3D vertical flip (`transform="rotate_180_v"`, solid front bold) with 2D chirality-preserving fallback."""
+        self._transform_history.append({"op": "flip_v", "preserve_stereo": bool(preserve_stereo)})
         if preserve_stereo and self._try_3d_restamp_flip("v"):
             return self
         cy = self.ring_cy
@@ -1930,6 +1940,7 @@ class Mol:
 
     def rotate(self, deg: float) -> "Mol":
         """Rotate molecule clockwise by `deg` degrees (screen y-down) around its center."""
+        self._transform_history.append({"op": "rotate", "deg": float(deg)})
         cx, cy = self.ring_cx, self.ring_cy
         rad = math.radians(float(deg))
         c, s = math.cos(rad), math.sin(rad)
@@ -2203,6 +2214,314 @@ class Mol:
                 fg_elems.append(t_el)
 
         return bg_elems, frag, fg_elems
+
+    # ------------------------------------------------------------------
+    # Semantic Introspection & Lossless Document Serialization (.csmith.json)
+    # ------------------------------------------------------------------
+
+    def dominant_color(self) -> str:
+        """Return the most common normalized hex color across atoms and bonds."""
+        counts: Dict[str, int] = {}
+        for nd in self._nodes.values():
+            c = normalize_hex_color(str(nd.get("color", "#000000")))
+            counts[c] = counts.get(c, 0) + 1
+        for bd in self._bonds:
+            c = normalize_hex_color(str(bd.get("color", "#000000")))
+            counts[c] = counts.get(c, 0) + 1
+        if not counts:
+            return "#000000"
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+
+    def is_dimmed(self) -> bool:
+        """Return True when the molecule's dominant color is neutral medium/light gray."""
+        col = self.dominant_color()
+        if len(col) == 7 and col.startswith("#"):
+            r = int(col[1:3], 16)
+            g = int(col[3:5], 16)
+            b = int(col[5:7], 16)
+            if max(r, g, b) - min(r, g, b) <= 12 and 80 <= r <= 205:
+                return True
+        return False
+
+    def has_explicit_terminal_me(self) -> bool:
+        """Return True if explicit 'Me' or 'CH2' terminal labels are present or show_terminal_me was applied."""
+        for mname, _, _ in self._edit_log:
+            if mname == "show_terminal_me":
+                return True
+        for nd in self._nodes.values():
+            ptxt = _plain_text_of_spans(nd.get("label_spans"))
+            if ptxt in ("Me", "CH2"):
+                return True
+        return False
+
+    def detect_motifs(self) -> List[str]:
+        """Detect universal chemical scaffold/motif tags from SMILES provenance and live graph."""
+        motifs: List[str] = []
+
+        def add_tag(tag: str) -> None:
+            if tag not in motifs:
+                motifs.append(tag)
+
+        rec = self._stamp_recipe or {}
+        tpl_raw = str(rec.get("template") or rec.get("smiles_or_template") or "").strip().lower()
+        if tpl_raw in ("exo_glycal", "exoglycal"):
+            add_tag("exo_glycal")
+        if tpl_raw in ("oxo_4h3", "4h3", "oxo", "oxocarbenium", "oxo_chair_4c1", "oxo_4c1", "chair_oxo"):
+            add_tag("oxocarbenium")
+
+        rinfo = self._detect_sugar_ring()
+        if rinfo is not None:
+            ring_sz = len(rinfo.get("ring_set") or ())
+            if ring_sz == 6:
+                add_tag("pyranose")
+            elif ring_sz == 5:
+                add_tag("furanose")
+            if self._role_ids.get("O5") in self._nodes:
+                o_nd = self._nodes[self._role_ids["O5"]]
+                if int(o_nd.get("charge", 0) or 0) > 0:
+                    add_tag("oxocarbenium")
+
+        raw_smi = rec.get("smiles")
+        if not raw_smi and rec.get("smiles_or_template"):
+            cand = _resolve_template(str(rec["smiles_or_template"]))
+            raw_smi = cand["smiles"] if cand is not None else str(rec["smiles_or_template"])
+        if raw_smi:
+            try:
+                rmol = Chem.MolFromSmiles(str(raw_smi))
+                if rmol is not None:
+                    acetonide_q = Chem.MolFromSmarts("[#6;R1]1(-[CH3])(-[CH3])[#8;R1][#6;R][#6;R][#8;R1]1")
+                    furanose_q = Chem.MolFromSmarts("[#8;R]1[#6;R][#6;R][#6;R][#6;R]1")
+                    pyranose_q = Chem.MolFromSmarts("[#8;R]1[#6;R][#6;R][#6;R][#6;R][#6;R]1")
+                    exo_glycal_q = Chem.MolFromSmarts("[#8;R]-[#6;R](=[CH2])")
+                    oxo_q = Chem.MolFromSmarts("[#8+;R]=[#6;R]")
+                    n_acet = len(rmol.GetSubstructMatches(acetonide_q)) if acetonide_q else 0
+                    has_fur = bool(furanose_q and rmol.HasSubstructMatch(furanose_q))
+                    has_pyr = bool(pyranose_q and rmol.HasSubstructMatch(pyranose_q))
+                    if has_fur:
+                        add_tag("furanose")
+                    if has_pyr:
+                        add_tag("pyranose")
+                    if n_acet >= 1:
+                        add_tag("acetonide")
+                    if n_acet >= 2 and has_fur:
+                        add_tag("diacetonide_furanose")
+                    if exo_glycal_q and rmol.HasSubstructMatch(exo_glycal_q):
+                        add_tag("exo_glycal")
+                    if oxo_q and rmol.HasSubstructMatch(oxo_q):
+                        add_tag("oxocarbenium")
+                    if any(a.GetIsAromatic() for a in rmol.GetAtoms()):
+                        add_tag("aromatic")
+            except Exception:
+                pass
+
+        # Live graph check for exocyclic C=C adjacent to ring oxygen (e.g. post-attach exo-glycal)
+        adj = self._adj_map()
+        for bd in self._bonds:
+            if str(bd.get("order", "1")) in ("2", "2.0"):
+                u, v = bd["b"], bd["e"]
+                nu, nv = self._nodes.get(u), self._nodes.get(v)
+                if not nu or not nv:
+                    continue
+                for c_id, term_id in ((u, v), (v, u)):
+                    if len(adj.get(term_id, [])) == 1 and any(
+                        self._nodes.get(nb, {}).get("element") == 8 for nb, _ in adj.get(c_id, [])
+                    ):
+                        add_tag("exo_glycal")
+                        break
+
+        return motifs
+
+    @staticmethod
+    def _encode_json_val(val: Any) -> Any:
+        if isinstance(val, Mol):
+            return {"__mol_doc__": val.to_doc()}
+        if isinstance(val, tuple):
+            return {"__tuple__": [Mol._encode_json_val(x) for x in val]}
+        if isinstance(val, list):
+            return [Mol._encode_json_val(x) for x in val]
+        if isinstance(val, dict):
+            return {str(k): Mol._encode_json_val(v) for k, v in val.items()}
+        if isinstance(val, (str, int, float, bool)) or val is None:
+            return val
+        return str(val)
+
+    @staticmethod
+    def _decode_json_val(val: Any) -> Any:
+        if isinstance(val, dict):
+            if "__mol_doc__" in val and len(val) == 1:
+                return Mol.from_doc(val["__mol_doc__"])
+            if "__tuple__" in val and len(val) == 1:
+                return tuple(Mol._decode_json_val(x) for x in val["__tuple__"])
+            return {k: Mol._decode_json_val(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [Mol._decode_json_val(x) for x in val]
+        return val
+
+    def _serialize_edit_entry(
+        self,
+        mname: str,
+        args: Tuple[Any, ...],
+        kw: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        return {
+            "op": str(mname),
+            "args": [self._encode_json_val(a) for a in args],
+            "kwargs": {str(k): self._encode_json_val(v) for k, v in kw.items()},
+        }
+
+    def to_doc(self) -> Dict[str, Any]:
+        """Serialize live Mol losslessly into a JSON-compatible semantic + exact-graph dict."""
+        nodes_out: Dict[str, Dict[str, Any]] = {}
+        for nid, nd in self._nodes.items():
+            spans = nd.get("label_spans")
+            inn = nd.get("inner_fragment")
+            off = nd.get("label_offset")
+            nodes_out[str(nid)] = {
+                "id": str(nd.get("id", nid)),
+                "x": float(nd["x"]),
+                "y": float(nd["y"]),
+                "element": int(nd.get("element", 6)),
+                "charge": int(nd.get("charge", 0) or 0),
+                "radical": int(nd.get("radical", 0) or 0),
+                "isotope": int(nd.get("isotope", 0) or 0),
+                "num_h": int(nd["num_h"]) if nd.get("num_h") is not None else None,
+                "node_type": str(nd.get("node_type", "Element")),
+                "color": normalize_hex_color(str(nd.get("color", "#000000"))),
+                "label_just": str(nd.get("label_just", "")),
+                "label_display": str(nd.get("label_display", "")),
+                "label_spans": [sp.to_dict() for sp in spans] if spans is not None else None,
+                "label_size": float(nd.get("label_size", self.label_size)),
+                "label_offset": [float(off[0]), float(off[1])] if off is not None else None,
+                "inner_fragment_xml": ET.tostring(inn, encoding="unicode") if inn is not None else None,
+                "is_markush": bool(nd.get("is_markush", False)),
+            }
+
+        bonds_out: List[Dict[str, Any]] = []
+        for bd in self._bonds:
+            bonds_out.append(
+                {
+                    "id": str(bd.get("id", "")),
+                    "b": str(bd["b"]),
+                    "e": str(bd["e"]),
+                    "order": str(bd.get("order", "1")),
+                    "display": str(bd.get("display", "")),
+                    "double_position": str(bd.get("double_position", "")),
+                    "color": normalize_hex_color(str(bd.get("color", "#000000"))),
+                    "z": int(bd.get("z", 1)),
+                    "crossing_bonds": [str(c) for c in (bd.get("crossing_bonds") or [])],
+                    "is_markush": bool(bd.get("is_markush", False)),
+                }
+            )
+
+        decs_out = [copy.deepcopy(d) for d in self._decorations]
+
+        return {
+            "source": self._encode_json_val(self._stamp_recipe) if self._stamp_recipe else None,
+            "role_map": dict(self._role_ids),
+            "edit_log": [self._serialize_edit_entry(m, a, kw) for m, a, kw in self._edit_log],
+            "transforms": [copy.deepcopy(t) for t in self._transform_history],
+            "metrics": {
+                "bond_length": float(self.bond_length),
+                "label_size": float(self.label_size),
+                "style_pack": str(self.style_pack),
+                "next_id_num": int(self._next_id_num),
+            },
+            "summary": {
+                "dominant_color": self.dominant_color(),
+                "is_dimmed": self.is_dimmed(),
+                "has_explicit_terminal_me": self.has_explicit_terminal_me(),
+                "motifs": self.detect_motifs(),
+            },
+            "graph": {
+                "nodes": nodes_out,
+                "bonds": bonds_out,
+                "decorations": decs_out,
+            },
+        }
+
+    @classmethod
+    def from_doc(cls, doc: Dict[str, Any]) -> "Mol":
+        """Rehydrate an exact live editable Mol from a serialized Mol doc dict."""
+        if not isinstance(doc, dict):
+            raise ValueError("Mol.from_doc expects a dict.")
+        graph = doc.get("graph") or {}
+        raw_nodes = graph.get("nodes") or {}
+        nodes: Dict[str, Dict[str, Any]] = {}
+        for nid, nd in raw_nodes.items():
+            raw_spans = nd.get("label_spans")
+            spans = [RichSpan.from_dict(sp) for sp in raw_spans] if raw_spans is not None else None
+            off = nd.get("label_offset")
+            lbl_off = (float(off[0]), float(off[1])) if (isinstance(off, (list, tuple)) and len(off) == 2) else None
+            inn_xml = nd.get("inner_fragment_xml")
+            inn_el = ET.fromstring(inn_xml) if inn_xml else None
+            nodes[str(nid)] = {
+                "id": str(nd.get("id", nid)),
+                "x": float(nd["x"]),
+                "y": float(nd["y"]),
+                "element": int(nd.get("element", 6)),
+                "charge": int(nd.get("charge", 0) or 0),
+                "radical": int(nd.get("radical", 0) or 0),
+                "isotope": int(nd.get("isotope", 0) or 0),
+                "num_h": int(nd["num_h"]) if nd.get("num_h") is not None else None,
+                "node_type": str(nd.get("node_type", "Element")),
+                "color": normalize_hex_color(str(nd.get("color", "#000000"))),
+                "label_just": str(nd.get("label_just", "")),
+                "label_display": str(nd.get("label_display", "")),
+                "label_spans": spans,
+                "label_size": float(nd.get("label_size", 14.0)),
+                "label_offset": lbl_off,
+                "inner_fragment": inn_el,
+                "is_markush": bool(nd.get("is_markush", False)),
+            }
+
+        bonds: List[Dict[str, Any]] = []
+        for bd in graph.get("bonds") or []:
+            bonds.append(
+                {
+                    "id": str(bd.get("id", "")),
+                    "b": str(bd["b"]),
+                    "e": str(bd["e"]),
+                    "order": str(bd.get("order", "1")),
+                    "display": str(bd.get("display", "")),
+                    "double_position": str(bd.get("double_position", "")),
+                    "color": normalize_hex_color(str(bd.get("color", "#000000"))),
+                    "z": int(bd.get("z", 1)),
+                    "crossing_bonds": [str(c) for c in (bd.get("crossing_bonds") or [])],
+                    "is_markush": bool(bd.get("is_markush", False)),
+                }
+            )
+
+        decs = [copy.deepcopy(d) for d in (graph.get("decorations") or [])]
+        metrics = doc.get("metrics") or {}
+        stamp_recipe = cls._decode_json_val(doc.get("source")) if doc.get("source") is not None else None
+        edit_log: List[Tuple[str, Tuple[Any, ...], Dict[str, Any]]] = []
+        for entry in doc.get("edit_log") or []:
+            if isinstance(entry, dict) and entry.get("op"):
+                raw_args = entry.get("args") or []
+                raw_kw = entry.get("kwargs") or {}
+                edit_log.append(
+                    (
+                        str(entry["op"]),
+                        tuple(cls._decode_json_val(a) for a in raw_args),
+                        {str(k): cls._decode_json_val(v) for k, v in raw_kw.items()},
+                    )
+                )
+
+        out = cls(
+            nodes=nodes,
+            bonds=bonds,
+            decorations=decs,
+            bond_length=float(metrics.get("bond_length", _DEFAULT_BL)),
+            label_size=float(metrics.get("label_size", 14.0)),
+            style_pack=str(metrics.get("style_pack", "thesis_minimal")),
+            role_ids={str(k): str(v) for k, v in (doc.get("role_map") or {}).items()},
+            stamp_recipe=stamp_recipe if isinstance(stamp_recipe, dict) else None,
+            edit_log=edit_log,
+            transform_history=[copy.deepcopy(t) for t in (doc.get("transforms") or [])],
+        )
+        if metrics.get("next_id_num") is not None:
+            out._next_id_num = int(metrics["next_id_num"])
+        return out
 
 
 __all__ = ["Mol"]

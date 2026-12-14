@@ -1,4 +1,4 @@
-"""Unified ChemSmith CLI (`chemsmith render | draw | workbench | verify | preview | normalize | stoich | packs | mcp`)."""
+"""Unified ChemSmith CLI (`chemsmith render | draw | workbench | feedback | prefs | verify | preview | normalize | stoich | packs | mcp`)."""
 
 from __future__ import annotations
 
@@ -78,6 +78,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_wb.add_argument("--no-cdx", action="store_true", help="Disable binary .cdx output")
     p_wb.add_argument("--no-png", action="store_true", help="Disable .png preview output")
     p_wb.add_argument("--svg", action="store_true", help="Also emit .svg preview output")
+    p_wb.add_argument("--emit-doc", action="store_true", help="Also emit reversible .csmith.json project document")
+    p_wb.add_argument("--load-doc", dest="load_doc", default=None, help="Reload existing .csmith.json and apply ops on top")
+    p_wb.add_argument("--no-local-prefs", action="store_true", help="Disable automatic ~/.chemsmith/packs/learned/preferences.json rules")
     p_wb.add_argument(
         "--frame-width-pt",
         type=float,
@@ -92,6 +95,53 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Canvas preset (paper | thesis_a4 | slide_16_9)",
     )
     p_wb.add_argument("--width", type=int, default=None, help="Target PNG width in pixels")
+
+    p_fb = sub.add_parser(
+        "feedback",
+        help="Diff two .csmith.json drafts and record rationale-annotated human feedback into the local edit corpus",
+    )
+    p_fb.add_argument("--before", required=True, help="Path to draft .csmith.json before human edits")
+    p_fb.add_argument("--after", required=True, help="Path to refined .csmith.json after human edits")
+    p_fb.add_argument("--diff-only", action="store_true", help="Print semantic diff JSON without appending to journal")
+    p_fb.add_argument(
+        "--category",
+        action="append",
+        dest="categories",
+        default=[],
+        choices=("legibility", "visual_hierarchy", "chemical_convention", "chemistry_fix", "layout_balance", "group_house_style"),
+        help="Rationale category tag (repeatable)",
+    )
+    p_fb.add_argument("--note", default="", help="Plain-language explanation of why these edits were made")
+    p_fb.add_argument(
+        "--scope",
+        default="local_lab_preference",
+        choices=("this_figure_only", "local_lab_preference", "universal_chemistry_rule"),
+        help="Generalization scope for this edit feedback",
+    )
+    p_fb.add_argument("--actor", default="human", help="Actor label (default: human)")
+    p_fb.add_argument("--doc-id", dest="doc_id", default=None, help="Optional document ID")
+    p_fb.add_argument("--intent", default=None, help="Optional original user intent summary")
+    p_fb.add_argument("--save-trajectory", action="store_true", help="Save aligned (before, events, after) trajectory JSON")
+    p_fb.add_argument("--promote", action="store_true", help="Promote qualifying journal rules into learned preferences.json")
+    p_fb.add_argument("--pin", action="store_true", help="Pin promoted rules immediately (min_count=1)")
+    p_fb.add_argument("--home", default=None, help="Override CHEMSMITH_HOME directory")
+
+    p_pr = sub.add_parser(
+        "prefs",
+        help="Inspect, brief, promote, or export local learned preferences and rationale journal",
+    )
+    p_pr.add_argument(
+        "action",
+        choices=("list", "brief", "promote", "journal", "export"),
+        help="Preference action (list | brief | promote | journal | export)",
+    )
+    p_pr.add_argument("--preset", default=None, help="Filter brief by preset (paper | thesis_a4 | slide_16_9)")
+    p_pr.add_argument("--min-count", type=int, default=2, help="Minimum support count for promote (default: 2)")
+    p_pr.add_argument("--pin", action="store_true", help="Pin promoted rules immediately (min_count=1)")
+    p_pr.add_argument("--limit", type=int, default=20, help="Max journal entries to show")
+    p_pr.add_argument("-o", "--out", dest="out_path", default=None, help="Output JSONL path for export")
+    p_pr.add_argument("--home", default=None, help="Override CHEMSMITH_HOME directory")
+    p_pr.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_ver = sub.add_parser("verify", help="Run Gate 2 geometry/hygiene and optional Gate 1 identity checks on CDXML")
     p_ver.add_argument("cdxml", help="Input .cdxml file path")
@@ -196,6 +246,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "emit_cdx": not args.no_cdx,
                 "emit_png": not args.no_png,
                 "emit_svg": bool(args.svg),
+                "emit_doc": bool(args.emit_doc) if args.emit_doc else None,
+                "load_doc": args.load_doc,
+                "use_local_prefs": False if args.no_local_prefs else None,
             }
             if args.width is not None:
                 wb_kwargs["width_px"] = int(args.width)
@@ -218,6 +271,76 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         _print_result(res, True)
         return 0 if res.get("ok") else 1
+
+    if args.cmd == "feedback":
+        from .workbench.journal import diff_docs, record_edit_feedback
+
+        try:
+            if args.diff_only:
+                diffs = diff_docs(args.before, args.after)
+                _print_result({"ok": True, "diff_count": len(diffs), "diffs": diffs}, True)
+                return 0
+            res = record_edit_feedback(
+                before_doc=args.before,
+                after_doc=args.after,
+                rationale={"categories": list(args.categories or []), "note": str(args.note or "")},
+                scope=args.scope,
+                actor=args.actor,
+                doc_id=args.doc_id,
+                intent=args.intent,
+                home=args.home,
+                save_trajectory=bool(args.save_trajectory),
+                auto_promote=bool(args.promote or args.pin),
+                promote_min_count=1 if args.pin else 2,
+                pin_promoted=bool(args.pin),
+            )
+        except Exception as exc:
+            _print_result({"ok": False, "error": str(exc)}, True)
+            return 1
+        _print_result(res, True)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "prefs":
+        from .workbench.journal import export_anonymized_corpus, load_journal
+        from .workbench.prefs import (
+            format_preference_brief,
+            load_preferences,
+            promote_preferences_from_journal,
+        )
+
+        try:
+            if args.action == "list":
+                prefs = load_preferences(home=args.home)
+                _print_result({"ok": True, "preferences": prefs}, True)
+                return 0
+            if args.action == "brief":
+                brief = format_preference_brief(preset=args.preset, home=args.home)
+                if args.json:
+                    _print_result({"ok": True, "preset": args.preset, "brief": brief}, True)
+                else:
+                    print(brief)
+                return 0
+            if args.action == "promote":
+                res = promote_preferences_from_journal(
+                    home=args.home,
+                    min_count=int(args.min_count),
+                    pin=bool(args.pin),
+                )
+                _print_result(res, True)
+                return 0 if res.get("ok") else 1
+            if args.action == "journal":
+                entries = load_journal(home=args.home, limit=int(args.limit))
+                _print_result({"ok": True, "count": len(entries), "events": entries}, True)
+                return 0
+            if args.action == "export":
+                if not args.out_path:
+                    raise ValueError("prefs export requires -o/--out <file.jsonl>.")
+                res = export_anonymized_corpus(args.out_path, home=args.home)
+                _print_result(res, True)
+                return 0 if res.get("ok") else 1
+        except Exception as exc:
+            _print_result({"ok": False, "error": str(exc)}, True)
+            return 1
 
     if args.cmd == "verify":
         res = verify_file(

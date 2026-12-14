@@ -68,10 +68,11 @@ python -m venv ~/.chemsmith-venv
 }
 ```
 
-- **CLI 兜底模式**：如果当前客户端暂不支持挂载 MCP，也可直接用命令出图（支持声明式配方 `render` 与活画板 `workbench`）：
+- **CLI 兜底模式**：如果当前客户端暂不支持挂载 MCP，也可直接用命令出图（支持声明式配方 `render`、活画板 `workbench` 与本地偏好反馈 `feedback` / `prefs`）：
   ```bash
   <VENV_PYTHON> -X utf8 -m chemsmith render <recipe.yml> -o <out.cdxml>
-  <VENV_PYTHON> -X utf8 -m chemsmith workbench <ops.json> -o <out.cdxml> --preset thesis_a4 --cdx --png
+  <VENV_PYTHON> -X utf8 -m chemsmith workbench <ops.json> -o <out.cdxml> --preset thesis_a4 --emit-doc
+  <VENV_PYTHON> -X utf8 -m chemsmith prefs brief --preset slide_16_9
   ```
 - **自检命令**（`packs` 应输出 `"abbreviation_count": 74`，`mcp --selftest` 应输出 `"ok": true` 与 `"mcp_ok": true`）：
   ```bash

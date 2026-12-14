@@ -126,6 +126,10 @@ _DRAW_WORKBENCH_KEYS = frozenset({
     "emit_cdx",
     "emit_png",
     "emit_svg",
+    "emit_doc",
+    "load_doc",
+    "use_local_prefs",
+    "feedback",
     "width_px",
     "margin_pt",
     "margin_px",
@@ -140,6 +144,7 @@ _CHEM_CATALOG_SECTIONS = frozenset({
     "packs",
     "playbooks",
     "starters",
+    "preferences",
 })
 
 _SCENE_KIND_ENUM = list(SCENE_KINDS)
@@ -308,6 +313,10 @@ _MCP_WORKBENCH_OP_ENUM: List[str] = [
     "rotate",
     "place",
     "move",
+    "set_text",
+    "set_style",
+    "set_role",
+    "remove",
     "step",
     "bracket",
     "arrow",
@@ -763,6 +772,17 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                 "starter_names": list(STARTER_CARDS.keys()),
                 "starters": deepcopy(STARTER_CARDS),
             }
+        if sec == "preferences":
+            from .workbench.journal import load_journal
+            from .workbench.prefs import format_preference_brief, load_preferences
+
+            prefs = load_preferences()
+            return {
+                "ok": True,
+                "preferences": prefs,
+                "brief": format_preference_brief(prefs=prefs),
+                "journal_count": len(load_journal()),
+            }
 
         bundle = load_packs(include_user_packs=bool(args.get("include_user_packs", True)))
         out: Dict[str, Any] = {"ok": True}
@@ -798,8 +818,14 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
         if sec in ("all", "scenes"):
             out["scenes"] = _SCENE_CATALOG
         if sec == "all":
+            from .workbench.prefs import format_preference_brief, load_preferences
+
             out["playbook_genres"] = list(PLAYBOOK_GENRES)
             out["starter_names"] = list(STARTER_CARDS.keys())
+            prefs = load_preferences()
+            out["learned_preference_count"] = len(prefs.get("rules") or [])
+            if prefs.get("rules") or prefs.get("guidance"):
+                out["preference_brief"] = format_preference_brief(prefs=prefs)
         return out
 
     if name == "chem_stoich":
@@ -860,6 +886,48 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
             return err
 
         from .workbench.ops import run_workbench_ops
+
+        if args.get("feedback") is not None:
+            fb = args["feedback"]
+            if not isinstance(fb, dict):
+                return {"ok": False, "error": "draw_workbench 'feedback' must be an object."}
+            from .workbench.journal import diff_docs, record_edit_feedback
+            from .workbench.prefs import format_preference_brief, promote_preferences_from_journal
+
+            fb_action = str(fb.get("action") or "record").strip().lower()
+            try:
+                if fb_action == "diff":
+                    diffs = diff_docs(fb["before_doc"], fb["after_doc"])
+                    return {"ok": True, "diff_count": len(diffs), "diffs": diffs}
+                if fb_action == "promote":
+                    return promote_preferences_from_journal(
+                        min_count=int(fb.get("min_count", 2)),
+                        pin=bool(fb.get("pin", False)),
+                        home=fb.get("home"),
+                    )
+                if fb_action == "brief":
+                    return {
+                        "ok": True,
+                        "brief": format_preference_brief(preset=fb.get("preset"), home=fb.get("home")),
+                    }
+                return record_edit_feedback(
+                    before_doc=fb.get("before_doc"),
+                    after_doc=fb.get("after_doc"),
+                    events=fb.get("events"),
+                    rationale=fb.get("rationale"),
+                    scope=str(fb.get("scope", "local_lab_preference")),
+                    actor=str(fb.get("actor", "human")),
+                    doc_id=fb.get("doc_id"),
+                    intent=fb.get("intent"),
+                    per_event_overrides=fb.get("per_event_overrides"),
+                    home=fb.get("home"),
+                    save_trajectory=bool(fb.get("save_trajectory", False)),
+                    auto_promote=bool(fb.get("auto_promote", False)),
+                    promote_min_count=int(fb.get("promote_min_count", 2)),
+                    pin_promoted=bool(fb.get("pin_promoted", False)),
+                )
+            except (ValueError, TypeError, KeyError, FileNotFoundError) as exc:
+                return {"ok": False, "error": str(exc)}
 
         raw_spec = args.get("spec")
         if raw_spec is not None:
@@ -948,12 +1016,22 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
             if args.get("emit_svg") is not None
             else bool(spec_dict.get("emit_svg", False))
         )
+        emit_doc_val = (
+            bool(args["emit_doc"])
+            if args.get("emit_doc") is not None
+            else bool(spec_dict.get("emit_doc", False))
+        )
 
         wb_kwargs: Dict[str, Any] = {
             "emit_cdx": emit_cdx_val,
             "emit_png": emit_png_val,
             "emit_svg": emit_svg_val,
+            "emit_doc": emit_doc_val,
         }
+        if args.get("load_doc") is not None:
+            wb_kwargs["load_doc"] = args["load_doc"]
+        if args.get("use_local_prefs") is not None:
+            wb_kwargs["use_local_prefs"] = bool(args["use_local_prefs"])
         if args.get("width_px") is not None:
             wb_kwargs["width_px"] = int(args["width_px"])
         if args.get("margin_pt") is not None:
@@ -1540,6 +1618,27 @@ def create_server():
                         "default": False,
                         "description": "Emit vector .svg preview alongside .cdxml",
                     },
+                    "emit_doc": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Emit reversible .csmith.json project document alongside .cdxml for human tweaking and feedback diffing",
+                    },
+                    "load_doc": {
+                        "type": ["string", "object"],
+                        "description": "Optional existing .csmith.json path or dict to reload and apply subsequent ops on top of",
+                    },
+                    "use_local_prefs": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Apply active learned local preference rules from ~/.chemsmith/packs/learned/preferences.json",
+                    },
+                    "feedback": {
+                        "type": "object",
+                        "description": (
+                            "Human-in-the-loop feedback hook: {action: 'record'|'diff'|'promote'|'brief', "
+                            "before_doc, after_doc, rationale: {categories, note}, scope, auto_promote}"
+                        ),
+                    },
                     "width_px": {
                         "type": "integer",
                         "description": "Target PNG width in pixels (default 2400)",
@@ -1555,7 +1654,9 @@ def create_server():
                 },
                 "anyOf": [
                     {"required": ["ops", "out_cdxml"]},
+                    {"required": ["load_doc", "out_cdxml"]},
                     {"required": ["spec"]},
+                    {"required": ["feedback"]},
                 ],
             },
         ),
@@ -1605,7 +1706,7 @@ def create_server():
                 "properties": {
                     "section": {
                         "type": "string",
-                        "enum": ["all", "starters", "styles", "abbreviations", "templates", "scenes", "packs", "playbooks"],
+                        "enum": ["all", "starters", "styles", "abbreviations", "templates", "scenes", "packs", "playbooks", "preferences"],
                         "default": "all",
                     },
                     "genre": {

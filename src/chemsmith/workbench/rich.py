@@ -180,6 +180,46 @@ class RichSpan:
             size=self.size,
         )
 
+    def with_size(self, size: Optional[float]) -> "RichSpan":
+        return RichSpan(
+            text=self.text,
+            color=self.color,
+            bold=self.bold,
+            italic=self.italic,
+            script=self.script,
+            is_symbol=self.is_symbol,
+            size=float(size) if size is not None else None,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        d: Dict[str, Any] = {
+            "text": self.text,
+            "color": self.color,
+        }
+        if self.bold:
+            d["bold"] = True
+        if self.italic:
+            d["italic"] = True
+        if self.script != "normal":
+            d["script"] = self.script
+        if self.is_symbol:
+            d["is_symbol"] = True
+        if self.size is not None:
+            d["size"] = float(self.size)
+        return d
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RichSpan":
+        return cls(
+            text=str(data.get("text", "")),
+            color=normalize_hex_color(str(data.get("color", "#000000"))),
+            bold=bool(data.get("bold", False)),
+            italic=bool(data.get("italic", False)),
+            script=str(data.get("script", "normal")),
+            is_symbol=bool(data.get("is_symbol", False)),
+            size=float(data["size"]) if data.get("size") is not None else None,
+        )
+
 
 def _find_matching_brace(s: str, open_idx: int) -> int:
     depth = 0

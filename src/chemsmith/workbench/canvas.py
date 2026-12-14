@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -14,6 +16,7 @@ from ..render.preview import render_preview
 from ..render.svg_renderer import render_svg
 from .mol import Mol
 from .rich import (
+    PALETTE,
     ColorTable,
     RichSpan,
     measure_rich_bbox,
@@ -23,6 +26,8 @@ from .rich import (
     split_rich_lines,
     spans_to_s_elements,
 )
+
+SCHEMA_VERSION = "0.5.1"
 
 _CDXML_HEADER = (
     '<?xml version="1.0" encoding="UTF-8" ?>\n'
@@ -37,9 +42,20 @@ def _is_handle(obj: Any) -> bool:
 class _CanvasItem:
     """Base internal drawable item hosted on a Canvas."""
 
-    def __init__(self, kind: str, name: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        kind: str,
+        name: Optional[str] = None,
+        *,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> None:
         self.kind = kind
         self.name = name
+        self.item_id: str = str(item_id or name or "")
+        self.semantic_role: Optional[str] = str(semantic_role).strip() if semantic_role else None
+        self.tags: List[str] = [str(t).strip() for t in (tags or ()) if str(t).strip()]
 
     def bbox(self) -> Tuple[float, float, float, float]:
         raise NotImplementedError
@@ -53,8 +69,16 @@ class _CanvasItem:
 
 
 class _MolItem(_CanvasItem):
-    def __init__(self, mol: Mol, name: Optional[str] = None) -> None:
-        super().__init__("mol", name=name)
+    def __init__(
+        self,
+        mol: Mol,
+        name: Optional[str] = None,
+        *,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> None:
+        super().__init__("mol", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.mol = mol
 
     def bbox(self) -> Tuple[float, float, float, float]:
@@ -78,14 +102,46 @@ class _TextItem(_CanvasItem):
         size: float = 11.0,
         line_height: Optional[float] = None,
         name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+        raw_content: Optional[str] = None,
+        default_color: str = "#000000",
+        default_bold: bool = False,
+        default_italic: bool = False,
+        explicit_size: bool = False,
     ) -> None:
-        super().__init__("text", name=name)
+        super().__init__("text", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.spans = spans
         self.x = float(x)
         self.y = float(y)
         self.just = str(just or "Center").strip().capitalize()
         self.size = float(size)
         self.line_height = float(line_height) if line_height is not None else None
+        self.raw_content: Optional[str] = raw_content
+        self.default_color: str = normalize_hex_color(default_color)
+        self.default_bold: bool = bool(default_bold)
+        self.default_italic: bool = bool(default_italic)
+        self.explicit_size: bool = bool(explicit_size)
+
+    def plain_text(self) -> str:
+        return "".join(sp.text for sp in self.spans)
+
+    def dominant_color(self) -> str:
+        if self.spans:
+            return normalize_hex_color(self.spans[0].color)
+        return self.default_color
+
+    def recolor(self, color: str) -> None:
+        col_hex = normalize_hex_color(color)
+        self.default_color = col_hex
+        self.spans = [sp.with_color(col_hex) for sp in self.spans]
+
+    def set_size(self, new_size: float) -> None:
+        sz = float(new_size)
+        self.size = sz
+        self.explicit_size = True
+        self.spans = [sp.with_size(sz) for sp in self.spans]
 
     def _lh_ratio(self) -> float:
         if self.line_height is not None and self.size > 0.1:
@@ -106,6 +162,48 @@ class _TextItem(_CanvasItem):
         self.x += dx
         self.y += dy
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.item_id,
+            "type": "text",
+            "name": self.name,
+            "semantic_role": self.semantic_role,
+            "tags": list(self.tags),
+            "x": float(self.x),
+            "y": float(self.y),
+            "just": self.just,
+            "size": float(self.size),
+            "explicit_size": bool(self.explicit_size),
+            "line_height": float(self.line_height) if self.line_height is not None else None,
+            "raw_content": self.raw_content,
+            "plain_text": self.plain_text(),
+            "color": self.dominant_color(),
+            "bold": bool(self.default_bold),
+            "italic": bool(self.default_italic),
+            "spans": [sp.to_dict() for sp in self.spans],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "_TextItem":
+        spans = [RichSpan.from_dict(sp) for sp in (data.get("spans") or [])]
+        return cls(
+            spans=spans,
+            x=float(data["x"]),
+            y=float(data["y"]),
+            just=str(data.get("just", "Center")),
+            size=float(data.get("size", 11.0)),
+            line_height=float(data["line_height"]) if data.get("line_height") is not None else None,
+            name=data.get("name"),
+            item_id=data.get("id"),
+            semantic_role=data.get("semantic_role"),
+            tags=data.get("tags"),
+            raw_content=data.get("raw_content"),
+            default_color=str(data.get("color", "#000000")),
+            default_bold=bool(data.get("bold", False)),
+            default_italic=bool(data.get("italic", False)),
+            explicit_size=bool(data.get("explicit_size", True)),
+        )
+
 
 class _BracketItem(_CanvasItem):
     def __init__(
@@ -123,8 +221,11 @@ class _BracketItem(_CanvasItem):
         ring_cy_val: Optional[float] = None,
         wrapped_mol: Optional[_MolItem] = None,
         name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
     ) -> None:
-        super().__init__("bracket", name=name)
+        super().__init__("bracket", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.x0 = float(x0)
         self.y0 = float(y0)
         self.x1 = float(x1)
@@ -169,11 +270,51 @@ class _ArrowItem(_CanvasItem):
         labels: List[_TextItem],
         cross_lines: Optional[List[Tuple[float, float, float, float, str, float]]] = None,
         name: Optional[str] = None,
+        *,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = "reaction_arrow",
+        tags: Optional[Sequence[str]] = None,
+        style: str = "solid",
+        color: str = "#000000",
+        label_size: float = 11.0,
+        explicit_label_size: bool = False,
+        line_width: float = 1.4,
+        head_size: int = 850,
+        line_gap: float = 14.5,
+        parallel_sep: float = 13.5,
+        above_text: Optional[str] = None,
+        below_text: Optional[str] = None,
+        paths: Optional[List[Dict[str, Any]]] = None,
+        src_id: Optional[str] = None,
+        dst_id: Optional[str] = None,
+        label_dx: float = 0.0,
+        label_dy_above: float = 0.0,
+        label_dy_below: float = 0.0,
     ) -> None:
-        super().__init__("arrow", name=name)
+        super().__init__("arrow", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.shafts = shafts
         self.labels = labels
         self.cross_lines = list(cross_lines or [])
+        self.style = str(style or "solid")
+        self.color = normalize_hex_color(color)
+        self.label_size = float(label_size)
+        self.explicit_label_size = bool(explicit_label_size)
+        self.line_width = float(line_width)
+        self.head_size = int(head_size)
+        self.line_gap = float(line_gap)
+        self.parallel_sep = float(parallel_sep)
+        self.above_text = above_text
+        self.below_text = below_text
+        self.paths = copy.deepcopy(paths) if paths is not None else None
+        self.src_id = src_id
+        self.dst_id = dst_id
+        self.label_dx = float(label_dx)
+        self.label_dy_above = float(label_dy_above)
+        self.label_dy_below = float(label_dy_below)
+
+    def combined_label_text(self) -> str:
+        parts = [lb.plain_text().strip() for lb in self.labels if lb.plain_text().strip()]
+        return "\n".join(parts)
 
     def bbox(self) -> Tuple[float, float, float, float]:
         xs: List[float] = []
@@ -220,8 +361,11 @@ class _CurvedArrowItem(_CanvasItem):
         line_width: float = 1.35,
         head_size: int = 800,
         name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = "curved_arrow",
+        tags: Optional[Sequence[str]] = None,
     ) -> None:
-        super().__init__("curved_arrow", name=name)
+        super().__init__("curved_arrow", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.tail = tail
         self.head = head
         self.center = center
@@ -273,8 +417,11 @@ class _DividerItem(_CanvasItem):
         span_canvas: bool = False,
         span_pad: float = 0.0,
         name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = "divider",
+        tags: Optional[Sequence[str]] = None,
     ) -> None:
-        super().__init__("divider", name=name)
+        super().__init__("divider", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.x0 = float(x0)
         self.y0 = float(y0)
         self.x1 = float(x1)
@@ -304,8 +451,43 @@ class ItemHandle:
         self._canvas = canvas
 
     @property
+    def id(self) -> str:
+        return self._item.item_id
+
+    @property
+    def kind(self) -> str:
+        return self._item.kind
+
+    @property
     def name(self) -> Optional[str]:
         return self._item.name
+
+    @property
+    def semantic_role(self) -> Optional[str]:
+        return self._item.semantic_role
+
+    @semantic_role.setter
+    def semantic_role(self, value: Optional[str]) -> None:
+        self._item.semantic_role = str(value).strip() if value else None
+
+    @property
+    def tags(self) -> List[str]:
+        return self._item.tags
+
+    @property
+    def mol(self) -> Mol:
+        """Access the underlying live Mol for in-place chemical edits."""
+        if isinstance(self._item, _MolItem):
+            return self._item.mol
+        if isinstance(self._item, _BracketItem) and self._item._wrapped_mol is not None:
+            return self._item._wrapped_mol.mol
+        raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not host a Mol.")
+
+    def set_role(self, semantic_role: Optional[str], *, tags: Optional[Sequence[str]] = None) -> "ItemHandle":
+        self._item.semantic_role = str(semantic_role).strip() if semantic_role else None
+        if tags is not None:
+            self._item.tags = [str(t).strip() for t in tags if str(t).strip()]
+        return self
 
     @property
     def bbox(self) -> Tuple[float, float, float, float]:
@@ -510,9 +692,14 @@ class Canvas:
         frame_height_pt: Optional[float] = None,
         white_frame: Optional[bool] = None,
         center_in_frame: Optional[bool] = None,
+        doc_id: Optional[str] = None,
+        use_local_prefs: bool = True,
+        prefs_path: Optional[Union[str, Path]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         canon_preset, cfg = _resolve_canvas_preset(preset)
         self.preset: str = canon_preset
+        self.doc_id: Optional[str] = str(doc_id).strip() if doc_id else None
         self.bond_length = float(bond_length)
         self.label_size = float(cfg["label_size"] if label_size is None else label_size)
         self.caption_size = float(cfg["caption_size"] if caption_size is None else caption_size)
@@ -533,8 +720,31 @@ class Canvas:
         )
         self.white_frame: bool = bool(cfg["white_frame"] if white_frame is None else white_frame)
         self.center_in_frame: bool = bool(cfg["center_in_frame"] if center_in_frame is None else center_in_frame)
+        self._explicit_frame_width: bool = frame_width_pt is not None
+        self._explicit_frame_height: bool = frame_height_pt is not None
+        self._explicit_white_frame: bool = white_frame is not None
+        self._explicit_center_in_frame: bool = center_in_frame is not None
+        self.use_local_prefs: bool = bool(use_local_prefs)
+        self._prefs_path: Optional[Union[str, Path]] = prefs_path
+        self.applied_preferences: List[Dict[str, Any]] = []
+        self._prefs_applied: bool = False
+        self.metadata: Dict[str, Any] = dict(metadata or {})
         self._items: List[_CanvasItem] = []
         self._named: Dict[str, HandleLike] = {}
+        self._by_id: Dict[str, ItemHandle] = {}
+        self._id_counters: Dict[str, int] = {}
+
+    def _alloc_item_id(self, kind: str, name: Optional[str] = None) -> str:
+        if name:
+            cand = str(name).strip()
+            if cand and cand not in self._by_id:
+                return cand
+        prefix = str(kind or "item")
+        n = self._id_counters.get(prefix, 0) + 1
+        while f"{prefix}_{n}" in self._by_id:
+            n += 1
+        self._id_counters[prefix] = n
+        return f"{prefix}_{n}"
 
     def _default_text_size(self) -> float:
         if self.preset == "slide_16_9" or abs(self.caption_size - 11.5) > 1e-6:
@@ -550,9 +760,17 @@ class Canvas:
         subtitle: str = "",
         accent_color: str = "#004080",
         subtitle_color: str = "#094AB4",
+        doc_id: Optional[str] = None,
+        use_local_prefs: bool = True,
+        prefs_path: Optional[Union[str, Path]] = None,
     ) -> "Canvas":
         """Create a 16:9 presentation Canvas (1056x594 pt) with optional title, subtitle, and section banner."""
-        cv = cls(preset="slide_16_9")
+        cv = cls(
+            preset="slide_16_9",
+            doc_id=doc_id,
+            use_local_prefs=use_local_prefs,
+            prefs_path=prefs_path,
+        )
         y_cur = 36.0
         title_s = str(title or "").strip()
         subtitle_s = str(subtitle or "").strip()
@@ -567,6 +785,7 @@ class Canvas:
                 color="#000000",
                 just="Center",
                 name="slide_title",
+                semantic_role="title",
             )
             y_cur += 28.0
 
@@ -579,6 +798,7 @@ class Canvas:
                 color=subtitle_color,
                 just="Center",
                 name="slide_subtitle",
+                semantic_role="subtitle",
             )
             y_cur += 30.0
 
@@ -593,14 +813,35 @@ class Canvas:
                 color=accent_color,
                 just="Left",
                 name="slide_section",
+                semantic_role="section_header",
             )
 
         return cv
 
-    def get(self, name: str) -> HandleLike:
-        return self._named[name]
+    def get(self, name_or_id: str) -> HandleLike:
+        key = str(name_or_id)
+        if key in self._named:
+            return self._named[key]
+        if key in self._by_id:
+            return self._by_id[key]
+        raise KeyError(
+            f"Unknown canvas object {key!r}; known IDs: {sorted(set(self._by_id.keys()) | set(self._named.keys()))}"
+        )
+
+    def resolve(self, target: Union[str, HandleLike]) -> HandleLike:
+        if _is_handle(target):
+            return target  # type: ignore[return-value]
+        return self.get(str(target))
+
+    def items(self) -> List[ItemHandle]:
+        """Return live handles for all drawable items on this canvas in draw order."""
+        return [self._by_id[it.item_id] for it in self._items if it.item_id in self._by_id]
 
     def _register_handle(self, handle: HandleLike, name: Optional[str]) -> HandleLike:
+        if isinstance(handle, ItemHandle):
+            if not handle._item.item_id:
+                handle._item.item_id = self._alloc_item_id(handle._item.kind, name)
+            self._by_id[handle._item.item_id] = handle
         if name:
             self._named[name] = handle
         return handle
@@ -626,6 +867,8 @@ class Canvas:
         align_right: Optional[Union[HandleLike, float, int]] = None,
         align_cx: Optional[Union[HandleLike, float, int]] = None,
         gap: float = 24.0,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
         """Place a clone of `mol` onto the canvas using exact visual edges or `ring_cy` alignment."""
         m = mol.clone()
@@ -676,27 +919,30 @@ class Canvas:
             dy = -cur_rcy
 
         m._translate(dx, dy)
-        item = _MolItem(m, name=name)
+        item_id = self._alloc_item_id("mol", name)
+        item = _MolItem(m, name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self._items.append(item)
         handle = ItemHandle(item, self)
         self._register_handle(handle, name)
         return handle
 
     # ------------------------------------------------------------------
-    # 2. Live Arrange Tools (Move, Align, Distribute, Group)
+    # 2. Live Arrange & Edit Tools (Move, Align, Distribute, Group, Recolor, Dim, Set Text/Style)
     # ------------------------------------------------------------------
 
-    def move(self, handle: HandleLike, dx: float = 0.0, dy: float = 0.0) -> HandleLike:
-        for it in handle._collect_items():
+    def move(self, handle: Union[str, HandleLike], dx: float = 0.0, dy: float = 0.0) -> HandleLike:
+        h = self.resolve(handle)
+        for it in h._collect_items():
             it.translate(float(dx), float(dy))
-        return handle
+        return h
 
-    def align(self, handles: Sequence[HandleLike], mode: str = "ring_y") -> None:
-        if len(handles) < 2:
+    def align(self, handles: Sequence[Union[str, HandleLike]], mode: str = "ring_y") -> None:
+        resolved = [self.resolve(h) for h in handles]
+        if len(resolved) < 2:
             return
         m = str(mode or "ring_y").strip().lower().replace("-", "_")
-        ref = handles[0]
-        for h in handles[1:]:
+        ref = resolved[0]
+        for h in resolved[1:]:
             if m in ("ring_y", "ring_cy", "ring_center_y"):
                 self.move(h, dy=ref.ring_cy - h.ring_cy)
             elif m == "left":
@@ -714,12 +960,13 @@ class Canvas:
             else:
                 raise ValueError(f"Unknown align mode {mode!r}.")
 
-    def distribute(self, handles: Sequence[HandleLike], axis: str = "x") -> None:
-        if len(handles) < 3:
+    def distribute(self, handles: Sequence[Union[str, HandleLike]], axis: str = "x") -> None:
+        resolved = [self.resolve(h) for h in handles]
+        if len(resolved) < 3:
             return
         ax = str(axis or "x").strip().lower()
         if ax in ("x", "h", "horizontal"):
-            ordered = sorted(handles, key=lambda h: h.left)
+            ordered = sorted(resolved, key=lambda h: h.left)
             span_total = ordered[-1].left - ordered[0].right
             mid_widths = sum(h.width for h in ordered[1:-1])
             gap = (span_total - mid_widths) / float(len(ordered) - 1)
@@ -728,7 +975,7 @@ class Canvas:
                 self.move(h, dx=cursor - h.left)
                 cursor += h.width + gap
         elif ax in ("y", "v", "vertical"):
-            ordered = sorted(handles, key=lambda h: h.top)
+            ordered = sorted(resolved, key=lambda h: h.top)
             span_total = ordered[-1].top - ordered[0].bottom
             mid_heights = sum(h.height for h in ordered[1:-1])
             gap = (span_total - mid_heights) / float(len(ordered) - 1)
@@ -739,10 +986,345 @@ class Canvas:
         else:
             raise ValueError(f"Unknown distribute axis {axis!r}.")
 
-    def group(self, items: Sequence[HandleLike], *, name: Optional[str] = None) -> GroupHandle:
-        gh = GroupHandle(items, self, name=name)
+    def group(self, items: Sequence[Union[str, HandleLike]], *, name: Optional[str] = None) -> GroupHandle:
+        resolved = [self.resolve(it) for it in items]
+        gh = GroupHandle(resolved, self, name=name)
         self._register_handle(gh, name)
         return gh
+
+    def _rebuild_arrow_labels(self, item: _ArrowItem) -> None:
+        """Regenerate arrow label _TextItems from item.above_text / below_text / paths and current label_size."""
+        if not item.shafts:
+            return
+        st = str(item.style or "solid").strip().lower().replace("-", "_")
+        labels: List[_TextItem] = []
+        if st == "parallel_2" or (item.paths is not None and len(item.paths) >= 2):
+            p_list = list(item.paths or [{"above": item.above_text}, {"below": item.below_text}])
+            sh0 = item.shafts[0]
+            sh1 = item.shafts[1] if len(item.shafts) > 1 else sh0
+            x1, y_top = sh0["tail"]
+            x2, _ = sh0["head"]
+            _, y_bot = sh1["tail"]
+            mx = 0.5 * (x1 + x2)
+            p0 = p_list[0] if len(p_list) > 0 else {}
+            p1 = p_list[1] if len(p_list) > 1 else {}
+            c0 = normalize_hex_color(p0.get("color", item.color))
+            c1 = normalize_hex_color(p1.get("color", item.color))
+            sz0 = float(p0.get("label_size", item.label_size))
+            sz1 = float(p1.get("label_size", item.label_size))
+            top_txt = p0.get("above") or p0.get("text")
+            bot_txt = p1.get("below") or p1.get("text")
+            labels.extend(
+                self._build_arrow_label_items(
+                    top_txt,
+                    mx=mx,
+                    my=y_top,
+                    side="above",
+                    is_diagonal=False,
+                    slope_dy=0.0,
+                    dx_span=x2 - x1,
+                    default_color=c0,
+                    label_size=sz0,
+                    line_gap=item.line_gap,
+                    label_dx=item.label_dx,
+                    label_dy=item.label_dy_above,
+                )
+            )
+            labels.extend(
+                self._build_arrow_label_items(
+                    bot_txt,
+                    mx=mx,
+                    my=y_bot,
+                    side="below",
+                    is_diagonal=False,
+                    slope_dy=0.0,
+                    dx_span=x2 - x1,
+                    default_color=c1,
+                    label_size=sz1,
+                    line_gap=item.line_gap,
+                    label_dx=item.label_dx,
+                    label_dy=item.label_dy_below,
+                )
+            )
+        else:
+            x1, y1 = item.shafts[0]["tail"]
+            x2, y2 = item.shafts[0]["head"]
+            mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+            is_diag = abs(y2 - y1) > 12.0 and abs(x2 - x1) > 12.0
+            nogo_extra = 4.5 if item.cross_lines else 0.0
+            labels.extend(
+                self._build_arrow_label_items(
+                    item.above_text,
+                    mx=mx,
+                    my=my,
+                    side="above",
+                    is_diagonal=is_diag,
+                    slope_dy=y2 - y1,
+                    dx_span=x2 - x1,
+                    default_color=item.color,
+                    label_size=item.label_size,
+                    line_gap=item.line_gap,
+                    label_dx=item.label_dx,
+                    label_dy=item.label_dy_above - nogo_extra,
+                )
+            )
+            labels.extend(
+                self._build_arrow_label_items(
+                    item.below_text,
+                    mx=mx,
+                    my=my,
+                    side="below",
+                    is_diagonal=is_diag,
+                    slope_dy=y2 - y1,
+                    dx_span=x2 - x1,
+                    default_color=item.color,
+                    label_size=item.label_size,
+                    line_gap=item.line_gap,
+                    label_dx=item.label_dx,
+                    label_dy=item.label_dy_below + nogo_extra,
+                )
+            )
+        item.labels = labels
+
+    def recolor(
+        self,
+        target: Union[str, HandleLike],
+        color: str,
+        *,
+        sites: Optional[Sequence[str]] = None,
+    ) -> HandleLike:
+        """Recolor any placed item (mol, text, arrow, bracket, curved_arrow, divider) or group."""
+        h = self.resolve(target)
+        col_hex = normalize_hex_color(color)
+        for it in h._collect_items():
+            if isinstance(it, _MolItem):
+                it.mol.recolor(col_hex, sites=sites)
+            elif isinstance(it, _TextItem):
+                it.recolor(col_hex)
+            elif isinstance(it, _ArrowItem):
+                it.color = col_hex
+                for sh in it.shafts:
+                    sh["color"] = col_hex
+                it.cross_lines = [
+                    (x1, y1, x2, y2, col_hex, lw)
+                    for x1, y1, x2, y2, _, lw in it.cross_lines
+                ]
+                for lb in it.labels:
+                    lb.recolor(col_hex)
+            elif isinstance(it, (_BracketItem, _CurvedArrowItem, _DividerItem)):
+                it.color = col_hex
+        return h
+
+    def dim(self, target: Union[str, HandleLike], color: str = "#808080") -> HandleLike:
+        """Dim a placed failed / N.D. molecule (or any placed item/group) to gray."""
+        h = self.resolve(target)
+        col_hex = normalize_hex_color(color)
+        for it in h._collect_items():
+            if isinstance(it, _MolItem):
+                it.mol.dim(col_hex)
+            elif isinstance(it, _TextItem):
+                it.recolor(col_hex)
+            elif isinstance(it, _ArrowItem):
+                it.color = col_hex
+                for sh in it.shafts:
+                    sh["color"] = col_hex
+                it.cross_lines = [
+                    (x1, y1, x2, y2, col_hex, lw)
+                    for x1, y1, x2, y2, _, lw in it.cross_lines
+                ]
+                for lb in it.labels:
+                    lb.recolor(col_hex)
+            elif isinstance(it, (_BracketItem, _CurvedArrowItem, _DividerItem)):
+                it.color = col_hex
+        return h
+
+    def set_role(
+        self,
+        target: Union[str, HandleLike],
+        semantic_role: Optional[str],
+        *,
+        tags: Optional[Sequence[str]] = None,
+    ) -> HandleLike:
+        """Assign or update semantic_role and optional tags on a placed object."""
+        h = self.resolve(target)
+        for it in h._collect_items():
+            it.semantic_role = str(semantic_role).strip() if semantic_role else None
+            if tags is not None:
+                it.tags = [str(t).strip() for t in tags if str(t).strip()]
+        return h
+
+    def set_text(
+        self,
+        target: Union[str, HandleLike],
+        content: Optional[str] = None,
+        *,
+        above: Optional[str] = None,
+        below: Optional[str] = None,
+        size: Optional[float] = None,
+        bold: Optional[bool] = None,
+        italic: Optional[bool] = None,
+        color: Optional[str] = None,
+        just: Optional[str] = None,
+    ) -> HandleLike:
+        """Update text content and/or styling on a placed _TextItem or _ArrowItem."""
+        h = self.resolve(target)
+        for it in h._collect_items():
+            if isinstance(it, _TextItem):
+                new_content = content if content is not None else (it.raw_content if it.raw_content is not None else it.plain_text())
+                new_size = float(size) if size is not None else it.size
+                new_bold = bool(bold) if bold is not None else it.default_bold
+                new_italic = bool(italic) if italic is not None else it.default_italic
+                new_color = normalize_hex_color(color) if color is not None else it.dominant_color()
+                it.raw_content = str(new_content)
+                it.size = new_size
+                if size is not None:
+                    it.explicit_size = True
+                it.default_bold = new_bold
+                it.default_italic = new_italic
+                it.default_color = new_color
+                if just is not None:
+                    it.just = str(just).strip().capitalize()
+                it.spans = parse_workbench_text(
+                    str(new_content),
+                    default_color=new_color,
+                    default_bold=new_bold,
+                    default_italic=new_italic,
+                    default_size=new_size,
+                )
+            elif isinstance(it, _ArrowItem):
+                if above is not None:
+                    it.above_text = str(above)
+                elif content is not None and below is None:
+                    it.above_text = str(content)
+                if below is not None:
+                    it.below_text = str(below)
+                if size is not None:
+                    it.label_size = float(size)
+                    it.explicit_label_size = True
+                    it.line_gap = 14.5 if it.label_size <= 12.0 else round(it.label_size * 1.32, 1)
+                if color is not None:
+                    it.color = normalize_hex_color(color)
+                    for sh in it.shafts:
+                        sh["color"] = it.color
+                self._rebuild_arrow_labels(it)
+        return h
+
+    def set_style(
+        self,
+        target: Union[str, HandleLike],
+        *,
+        size: Optional[float] = None,
+        label_size: Optional[float] = None,
+        color: Optional[str] = None,
+        line_width: Optional[float] = None,
+        bold: Optional[bool] = None,
+        italic: Optional[bool] = None,
+        just: Optional[str] = None,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> HandleLike:
+        """Update visual style attributes (size, label_size, color, line_width, bold, italic, just, role)."""
+        h = self.resolve(target)
+        for it in h._collect_items():
+            if semantic_role is not None:
+                it.semantic_role = str(semantic_role).strip() if semantic_role else None
+            if tags is not None:
+                it.tags = [str(t).strip() for t in tags if str(t).strip()]
+            if isinstance(it, _TextItem):
+                if size is not None or bold is not None or italic is not None or just is not None or color is not None:
+                    eff_sz = float(size if size is not None else (label_size if label_size is not None else it.size))
+                    if it.raw_content is not None and (bold is not None or italic is not None):
+                        self.set_text(
+                            ItemHandle(it, self),
+                            it.raw_content,
+                            size=eff_sz,
+                            bold=bold,
+                            italic=italic,
+                            color=color,
+                            just=just,
+                        )
+                    else:
+                        if size is not None or label_size is not None:
+                            it.set_size(eff_sz)
+                        if color is not None:
+                            it.recolor(color)
+                        if just is not None:
+                            it.just = str(just).strip().capitalize()
+                        if bold is not None:
+                            it.default_bold = bool(bold)
+                            it.spans = [
+                                RichSpan(sp.text, sp.color, bool(bold), sp.italic, sp.script, sp.is_symbol, sp.size)
+                                for sp in it.spans
+                            ]
+                        if italic is not None:
+                            it.default_italic = bool(italic)
+                            it.spans = [
+                                RichSpan(sp.text, sp.color, sp.bold, bool(italic), sp.script, sp.is_symbol, sp.size)
+                                for sp in it.spans
+                            ]
+            elif isinstance(it, _ArrowItem):
+                need_rebuild = False
+                eff_lsz = label_size if label_size is not None else size
+                if eff_lsz is not None:
+                    it.label_size = float(eff_lsz)
+                    it.explicit_label_size = True
+                    it.line_gap = 14.5 if it.label_size <= 12.0 else round(it.label_size * 1.32, 1)
+                    if it.paths:
+                        for p in it.paths:
+                            if isinstance(p, dict):
+                                p["label_size"] = it.label_size
+                    need_rebuild = True
+                if color is not None:
+                    col_hex = normalize_hex_color(color)
+                    it.color = col_hex
+                    for sh in it.shafts:
+                        sh["color"] = col_hex
+                    it.cross_lines = [
+                        (x1, y1, x2, y2, col_hex, lw)
+                        for x1, y1, x2, y2, _, lw in it.cross_lines
+                    ]
+                    need_rebuild = True
+                if line_width is not None:
+                    lw = float(line_width)
+                    it.line_width = lw
+                    for sh in it.shafts:
+                        sh["line_width"] = lw
+                if need_rebuild:
+                    if it.above_text is not None or it.below_text is not None or it.paths is not None:
+                        self._rebuild_arrow_labels(it)
+                    else:
+                        for lb in it.labels:
+                            if eff_lsz is not None:
+                                lb.set_size(float(eff_lsz))
+                            if color is not None:
+                                lb.recolor(color)
+            elif isinstance(it, _MolItem):
+                if color is not None:
+                    it.mol.recolor(color)
+            elif isinstance(it, (_BracketItem, _CurvedArrowItem, _DividerItem)):
+                if color is not None:
+                    it.color = normalize_hex_color(color)
+                if line_width is not None:
+                    it.line_width = float(line_width)
+        return h
+
+    def remove(self, target: Union[str, HandleLike]) -> List[str]:
+        """Remove one or more placed items from the canvas by handle or ID."""
+        h = self.resolve(target)
+        to_remove = set(id(it) for it in h._collect_items())
+        removed_ids: List[str] = []
+        kept: List[_CanvasItem] = []
+        for it in self._items:
+            if id(it) in to_remove:
+                removed_ids.append(it.item_id)
+                self._by_id.pop(it.item_id, None)
+            else:
+                kept.append(it)
+        self._items = kept
+        for k, v in list(self._named.items()):
+            if isinstance(v, ItemHandle) and id(v._item) in to_remove:
+                self._named.pop(k, None)
+        return removed_ids
 
     # ------------------------------------------------------------------
     # 3. Brackets
@@ -763,6 +1345,8 @@ class Canvas:
         color: str = "black",
         line_width: float = 1.4,
         name: Optional[str] = None,
+        semantic_role: Optional[str] = "bracket",
+        tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
         """Draw crisp square brackets `[ ... ]` around one or more handles, returning outer bracket handle."""
         targets = [target] if _is_handle(target) else list(target)
@@ -786,6 +1370,7 @@ class Canvas:
         else:
             rcy = sum(t.ring_cy for t in targets) / float(len(targets))
 
+        item_id = self._alloc_item_id("bracket", name)
         item = _BracketItem(
             tx0 - pl,
             ty0 - pt,
@@ -798,6 +1383,9 @@ class Canvas:
             ring_cy_val=rcy,
             wrapped_mol=wrapped_mol,
             name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
         )
         self._items.append(item)
         handle = ItemHandle(item, self)
@@ -838,7 +1426,17 @@ class Canvas:
 
         out: List[_TextItem] = []
         n = len(lines)
-        if is_diagonal:
+        is_vertical = (not is_diagonal) and abs(slope_dy) > max(12.0, 1.5 * abs(dx_span))
+        if is_vertical:
+            # Place labels cleanly beside a vertical arrow shaft (right for 'above', left for 'below')
+            start_y = my + 0.35 * label_size - 0.5 * (n - 1) * line_gap + label_dy
+            if side == "above":
+                for i, ln in enumerate(lines):
+                    out.append(_TextItem(ln, mx + 12.0 + label_dx, start_y + i * line_gap, just="Left", size=label_size))
+            else:
+                for i, ln in enumerate(lines):
+                    out.append(_TextItem(ln, mx - 12.0 + label_dx, start_y + i * line_gap, just="Right", size=label_size))
+        elif is_diagonal:
             # Offset cleanly outside the diagonal shaft so text never intersects the arrow line
             shift_x = -max(16.0, min(28.0, 0.18 * abs(dx_span))) + label_dx
             if side == "above":
@@ -886,10 +1484,15 @@ class Canvas:
         line_gap: Optional[float] = None,
         parallel_sep: float = 13.5,
         name: Optional[str] = None,
+        semantic_role: Optional[str] = "reaction_arrow",
+        tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
         """Draw a reaction arrow snapped cleanly between two handles or coordinate points."""
+        explicit_lsz = label_size is not None
         label_size = float(self._default_text_size() if label_size is None else label_size)
         line_gap = float(line_gap) if line_gap is not None else (14.5 if label_size <= 12.0 else round(label_size * 1.32, 1))
+        src_id = src.id if isinstance(src, ItemHandle) else (src.name if isinstance(src, GroupHandle) else None)
+        dst_id = dst.id if isinstance(dst, ItemHandle) else (dst.name if isinstance(dst, GroupHandle) else None)
         if _is_handle(src) and _is_handle(dst):
             if dst.left >= src.right - 2.0:
                 x1, x2 = src.right + float(gap), dst.left - float(gap)
@@ -1099,7 +1702,32 @@ class Canvas:
                 )
             )
 
-        item = _ArrowItem(shafts, labels, cross_lines=cross_lines, name=name)
+        item_id = self._alloc_item_id("arrow", name)
+        item = _ArrowItem(
+            shafts,
+            labels,
+            cross_lines=cross_lines,
+            name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+            style=st,
+            color=col_hex,
+            label_size=label_size,
+            explicit_label_size=explicit_lsz,
+            line_width=line_width,
+            head_size=head_size,
+            line_gap=line_gap,
+            parallel_sep=parallel_sep,
+            above_text=above,
+            below_text=below,
+            paths=[dict(p) for p in paths] if paths is not None else None,
+            src_id=src_id,
+            dst_id=dst_id,
+            label_dx=label_dx,
+            label_dy_above=label_dy_above,
+            label_dy_below=label_dy_below,
+        )
         self._items.append(item)
         handle = ItemHandle(item, self)
         self._register_handle(handle, name)
@@ -1125,11 +1753,15 @@ class Canvas:
         gap: float = 18.0,
         label_size: Optional[float] = None,
         parallel_sep: float = 13.5,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+        arrow_name: Optional[str] = None,
+        arrow_role: Optional[str] = "reaction_arrow",
     ) -> ItemHandle:
         """Auto-measure arrow condition text, place `next_mol` aligned on `src.ring_cy`, optionally bracket, and draw arrow."""
-        label_size = float(self._default_text_size() if label_size is None else label_size)
+        eff_lsz = float(self._default_text_size() if label_size is None else label_size)
         text_w = 0.0
-        for raw_txt, sz in ((above, label_size), (below, label_size)):
+        for raw_txt, sz in ((above, eff_lsz), (below, eff_lsz)):
             if raw_txt and str(raw_txt).strip():
                 w_t, _ = measure_rich_spans(
                     parse_workbench_text(str(raw_txt), default_size=float(sz)),
@@ -1140,7 +1772,7 @@ class Canvas:
             for p_entry in paths:
                 if not isinstance(p_entry, dict):
                     continue
-                p_sz = float(p_entry.get("label_size", label_size))
+                p_sz = float(p_entry.get("label_size", eff_lsz))
                 for pk in ("above", "below", "text"):
                     ptxt = p_entry.get(pk)
                     if ptxt and str(ptxt).strip():
@@ -1158,6 +1790,8 @@ class Canvas:
             right_of=src,
             gap=place_gap,
             align_ring_y=src,
+            semantic_role=semantic_role,
+            tags=tags,
         )
         dst_h: ItemHandle = mol_h
         if bracket:
@@ -1168,6 +1802,7 @@ class Canvas:
                 pad_top=pad_top,
                 pad_bottom=pad_bottom,
                 name=name,
+                semantic_role=semantic_role or "bracket",
             )
         self.arrow(
             src,
@@ -1180,6 +1815,8 @@ class Canvas:
             gap=gap,
             label_size=label_size,
             parallel_sep=parallel_sep,
+            name=arrow_name,
+            semantic_role=arrow_role,
         )
         return dst_h
 
@@ -1198,6 +1835,8 @@ class Canvas:
         line_width: float = 1.35,
         head_size: int = 800,
         name: Optional[str] = None,
+        semantic_role: Optional[str] = "curved_arrow",
+        tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
         """Draw a circular curved arrow ('full' 2e- or 'fishhook' 1e-) from src_pt to dst_pt."""
         x1, y1 = float(src_pt[0]), float(src_pt[1])
@@ -1236,6 +1875,7 @@ class Canvas:
         else:
             htype = "Full"
 
+        item_id = self._alloc_item_id("curved_arrow", name)
         item = _CurvedArrowItem(
             tail=(x1, y1),
             head=(x2, y2),
@@ -1247,6 +1887,9 @@ class Canvas:
             line_width=line_width,
             head_size=head_size,
             name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
         )
         self._items.append(item)
         handle = ItemHandle(item, self)
@@ -1282,8 +1925,11 @@ class Canvas:
         dx: float = 0.0,
         dy: float = 0.0,
         name: Optional[str] = None,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
         """Place formatted chemistry rich text using relative handles or explicit coordinates."""
+        explicit_sz = size is not None
         size = float(self._default_text_size() if size is None else size)
         spans = parse_workbench_text(
             content,
@@ -1304,6 +1950,14 @@ class Canvas:
             eff_just = "Left"
         elif left_of is not None or align_right is not None:
             eff_just = "Right"
+        elif at is not None and str(semantic_role or "").strip().lower() in (
+            "footnote",
+            "long_note",
+            "citation",
+            "section_header",
+            "note",
+        ):
+            eff_just = "Left"
         else:
             eff_just = "Center"
 
@@ -1353,6 +2007,7 @@ class Canvas:
             else:
                 ty = 0.0
 
+        item_id = self._alloc_item_id("text", name)
         item = _TextItem(
             spans,
             tx + float(dx),
@@ -1361,6 +2016,14 @@ class Canvas:
             size=float(size),
             line_height=line_height,
             name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+            raw_content=str(content),
+            default_color=color,
+            default_bold=bold,
+            default_italic=italic,
+            explicit_size=explicit_sz,
         )
         self._items.append(item)
         handle = ItemHandle(item, self)
@@ -1388,6 +2051,8 @@ class Canvas:
         line_width: float = 0.9,
         dashed: bool = False,
         name: Optional[str] = None,
+        semantic_role: Optional[str] = "divider",
+        tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
         """Draw a horizontal or vertical hairline divider between panels or at explicit coordinates."""
         ori = str(orient or "h").strip().lower()
@@ -1416,6 +2081,7 @@ class Canvas:
                 ly1 = float(y1 if y1 is not None else 100.0)
             lx0, lx1 = xx, xx
 
+        item_id = self._alloc_item_id("divider", name)
         item = _DividerItem(
             lx0,
             ly0,
@@ -1428,6 +2094,9 @@ class Canvas:
             span_canvas=span_canvas,
             span_pad=float(pad),
             name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
         )
         self._items.append(item)
         handle = ItemHandle(item, self)
@@ -1435,7 +2104,393 @@ class Canvas:
         return handle
 
     # ------------------------------------------------------------------
-    # 8. Pure DTD-Valid CDXML Assembly + Native CDX / PNG / SVG Export
+    # 8. Reversible Live Project Document (.csmith.json) & Local Preferences
+    # ------------------------------------------------------------------
+
+    def apply_local_preferences(
+        self,
+        prefs: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Apply deterministic rules from ~/.chemsmith/packs/learned/preferences.json (if present)."""
+        from .prefs import apply_preferences_to_canvas
+
+        applied = apply_preferences_to_canvas(self, prefs=prefs, prefs_path=self._prefs_path)
+        self._prefs_applied = True
+        return applied
+
+    def to_doc(self, *, doc_id: Optional[str] = None) -> Dict[str, Any]:
+        """Serialize the entire live Canvas losslessly into a reversible `.csmith.json` dict."""
+        mols_out: Dict[str, Dict[str, Any]] = {}
+        objects_out: List[Dict[str, Any]] = []
+        mol_seq = 0
+
+        for it in self._items:
+            if isinstance(it, _MolItem):
+                mol_seq += 1
+                mid = f"mol_data_{it.item_id}" if it.item_id else f"mol_data_{mol_seq}"
+                while mid in mols_out:
+                    mol_seq += 1
+                    mid = f"mol_data_{mol_seq}"
+                mols_out[mid] = it.mol.to_doc()
+                bx0, by0, bx1, by1 = it.bbox()
+                objects_out.append(
+                    {
+                        "id": it.item_id,
+                        "type": "mol",
+                        "name": it.name,
+                        "mol_id": mid,
+                        "semantic_role": it.semantic_role,
+                        "tags": list(it.tags),
+                        "pos": [round(float(bx0), 4), round(float(it.ring_cy()), 4)],
+                        "bbox": [round(float(bx0), 4), round(float(by0), 4), round(float(bx1), 4), round(float(by1), 4)],
+                    }
+                )
+            elif isinstance(it, _TextItem):
+                objects_out.append(it.to_dict())
+            elif isinstance(it, _BracketItem):
+                objects_out.append(
+                    {
+                        "id": it.item_id,
+                        "type": "bracket",
+                        "name": it.name,
+                        "semantic_role": it.semantic_role,
+                        "tags": list(it.tags),
+                        "x0": float(it.x0),
+                        "y0": float(it.y0),
+                        "x1": float(it.x1),
+                        "y1": float(it.y1),
+                        "lip": float(it.lip),
+                        "color": it.color,
+                        "line_width": float(it.line_width),
+                        "charge": it.charge,
+                        "charge_size": float(it.charge_size),
+                        "ring_cy": float(it._ring_cy),
+                        "wrapped_mol_id": it._wrapped_mol.item_id if it._wrapped_mol is not None else None,
+                    }
+                )
+            elif isinstance(it, _ArrowItem):
+                shafts_ser: List[Dict[str, Any]] = []
+                for sh in it.shafts:
+                    sh_c = dict(sh)
+                    sh_c["tail"] = [float(sh["tail"][0]), float(sh["tail"][1])]
+                    sh_c["head"] = [float(sh["head"][0]), float(sh["head"][1])]
+                    shafts_ser.append(sh_c)
+                objects_out.append(
+                    {
+                        "id": it.item_id,
+                        "type": "arrow",
+                        "name": it.name,
+                        "semantic_role": it.semantic_role,
+                        "tags": list(it.tags),
+                        "src": it.src_id,
+                        "dst": it.dst_id,
+                        "style": it.style,
+                        "color": it.color,
+                        "label_size": float(it.label_size),
+                        "explicit_label_size": bool(it.explicit_label_size),
+                        "line_width": float(it.line_width),
+                        "head_size": int(it.head_size),
+                        "line_gap": float(it.line_gap),
+                        "parallel_sep": float(it.parallel_sep),
+                        "above": it.above_text,
+                        "below": it.below_text,
+                        "paths": copy.deepcopy(it.paths) if it.paths is not None else None,
+                        "label_dx": float(it.label_dx),
+                        "label_dy_above": float(it.label_dy_above),
+                        "label_dy_below": float(it.label_dy_below),
+                        "shafts": shafts_ser,
+                        "labels": [lb.to_dict() for lb in it.labels],
+                        "cross_lines": [
+                            [float(x1), float(y1), float(x2), float(y2), str(col), float(lw)]
+                            for x1, y1, x2, y2, col, lw in it.cross_lines
+                        ],
+                    }
+                )
+            elif isinstance(it, _CurvedArrowItem):
+                objects_out.append(
+                    {
+                        "id": it.item_id,
+                        "type": "curved_arrow",
+                        "name": it.name,
+                        "semantic_role": it.semantic_role,
+                        "tags": list(it.tags),
+                        "tail": [float(it.tail[0]), float(it.tail[1])],
+                        "head": [float(it.head[0]), float(it.head[1])],
+                        "center": [float(it.center[0]), float(it.center[1])],
+                        "radius": float(it.radius),
+                        "angular_size": float(it.angular_size),
+                        "head_type": it.head_type,
+                        "color": it.color,
+                        "line_width": float(it.line_width),
+                        "head_size": int(it.head_size),
+                    }
+                )
+            elif isinstance(it, _DividerItem):
+                objects_out.append(
+                    {
+                        "id": it.item_id,
+                        "type": "divider",
+                        "name": it.name,
+                        "semantic_role": it.semantic_role,
+                        "tags": list(it.tags),
+                        "x0": float(it.x0),
+                        "y0": float(it.y0),
+                        "x1": float(it.x1),
+                        "y1": float(it.y1),
+                        "orient": it.orient,
+                        "color": it.color,
+                        "line_width": float(it.line_width),
+                        "dashed": bool(it.dashed),
+                        "span_canvas": bool(it.span_canvas),
+                        "span_pad": float(it.span_pad),
+                    }
+                )
+
+        groups_out: List[Dict[str, Any]] = []
+        for gname, h in self._named.items():
+            if isinstance(h, GroupHandle):
+                groups_out.append(
+                    {
+                        "id": gname,
+                        "members": [it.item_id for it in h._collect_items() if it.item_id],
+                    }
+                )
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "doc_id": doc_id if doc_id is not None else self.doc_id,
+            "preset": self.preset,
+            "metrics": {
+                "bond_length": float(self.bond_length),
+                "label_size": float(self.label_size),
+                "caption_size": float(self.caption_size),
+                "line_width": float(self.line_width),
+                "bold_width": float(self.bold_width),
+                "bond_spacing": float(self.bond_spacing),
+                "hash_spacing": float(self.hash_spacing),
+                "margin_width": float(self.margin_width),
+            },
+            "frame": {
+                "frame_width_pt": float(self.frame_width_pt) if self.frame_width_pt is not None else None,
+                "frame_height_pt": float(self.frame_height_pt) if self.frame_height_pt is not None else None,
+                "white_frame": bool(self.white_frame),
+                "center_in_frame": bool(self.center_in_frame),
+            },
+            "palette": dict(PALETTE),
+            "mols": mols_out,
+            "objects": objects_out,
+            "groups": groups_out,
+            "metadata": copy.deepcopy(self.metadata),
+        }
+
+    @classmethod
+    def from_doc(
+        cls,
+        doc_or_path: Union[Dict[str, Any], str, Path],
+        *,
+        use_local_prefs: bool = False,
+        prefs_path: Optional[Union[str, Path]] = None,
+    ) -> "Canvas":
+        """Losslessly rehydrate a live editable Canvas from a `.csmith.json` dict or file path."""
+        if isinstance(doc_or_path, (str, Path)):
+            p = Path(doc_or_path).expanduser()
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        elif isinstance(doc_or_path, dict):
+            doc = doc_or_path
+        else:
+            raise ValueError("Canvas.from_doc expects a dict or path to a .csmith.json file.")
+
+        metrics = doc.get("metrics") or {}
+        frame = doc.get("frame") or {}
+        cv = cls(
+            preset=str(doc.get("preset") or "paper"),
+            bond_length=float(metrics.get("bond_length", 25.2)),
+            label_size=float(metrics["label_size"]) if metrics.get("label_size") is not None else None,
+            caption_size=float(metrics["caption_size"]) if metrics.get("caption_size") is not None else None,
+            line_width=float(metrics.get("line_width", 1.59)),
+            bold_width=float(metrics.get("bold_width", 3.66)),
+            bond_spacing=float(metrics.get("bond_spacing", 16.0)),
+            hash_spacing=float(metrics.get("hash_spacing", 5.05)),
+            margin_width=float(metrics.get("margin_width", 2.01)),
+            frame_width_pt=float(frame["frame_width_pt"]) if frame.get("frame_width_pt") is not None else None,
+            frame_height_pt=float(frame["frame_height_pt"]) if frame.get("frame_height_pt") is not None else None,
+            white_frame=bool(frame["white_frame"]) if frame.get("white_frame") is not None else None,
+            center_in_frame=bool(frame["center_in_frame"]) if frame.get("center_in_frame") is not None else None,
+            doc_id=doc.get("doc_id"),
+            use_local_prefs=use_local_prefs,
+            prefs_path=prefs_path,
+            metadata=doc.get("metadata") if isinstance(doc.get("metadata"), dict) else None,
+        )
+        # Preserve explicit None for frame dimensions when saved with None on a preset
+        if "frame_width_pt" in frame and frame["frame_width_pt"] is None:
+            cv.frame_width_pt = None
+        if "frame_height_pt" in frame and frame["frame_height_pt"] is None:
+            cv.frame_height_pt = None
+
+        raw_mols = doc.get("mols") or {}
+        mol_items_by_id: Dict[str, _MolItem] = {}
+        pending_brackets: List[Tuple[_BracketItem, str]] = []
+
+        for obj in doc.get("objects") or []:
+            otype = str(obj.get("type", "")).strip().lower()
+            oid = str(obj.get("id") or "")
+            oname = obj.get("name")
+            orole = obj.get("semantic_role")
+            otags = obj.get("tags")
+
+            item: Optional[_CanvasItem] = None
+            if otype == "mol":
+                mid = str(obj["mol_id"])
+                if mid not in raw_mols:
+                    raise KeyError(f"Object {oid!r} references missing mol_id {mid!r}.")
+                mol = Mol.from_doc(raw_mols[mid])
+                item_id = oid or cv._alloc_item_id("mol", oname)
+                m_item = _MolItem(mol, name=oname, item_id=item_id, semantic_role=orole, tags=otags)
+                mol_items_by_id[item_id] = m_item
+                item = m_item
+            elif otype == "text":
+                t_item = _TextItem.from_dict(obj)
+                if not t_item.item_id:
+                    t_item.item_id = cv._alloc_item_id("text", oname)
+                item = t_item
+            elif otype == "bracket":
+                item_id = oid or cv._alloc_item_id("bracket", oname)
+                b_item = _BracketItem(
+                    float(obj["x0"]),
+                    float(obj["y0"]),
+                    float(obj["x1"]),
+                    float(obj["y1"]),
+                    lip=float(obj.get("lip", 7.0)),
+                    color=str(obj.get("color", "#000000")),
+                    line_width=float(obj.get("line_width", 1.4)),
+                    charge=str(obj.get("charge", "")),
+                    charge_size=float(obj.get("charge_size", 12.0)),
+                    ring_cy_val=float(obj["ring_cy"]) if obj.get("ring_cy") is not None else None,
+                    wrapped_mol=None,
+                    name=oname,
+                    item_id=item_id,
+                    semantic_role=orole,
+                    tags=otags,
+                )
+                if obj.get("wrapped_mol_id"):
+                    pending_brackets.append((b_item, str(obj["wrapped_mol_id"])))
+                item = b_item
+            elif otype == "arrow":
+                item_id = oid or cv._alloc_item_id("arrow", oname)
+                shafts: List[Dict[str, Any]] = []
+                for sh in obj.get("shafts") or []:
+                    sh_c = dict(sh)
+                    sh_c["tail"] = (float(sh["tail"][0]), float(sh["tail"][1]))
+                    sh_c["head"] = (float(sh["head"][0]), float(sh["head"][1]))
+                    shafts.append(sh_c)
+                labels = [_TextItem.from_dict(lb) for lb in (obj.get("labels") or [])]
+                cross = [
+                    (float(cl[0]), float(cl[1]), float(cl[2]), float(cl[3]), str(cl[4]), float(cl[5]))
+                    for cl in (obj.get("cross_lines") or [])
+                ]
+                item = _ArrowItem(
+                    shafts=shafts,
+                    labels=labels,
+                    cross_lines=cross,
+                    name=oname,
+                    item_id=item_id,
+                    semantic_role=orole,
+                    tags=otags,
+                    style=str(obj.get("style", "solid")),
+                    color=str(obj.get("color", "#000000")),
+                    label_size=float(obj.get("label_size", cv._default_text_size())),
+                    explicit_label_size=bool(obj.get("explicit_label_size", True)),
+                    line_width=float(obj.get("line_width", 1.4)),
+                    head_size=int(obj.get("head_size", 850)),
+                    line_gap=float(obj.get("line_gap", 14.5)),
+                    parallel_sep=float(obj.get("parallel_sep", 13.5)),
+                    above_text=obj.get("above"),
+                    below_text=obj.get("below"),
+                    paths=copy.deepcopy(obj.get("paths")) if obj.get("paths") is not None else None,
+                    src_id=obj.get("src"),
+                    dst_id=obj.get("dst"),
+                    label_dx=float(obj.get("label_dx", 0.0)),
+                    label_dy_above=float(obj.get("label_dy_above", 0.0)),
+                    label_dy_below=float(obj.get("label_dy_below", 0.0)),
+                )
+            elif otype == "curved_arrow":
+                item_id = oid or cv._alloc_item_id("curved_arrow", oname)
+                item = _CurvedArrowItem(
+                    tail=(float(obj["tail"][0]), float(obj["tail"][1])),
+                    head=(float(obj["head"][0]), float(obj["head"][1])),
+                    center=(float(obj["center"][0]), float(obj["center"][1])),
+                    radius=float(obj["radius"]),
+                    angular_size=float(obj["angular_size"]),
+                    head_type=str(obj.get("head_type", "Full")),
+                    color=str(obj.get("color", "#000000")),
+                    line_width=float(obj.get("line_width", 1.35)),
+                    head_size=int(obj.get("head_size", 800)),
+                    name=oname,
+                    item_id=item_id,
+                    semantic_role=orole,
+                    tags=otags,
+                )
+            elif otype == "divider":
+                item_id = oid or cv._alloc_item_id("divider", oname)
+                item = _DividerItem(
+                    float(obj["x0"]),
+                    float(obj["y0"]),
+                    float(obj["x1"]),
+                    float(obj["y1"]),
+                    orient=str(obj.get("orient", "h")),
+                    color=str(obj.get("color", "#000000")),
+                    line_width=float(obj.get("line_width", 0.9)),
+                    dashed=bool(obj.get("dashed", False)),
+                    span_canvas=bool(obj.get("span_canvas", False)),
+                    span_pad=float(obj.get("span_pad", 0.0)),
+                    name=oname,
+                    item_id=item_id,
+                    semantic_role=orole,
+                    tags=otags,
+                )
+            else:
+                raise ValueError(f"Unsupported canvas document object type {otype!r}.")
+
+            cv._items.append(item)
+            handle = ItemHandle(item, cv)
+            cv._register_handle(handle, oname)
+
+        for b_item, wrapped_id in pending_brackets:
+            if wrapped_id in mol_items_by_id:
+                b_item._wrapped_mol = mol_items_by_id[wrapped_id]
+
+        for grp in doc.get("groups") or []:
+            gid = str(grp.get("id") or "").strip()
+            m_ids = [str(mid) for mid in (grp.get("members") or []) if str(mid) in cv._by_id]
+            if gid and m_ids:
+                cv.group([cv._by_id[mid] for mid in m_ids], name=gid)
+
+        return cv
+
+    def save_doc(self, out_path: Union[str, Path], *, doc_id: Optional[str] = None) -> Path:
+        """Write reversible `.csmith.json` document to disk."""
+        dst = Path(out_path).expanduser()
+        if not dst.name.lower().endswith(".csmith.json") and dst.suffix.lower() != ".json":
+            dst = dst.with_name(f"{dst.stem}.csmith.json")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        eff_id = doc_id if doc_id is not None else (self.doc_id or dst.name.replace(".csmith.json", "").replace(".json", ""))
+        payload = self.to_doc(doc_id=eff_id)
+        dst.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return dst
+
+    @classmethod
+    def load_doc(
+        cls,
+        path: Union[str, Path],
+        *,
+        use_local_prefs: bool = False,
+        prefs_path: Optional[Union[str, Path]] = None,
+    ) -> "Canvas":
+        """Load a live editable Canvas directly from a `.csmith.json` file."""
+        return cls.from_doc(path, use_local_prefs=use_local_prefs, prefs_path=prefs_path)
+
+    # ------------------------------------------------------------------
+    # 9. Pure DTD-Valid CDXML Assembly + Native CDX / PNG / SVG Export
     # ------------------------------------------------------------------
 
     def _build_cdxml(
@@ -1448,6 +2503,8 @@ class Canvas:
         center_in_frame: Optional[bool] = None,
     ) -> Tuple[str, float, float, Dict[str, Any]]:
         """Serialize entire Canvas into strict DTD-valid CDXML with optional fixed-width pure-white frame."""
+        if self.use_local_prefs and not self._prefs_applied:
+            self.apply_local_preferences()
         eff_frame_w: Optional[float] = (
             float(frame_width_pt)
             if frame_width_pt is not None
@@ -1803,6 +2860,7 @@ class Canvas:
         emit_cdx: bool = True,
         emit_png: bool = True,
         emit_svg: bool = False,
+        emit_doc: bool = False,
         width_px: int = 2400,
         margin_pt: float = 24.0,
         margin_px: int = 42,
@@ -1811,7 +2869,7 @@ class Canvas:
         white_frame: Optional[bool] = None,
         center_in_frame: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Export CDXML + native binary CDX + crisp PNG (and optional SVG) with optional fixed-width white frame."""
+        """Export CDXML + native binary CDX + crisp PNG (and optional SVG / reversible .csmith.json)."""
         dst = Path(out_cdxml)
         if dst.suffix.lower() != ".cdxml":
             dst = dst.with_suffix(".cdxml")
@@ -1825,6 +2883,11 @@ class Canvas:
             center_in_frame=center_in_frame,
         )
         dst.write_text(xml_text, encoding="utf-8")
+
+        doc_path: Optional[str] = None
+        if emit_doc:
+            saved_doc = self.save_doc(dst.with_name(f"{dst.stem}.csmith.json"), doc_id=self.doc_id or dst.stem)
+            doc_path = str(saved_doc)
 
         cdx_path: Optional[str] = None
         if emit_cdx:
@@ -1929,12 +2992,14 @@ class Canvas:
             "cdx": cdx_path,
             "png": png_path,
             "svg": svg_path,
+            "doc": doc_path,
             "width_pt": round(page_w, 2),
             "height_pt": round(page_h, 2),
             "frame_width_pt": meta["frame_width_pt"],
             "frame_height_pt": meta["frame_height_pt"],
             "ink_width_pt": meta["ink_width_pt"],
             "frame_overflow_warning": meta["frame_overflow_warning"],
+            "applied_preferences": list(self.applied_preferences),
         }
         if warnings:
             out["warnings"] = warnings
