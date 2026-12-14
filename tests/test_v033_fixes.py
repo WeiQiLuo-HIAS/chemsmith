@@ -255,8 +255,13 @@ class TestV033Fixes(unittest.TestCase):
         rset_h = set(ms_hemi[0].atom_map.values())
         o2_h = next(nb for nb in ir_hemi.neighbor_ids(c2_h) if nb not in rset_h)
         o3_h = next(nb for nb in ir_hemi.neighbor_ids(c3_h) if nb not in rset_h)
-        # Outward tilt pushes O2 right and O3 left so C2-OBn and C3-BnO stay crisply spaced
-        self.assertGreater(lk_hemi.coords[o2_h][0] - lk_hemi.coords[o3_h][0], lk_hemi.coords[c2_h][0] - lk_hemi.coords[c3_h][0])
+        # v0.5.4: C2/C3 single-substituent Haworth shafts are strictly vertical (+/-90 deg),
+        # while semantic label_just_hints orient C2-BnO & C3-BnO leftward to clear C1-down OH cleanly.
+        self.assertAlmostEqual(lk_hemi.coords[o2_h][0], lk_hemi.coords[c2_h][0], delta=1e-3)
+        self.assertAlmostEqual(lk_hemi.coords[o3_h][0], lk_hemi.coords[c3_h][0], delta=1e-3)
+        hints_h = lk_hemi.meta.get("label_just_hints", {})
+        self.assertEqual(hints_h.get(o2_h), "Right")
+        self.assertEqual(hints_h.get(o3_h), "Right")
 
         # (c) [3.3.0] bicyclic 2,3-O-isopropylidene D-Manf oxocarbenium envelope_330: O2/O3 clear of O4+
         smi_330 = "CC1(C)O[C@@H]2[C@H](O1)C=[O+][C@@H]2[C@H]1COC(C)(C)O1"
