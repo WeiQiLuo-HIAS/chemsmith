@@ -310,23 +310,140 @@ def anomeric_is_up(entry: SugarTruthEntry, anomer: str) -> Optional[bool]:
     return anomer == "alpha"
 
 
+_GENERIC_TOKEN_PREFIX = "__GENERIC__:"
+
+_GENERIC_FLIP_TO_CANON: Dict[str, str] = {
+    "PGO": "OPG",
+    "PgO": "OPg",
+    "RO": "OR",
+    "R'O": "OR'",
+    "ArO": "OAr",
+    "PGHN": "NHPG",
+    "PgHN": "NHPg",
+    "RHN": "NHR",
+    "PGS": "SPG",
+    "PgS": "SPg",
+    "RS": "SR",
+    "ArS": "SAr",
+}
+
+_REAL_FLIP_TO_CANON: Dict[str, str] = {
+    "BnO": "OBn",
+    "AcO": "OAc",
+    "BzO": "OBz",
+    "MeO": "OMe",
+    "EtO": "OEt",
+    "PivO": "OPiv",
+    "LevO": "OLev",
+    "PMBO": "OPMB",
+    "NapO": "ONap",
+    "MpO": "OMp",
+    "TMSO": "OTMS",
+    "TESO": "OTES",
+    "TBSO": "OTBS",
+    "TIPSO": "OTIPS",
+    "TBDPSO": "OTBDPS",
+    "TfO": "OTf",
+    "TsO": "OTs",
+    "MsO": "OMs",
+    "HO": "OH",
+}
+
+_GENERIC_LABEL_RE = re.compile(
+    r"^(?:O(?:PG|Pg|P|R|Ar|Acyl)|(?:NH|N|S)(?:PG|Pg|P|R|Ar)|(?:PG|Pg|P|R|X|LG|Nu|Ar|E|Z))(?:\d+|['\u2032]+)?$"
+)
+
+
+def _resolve_generic_label(sub_name: str) -> Optional[str]:
+    """Return canonical heteroatom-first generic label (e.g. 'OPG', 'OR', 'PG') or None."""
+    s = str(sub_name or "").strip()
+    if not s:
+        return None
+    if s in _GENERIC_FLIP_TO_CANON:
+        return _GENERIC_FLIP_TO_CANON[s]
+    # Handle indexed/primed flipped oxygen forms like PG1O -> OPG1, R1O -> OR1, P1O -> OP1
+    m_flip = re.match(r"^((?:PG|Pg|P|R|Ar)(?:\d+|['\u2032]+))O$", s)
+    if m_flip:
+        return "O" + m_flip.group(1)
+    if _GENERIC_LABEL_RE.match(s):
+        return s
+    return None
+
+
+def _norm_pos_key(pos_key: Any) -> str:
+    """Normalize residue position keys (2, '2', 'c2', 'C2') -> 'C2'."""
+    s = str(pos_key).strip()
+    if s.isdigit():
+        return f"C{s}"
+    if len(s) >= 2 and s[0] in ("c", "C") and s[1:].isdigit():
+        return f"C{s[1:]}"
+    return s
+
+
+def _pg_to_oxy_sub(pg_val: str) -> str:
+    """Convert a protecting group token (e.g. 'PG', 'Bn', 'OPG', 'PGO') into an O-linked substituent name."""
+    s = str(pg_val or "").strip()
+    if not s:
+        return "OH"
+    if s in ("H", "OH", "NH2", "NHAc", "F", "Cl", "Br", "I") or "[*]" in s:
+        return s
+    if s in _GENERIC_FLIP_TO_CANON:
+        return _GENERIC_FLIP_TO_CANON[s]
+    if s in _REAL_FLIP_TO_CANON:
+        return _REAL_FLIP_TO_CANON[s]
+    m_flip = re.match(r"^((?:PG|Pg|P|R|Ar)(?:\d+|['\u2032]+))O$", s)
+    if m_flip:
+        return "O" + m_flip.group(1)
+    if s.startswith(("NH", "NP", "S")):
+        return s
+    if s[0] == "O" and len(s) >= 2 and not s.startswith(("Os", "Og")):
+        return s
+    return f"O{s}"
+
+
+def _infer_pg_from_markush(mp_raw: Any, registry_map: Dict[str, str]) -> Optional[str]:
+    """Infer default O-protecting group from a markush_protect spec (e.g. '(OPG)n' -> 'OPG', '(OR)n' -> 'OR')."""
+    if mp_raw is None:
+        return None
+    raw_lbl = mp_raw if isinstance(mp_raw, str) else (mp_raw.get("label") if isinstance(mp_raw, dict) else None)
+    if not raw_lbl:
+        return None
+    s = str(raw_lbl).strip()
+    s = re.sub(r"_\{[^}]*\}\s*$", "", s)
+    s = re.sub(r"[nmxk]\s*$", "", s)
+    if s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    if not s:
+        return None
+    cand = _pg_to_oxy_sub(s)
+    if _resolve_generic_label(cand) is not None:
+        return cand
+    if cand in registry_map or (cand.startswith("O") and cand[1:] in registry_map):
+        return cand
+    return None
+
+
 def _sub_smiles_for_name(sub_name: str, registry_map: Dict[str, str]) -> str:
-    if sub_name in registry_map:
-        return registry_map[sub_name]
-    if f"O{sub_name}" in registry_map:
-        return registry_map[f"O{sub_name}"]
-    if sub_name.startswith("O") and len(sub_name) > 1 and sub_name[1:] in registry_map and registry_map[sub_name[1:]].startswith("[*]O"):
-        return registry_map[sub_name[1:]]
-    if sub_name == "OH":
+    s_in = _REAL_FLIP_TO_CANON.get(sub_name, sub_name)
+    if s_in in registry_map:
+        return registry_map[s_in]
+    if f"O{s_in}" in registry_map:
+        return registry_map[f"O{s_in}"]
+    if s_in.startswith("O") and len(s_in) > 1 and s_in[1:] in registry_map and registry_map[s_in[1:]].startswith("[*]O"):
+        return registry_map[s_in[1:]]
+    if s_in == "OH":
         return "[*]O"
-    if sub_name == "H":
+    if s_in == "H":
         return "[*][H]"
-    if sub_name == "NH2":
+    if s_in == "NH2":
         return "[*]N"
-    if sub_name in ("F", "Cl", "Br", "I"):
-        return f"[*]{sub_name}"
-    if "[*]" in sub_name:
-        return sub_name
+    if s_in in ("F", "Cl", "Br", "I"):
+        return f"[*]{s_in}"
+    if "[*]" in s_in:
+        return s_in
+    gen_lbl = _resolve_generic_label(s_in)
+    if gen_lbl is not None:
+        return f"{_GENERIC_TOKEN_PREFIX}{gen_lbl}"
     raise ValueError(f"Unknown substituent {sub_name!r}; register in abbreviations.json or pass [*] SMILES")
 
 
@@ -385,6 +502,22 @@ def _attach_smiles_branch_3d(
         pos[h_idx] = (p0[0] + 1.09 * direction[0], p0[1] + 1.09 * direction[1], p0[2] + 1.09 * direction[2])
         tag_map[h_idx] = f"{prefix}_H"
         return h_idx
+
+    if smiles_with_star.startswith(_GENERIC_TOKEN_PREFIX):
+        gen_lbl = smiles_with_star[len(_GENERIC_TOKEN_PREFIX):]
+        da = Chem.Atom(0)
+        da.SetProp("atomLabel", gen_lbl)
+        d_idx = rw.AddAtom(da)
+        rw.AddBond(anchor_idx, d_idx, Chem.BondType.SINGLE)
+        p0 = pos[anchor_idx]
+        d_nrm = math.sqrt(sum(c * c for c in direction)) or 1.0
+        pos[d_idx] = (
+            p0[0] + 1.48 * direction[0] / d_nrm,
+            p0[1] + 1.48 * direction[1] / d_nrm,
+            p0[2] + 1.48 * direction[2] / d_nrm,
+        )
+        tag_map[d_idx] = f"{prefix}_G"
+        return d_idx
 
     frag = Chem.MolFromSmiles(smiles_with_star)
     if frag is None:
@@ -649,7 +782,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
     rw = Chem.RWMol()
     pos: Dict[int, Tuple[float, float, float]] = {}
     tag_map: Dict[int, str] = {}
-    motif_specs: List[Tuple[str, SugarTruthEntry, str, Dict[str, int], Dict[str, str], List[Any], str]] = []
+    motif_specs: List[Tuple[str, SugarTruthEntry, str, Dict[str, int], Dict[str, str], List[Any], str, Dict[str, Any]]] = []
     # map residue.position -> (carbon_rw_idx, exocyclic_O_or_N_or_None, dir_vec)
     site_attach_points: Dict[Tuple[str, str], Tuple[int, Optional[int], Tuple[float, float, float]]] = {}
     recorded_stereo: Dict[str, List[Any]] = {"tetrahedral": [], "double_bonds": [], "unspec_double_bonds": []}
@@ -668,10 +801,57 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
         linked_donors[(d_res, d_pos)] = {"idx": idx, **lk}
         linked_targets[(a_res, a_pos)] = {"idx": idx, **lk}
 
+    top_pg_default = spec.get("pg")
+    is_single_res_spec = "residues" not in spec
+
     for res_idx, (res_id, rspec) in enumerate(residues_spec.items()):
         anomer, entry = parse_sugar_name(rspec["sugar"])
         conformer = rspec.get("conformer", entry.default_conformer)
-        subs = dict(rspec.get("subs", {}))
+
+        # Merge pg_map / positions / subs (precedence: subs > positions > pg_map)
+        subs: Dict[str, str] = {}
+        raw_pg_map = rspec.get("pg_map")
+        if isinstance(raw_pg_map, dict):
+            for pk, pv in raw_pg_map.items():
+                if pv is not None:
+                    subs[_norm_pos_key(pk)] = _pg_to_oxy_sub(str(pv))
+        raw_positions = rspec.get("positions")
+        if isinstance(raw_positions, dict):
+            for pk, pv in raw_positions.items():
+                if pv is not None:
+                    subs[_norm_pos_key(pk)] = str(pv).strip()
+        raw_subs = rspec.get("subs")
+        if isinstance(raw_subs, dict):
+            for pk, pv in raw_subs.items():
+                if pv is not None:
+                    subs[_norm_pos_key(pk)] = str(pv).strip()
+
+        pg_raw = rspec.get("pg", top_pg_default if top_pg_default is not None else None)
+        mp_raw = rspec.get("markush_protect", spec.get("markush_protect") if is_single_res_spec else None)
+        keep_raw = rspec.get("keep_positions")
+        if keep_raw is None and isinstance(mp_raw, dict) and "keep_positions" in mp_raw:
+            keep_raw = mp_raw.get("keep_positions")
+        if keep_raw is None and is_single_res_spec:
+            keep_raw = spec.get("keep_positions")
+
+        strip_mode = (keep_raw is not None) or (mp_raw is not None)
+        keep_set: set[str] = {_norm_pos_key(p) for p in (keep_raw or [])}
+
+        if pg_raw is not None and str(pg_raw).strip():
+            default_oxy_sub = _pg_to_oxy_sub(str(pg_raw))
+        elif mp_raw is not None:
+            default_oxy_sub = _infer_pg_from_markush(mp_raw, abbr_map) or "OH"
+        else:
+            default_oxy_sub = "OH"
+
+        protect_anomeric = rspec.get("protect_anomeric", True)
+        if pg_raw is not None and str(pg_raw).strip() and protect_anomeric:
+            c1_default_sub = default_oxy_sub
+        elif strip_mode and "C1" in keep_set:
+            c1_default_sub = default_oxy_sub
+        else:
+            c1_default_sub = "OH"
+
         acetals = list(rspec.get("acetals", []))
         anomeric_quat = rspec.get("anomeric_quat")
         _validate_residue(res_id, entry, subs, acetals, anomer, anomeric_quat)
@@ -684,8 +864,18 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
         for ac_idx, ac in enumerate(acetals):
             sites = ac["sites"] if isinstance(ac, dict) else ac
             kind = ac.get("kind", "isopropylidene") if isinstance(ac, dict) else "isopropylidene"
-            acetal_sites[sites[0]] = (ac_idx, kind)
-            acetal_sites[sites[1]] = (ac_idx, kind)
+            acetal_sites[_norm_pos_key(sites[0])] = (ac_idx, kind)
+            acetal_sites[_norm_pos_key(sites[1])] = (ac_idx, kind)
+
+        def _pos_kept(pos_name: str) -> bool:
+            return (
+                (not strip_mode)
+                or (pos_name in keep_set)
+                or (pos_name in subs)
+                or (pos_name in acetal_sites)
+                or ((res_id, pos_name) in linked_targets)
+                or ((res_id, pos_name) in linked_donors)
+            )
 
         atom_map_idx: Dict[str, int] = {}
 
@@ -735,7 +925,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                 if (res_id, anom_cname) in linked_donors:
                     site_attach_points[(res_id, anom_cname)] = (atom_map_idx[anom_cname], None, tuple(v_or))
                 else:
-                    anom_sub = subs.get("C2", "OH")
+                    anom_sub = subs.get("C2", c1_default_sub)
                     _attach(atom_map_idx[anom_cname], tuple(v_or), _sub_smiles_for_name(anom_sub, abbr_map), f"{res_id}.C2sub")
             elif anomeric_quat:
                 # Dual substitution on C1 (quaternary center!)
@@ -748,14 +938,14 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                 elif (res_id, "C1") in linked_donors:
                     site_attach_points[(res_id, "C1")] = (atom_map_idx["C1"], None, tuple(v_alpha))
                 else:
-                    _attach(atom_map_idx["C1"], tuple(v_alpha), _sub_smiles_for_name(subs.get("C1", "OH"), abbr_map), f"{res_id}.C1a")
+                    _attach(atom_map_idx["C1"], tuple(v_alpha), _sub_smiles_for_name(subs.get("C1", c1_default_sub), abbr_map), f"{res_id}.C1a")
 
                 if "beta" in anomeric_quat:
                     _attach(atom_map_idx["C1"], tuple(v_beta), _sub_smiles_for_name(anomeric_quat["beta"], abbr_map), f"{res_id}.C1b")
                 elif (res_id, "C1") in linked_donors and "alpha" in anomeric_quat:
                     site_attach_points[(res_id, "C1")] = (atom_map_idx["C1"], None, tuple(v_beta))
                 elif "alpha" in anomeric_quat:
-                    _attach(atom_map_idx["C1"], tuple(v_beta), _sub_smiles_for_name(subs.get("C1", "OH"), abbr_map), f"{res_id}.C1b")
+                    _attach(atom_map_idx["C1"], tuple(v_beta), _sub_smiles_for_name(subs.get("C1", c1_default_sub), abbr_map), f"{res_id}.C1b")
             else:
                 if (res_id, "C1") in linked_donors:
                     lk_anom = linked_donors[(res_id, "C1")].get("anomer", anomer)
@@ -774,7 +964,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                 if (res_id, "C1") in linked_donors:
                     site_attach_points[(res_id, "C1")] = (atom_map_idx["C1"], None, tuple(v_sub))
                 elif "C1" not in acetal_sites:
-                    c1_sub = subs.get("C1", "OH")
+                    c1_sub = subs.get("C1", c1_default_sub)
                     _attach(atom_map_idx["C1"], tuple(v_sub), _sub_smiles_for_name(c1_sub, abbr_map), f"{res_id}.C1sub")
 
             # Ring carbons C2, C3, C4 (or C3, C4, C5 for Neu5Ac)
@@ -784,6 +974,8 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                 pc = ring_coords[cname]
                 if entry.ring_type == "ulopyranosonic" and cname == "C3":
                     # CH2
+                    continue
+                if not _pos_kept(cname):
                     continue
                 is_up = entry.ring_stereo_up[cname]
                 v_sub = vu if is_up else vd
@@ -802,13 +994,22 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                 ):
                     _attach(atom_map_idx[cname], tuple(v_sub), _sub_smiles_for_name("NHAc", abbr_map), f"{res_id}.{cname}nhac")
                 elif cname not in acetal_sites:
-                    _attach(atom_map_idx[cname], tuple(v_sub), "[*]O", f"{res_id}.O_{cname}")
+                    _attach(atom_map_idx[cname], tuple(v_sub), _sub_smiles_for_name(default_oxy_sub, abbr_map), f"{res_id}.O_{cname}")
 
             # Tail carbon (C5 for pyranose, C6 for Neu5Ac)
             vu, vd = _tet_dirs_at_ring_vertex(ring_coords, ring_labels, 4)
             ptail = ring_coords[c_tail_name]
-            if entry.c6_kind == "H":
-                # Pentopyranose: C5 is CH2 (no C6)
+            tail_kept = (
+                (not strip_mode)
+                or (c_tail_name in keep_set)
+                or ("C6" in keep_set)
+                or ("C6" in subs)
+                or (c_tail_name in subs)
+                or ("C6" in acetal_sites)
+                or ((res_id, "C6") in linked_targets)
+            )
+            if entry.c6_kind == "H" or not tail_kept:
+                # Pentopyranose or Markush-stripped C5: C5 is bare CH2 (no C6)
                 pass
             else:
                 is_up = entry.ring_stereo_up[c_tail_name]
@@ -829,7 +1030,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                         c6_sub = "CO2Me"
                     _attach(atom_map_idx[c_tail_name], tuple(v_sub), _sub_smiles_for_name(c6_sub, abbr_map), f"{res_id}.C6")
                 elif entry.c6_kind == "CH2OH":
-                    # Add C6 methylene carbon first, then attach subs["C6"] (default OH) onto C6!
+                    # Add C6 methylene carbon first, then attach subs["C6"] (default default_oxy_sub) onto C6!
                     c6_idx = rw.AddAtom(Chem.Atom(6))
                     atom_map_idx["C6"] = c6_idx
                     rw.AddBond(atom_map_idx[c_tail_name], c6_idx, Chem.BondType.SINGLE)
@@ -839,7 +1040,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                     if (res_id, "C6") in linked_targets:
                         site_attach_points[(res_id, "C6")] = (c6_idx, None, tuple(v_sub))
                     elif "C6" not in acetal_sites:
-                        c6_sub = subs.get("C6", "OH")
+                        c6_sub = subs.get("C6", default_oxy_sub)
                         if c6_sub in ("CO2Me", "CO2H", "CO2Et"):
                             # Uronic ester substitute replaces C6 directly if explicitly passed
                             raise ValueError("Use uronic sugar name (e.g. D-GlcA) for C6 carboxyl derivatives")
@@ -952,10 +1153,12 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                 if (res_id, "C1") in linked_donors:
                     site_attach_points[(res_id, "C1")] = (atom_map_idx["C1"], None, d_c1)
                 else:
-                    _attach(atom_map_idx["C1"], d_c1, _sub_smiles_for_name(subs.get("C1", "OH"), abbr_map), f"{res_id}.C1sub")
+                    _attach(atom_map_idx["C1"], d_c1, _sub_smiles_for_name(subs.get("C1", c1_default_sub), abbr_map), f"{res_id}.C1sub")
 
             # C2, C3
             for cname in ("C2", "C3"):
+                if not _pos_kept(cname):
+                    continue
                 is_up = entry.ring_stereo_up[cname]
                 pc = ring_coords[cname]
                 vh = fur_dir(cname, not is_up)
@@ -969,78 +1172,97 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                 elif cname in subs:
                     _attach(atom_map_idx[cname], v_sub, _sub_smiles_for_name(subs[cname], abbr_map), f"{res_id}.{cname}sub")
                 elif cname not in acetal_sites:
-                    _attach(atom_map_idx[cname], v_sub, "[*]O", f"{res_id}.O_{cname}")
+                    _attach(atom_map_idx[cname], v_sub, _sub_smiles_for_name(default_oxy_sub, abbr_map), f"{res_id}.O_{cname}")
 
             # C4 + C5 (+ C6 for hexofuranoses)
-            is_up_c4 = entry.ring_stereo_up["C4"]
-            p4 = ring_coords["C4"]
-            vh4 = fur_dir("C4", not is_up_c4)
-            h4_idx = rw.AddAtom(Chem.Atom(1))
-            rw.AddBond(atom_map_idx["C4"], h4_idx, Chem.BondType.SINGLE)
-            pos[h4_idx] = (p4[0] + vh4[0], p4[1] + vh4[1], p4[2] + vh4[2])
-            tag_map[h4_idx] = f"{res_id}.H_C4"
+            fur_tail_kept = (
+                (not strip_mode)
+                or any(p in keep_set for p in ("C4", "C5", "C6"))
+                or ("C5" in subs)
+                or ("C6" in subs)
+                or ("C5" in acetal_sites)
+                or ("C6" in acetal_sites)
+                or ((res_id, "C5") in linked_targets)
+                or ((res_id, "C6") in linked_targets)
+            )
+            if fur_tail_kept:
+                is_up_c4 = entry.ring_stereo_up["C4"]
+                p4 = ring_coords["C4"]
+                vh4 = fur_dir("C4", not is_up_c4)
+                h4_idx = rw.AddAtom(Chem.Atom(1))
+                rw.AddBond(atom_map_idx["C4"], h4_idx, Chem.BondType.SINGLE)
+                pos[h4_idx] = (p4[0] + vh4[0], p4[1] + vh4[1], p4[2] + vh4[2])
+                tag_map[h4_idx] = f"{res_id}.H_C4"
 
-            v_c4 = fur_dir("C4", is_up_c4)
-            c5_idx = rw.AddAtom(Chem.Atom(6))
-            atom_map_idx["C5"] = c5_idx
-            rw.AddBond(atom_map_idx["C4"], c5_idx, Chem.BondType.SINGLE)
-            p5 = (p4[0] + 1.5 * v_c4[0], p4[1] + 1.5 * v_c4[1], p4[2] + 1.5 * v_c4[2])
-            pos[c5_idx] = p5
-            tag_map[c5_idx] = f"{res_id}.C5"
+                v_c4 = fur_dir("C4", is_up_c4)
+                c5_idx = rw.AddAtom(Chem.Atom(6))
+                atom_map_idx["C5"] = c5_idx
+                rw.AddBond(atom_map_idx["C4"], c5_idx, Chem.BondType.SINGLE)
+                p5 = (p4[0] + 1.5 * v_c4[0], p4[1] + 1.5 * v_c4[1], p4[2] + 1.5 * v_c4[2])
+                pos[c5_idx] = p5
+                tag_map[c5_idx] = f"{res_id}.C5"
 
-            if entry.c6_kind == "CH2OH":
-                if (res_id, "C5") in linked_targets:
-                    site_attach_points[(res_id, "C5")] = (c5_idx, None, v_c4)
-                elif "C5" not in acetal_sites:
-                    _attach(c5_idx, v_c4, _sub_smiles_for_name(subs.get("C5", "OH"), abbr_map), f"{res_id}.C5sub")
-                else:
-                    site_attach_points[(res_id, "C5")] = (c5_idx, None, v_c4)
-            elif entry.c6_kind == "CH(OH)CH2OH":
-                c6_idx = rw.AddAtom(Chem.Atom(6))
-                h5_idx = rw.AddAtom(Chem.Atom(1))
-                atom_map_idx["C6"] = c6_idx
-                rw.AddBond(c5_idx, c6_idx, Chem.BondType.SINGLE)
-                rw.AddBond(c5_idx, h5_idx, Chem.BondType.SINGLE)
-                tag_map[c6_idx] = f"{res_id}.C6"
-                tag_map[h5_idx] = f"{res_id}.H_C5"
+                if entry.c6_kind == "CH2OH":
+                    if (res_id, "C5") in linked_targets:
+                        site_attach_points[(res_id, "C5")] = (c5_idx, None, v_c4)
+                    elif "C5" not in acetal_sites:
+                        _attach(c5_idx, v_c4, _sub_smiles_for_name(subs.get("C5", default_oxy_sub), abbr_map), f"{res_id}.C5sub")
+                    else:
+                        site_attach_points[(res_id, "C5")] = (c5_idx, None, v_c4)
+                elif entry.c6_kind == "CH(OH)CH2OH":
+                    c6_idx = rw.AddAtom(Chem.Atom(6))
+                    h5_idx = rw.AddAtom(Chem.Atom(1))
+                    atom_map_idx["C6"] = c6_idx
+                    rw.AddBond(c5_idx, c6_idx, Chem.BondType.SINGLE)
+                    rw.AddBond(c5_idx, h5_idx, Chem.BondType.SINGLE)
+                    tag_map[c6_idx] = f"{res_id}.C6"
+                    tag_map[h5_idx] = f"{res_id}.H_C5"
 
-                # Local tetrahedral basis around C5->C4 bond
-                b1 = [p4[i] - p5[i] for i in range(3)]
-                nb1 = math.sqrt(sum(c * c for c in b1))
-                b1 = [c / nb1 for c in b1]
-                ref = [0.0, 0.0, 1.0]
-                e1 = [b1[1] * ref[2] - b1[2] * ref[1], b1[2] * ref[0] - b1[0] * ref[2], b1[0] * ref[1] - b1[1] * ref[0]]
-                ne1 = math.sqrt(sum(c * c for c in e1)) or 1.0
-                e1 = [c / ne1 for c in e1]
-                e2 = [b1[1] * e1[2] - b1[2] * e1[1], b1[2] * e1[0] - b1[0] * e1[2], b1[0] * e1[1] - b1[1] * e1[0]]
-                c109, s109 = -1.0 / 3.0, math.sqrt(8.0 / 9.0)
-                dirs = [
-                    [c109 * b1[i] + s109 * (math.cos(math.radians(k * 120.0)) * e1[i] + math.sin(math.radians(k * 120.0)) * e2[i]) for i in range(3)]
-                    for k in range(3)
-                ]
-                order = [0, 1, 2] if (entry.c5_side_cip or "R") == "R" else [0, 2, 1]
-                v_o5, v_c6, v_h5 = dirs[order[0]], dirs[order[1]], dirs[order[2]]
-                pos[c6_idx] = tuple(p5[i] + 1.54 * v_c6[i] for i in range(3))
-                pos[h5_idx] = tuple(p5[i] + 1.09 * v_h5[i] for i in range(3))
-                if (res_id, "C5") in linked_targets:
-                    site_attach_points[(res_id, "C5")] = (c5_idx, None, tuple(v_o5))
-                elif "C5" not in acetal_sites:
-                    _attach(c5_idx, tuple(v_o5), _sub_smiles_for_name(subs.get("C5", "OH"), abbr_map), f"{res_id}.O5sub")
-                else:
-                    # Wait: acetal will attach O5 at C5; store direction!
-                    site_attach_points[(res_id, "C5")] = (c5_idx, None, tuple(v_o5))
-                if (res_id, "C6") in linked_targets:
-                    site_attach_points[(res_id, "C6")] = (c6_idx, None, tuple(v_c6))
-                elif "C6" not in acetal_sites:
-                    _attach(c6_idx, tuple(v_c6), _sub_smiles_for_name(subs.get("C6", "OH"), abbr_map), f"{res_id}.C6sub")
-                else:
-                    site_attach_points[(res_id, "C6")] = (c6_idx, None, tuple(v_c6))
+                    # Local tetrahedral basis around C5->C4 bond
+                    b1 = [p4[i] - p5[i] for i in range(3)]
+                    nb1 = math.sqrt(sum(c * c for c in b1))
+                    b1 = [c / nb1 for c in b1]
+                    ref = [0.0, 0.0, 1.0]
+                    e1 = [b1[1] * ref[2] - b1[2] * ref[1], b1[2] * ref[0] - b1[0] * ref[2], b1[0] * ref[1] - b1[1] * ref[0]]
+                    ne1 = math.sqrt(sum(c * c for c in e1)) or 1.0
+                    e1 = [c / ne1 for c in e1]
+                    e2 = [b1[1] * e1[2] - b1[2] * e1[1], b1[2] * e1[0] - b1[0] * e1[2], b1[0] * e1[1] - b1[1] * e1[0]]
+                    c109, s109 = -1.0 / 3.0, math.sqrt(8.0 / 9.0)
+                    dirs = [
+                        [c109 * b1[i] + s109 * (math.cos(math.radians(k * 120.0)) * e1[i] + math.sin(math.radians(k * 120.0)) * e2[i]) for i in range(3)]
+                        for k in range(3)
+                    ]
+                    order = [0, 1, 2] if (entry.c5_side_cip or "R") == "R" else [0, 2, 1]
+                    v_o5, v_c6, v_h5 = dirs[order[0]], dirs[order[1]], dirs[order[2]]
+                    pos[c6_idx] = tuple(p5[i] + 1.54 * v_c6[i] for i in range(3))
+                    pos[h5_idx] = tuple(p5[i] + 1.09 * v_h5[i] for i in range(3))
+                    if (res_id, "C5") in linked_targets:
+                        site_attach_points[(res_id, "C5")] = (c5_idx, None, tuple(v_o5))
+                    elif "C5" not in acetal_sites:
+                        _attach(c5_idx, tuple(v_o5), _sub_smiles_for_name(subs.get("C5", default_oxy_sub), abbr_map), f"{res_id}.O5sub")
+                    else:
+                        # Wait: acetal will attach O5 at C5; store direction!
+                        site_attach_points[(res_id, "C5")] = (c5_idx, None, tuple(v_o5))
+                    if (res_id, "C6") in linked_targets:
+                        site_attach_points[(res_id, "C6")] = (c6_idx, None, tuple(v_c6))
+                    elif "C6" not in acetal_sites:
+                        _attach(c6_idx, tuple(v_c6), _sub_smiles_for_name(subs.get("C6", default_oxy_sub), abbr_map), f"{res_id}.C6sub")
+                    else:
+                        site_attach_points[(res_id, "C6")] = (c6_idx, None, tuple(v_c6))
+
+        extra_motif_meta: Dict[str, Any] = {}
+        if pg_raw is not None and str(pg_raw).strip():
+            extra_motif_meta["pg"] = str(pg_raw).strip()
+        if mp_raw is not None:
+            extra_motif_meta["markush_protect"] = mp_raw
+        if keep_raw is not None:
+            extra_motif_meta["keep_positions"] = sorted(keep_set)
 
         # Construct cyclic acetals for this residue
         for ac_idx, ac in enumerate(acetals):
             sites = ac["sites"] if isinstance(ac, dict) else ac
             kind = ac.get("kind", "isopropylidene") if isinstance(ac, dict) else "isopropylidene"
-            s1, s2 = sites
+            s1, s2 = _norm_pos_key(sites[0]), _norm_pos_key(sites[1])
             c_a, c_b = atom_map_idx[s1], atom_map_idx[s2]
             o_a = rw.AddAtom(Chem.Atom(8))
             o_b = rw.AddAtom(Chem.Atom(8))
@@ -1096,7 +1318,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
             else:
                 raise ValueError(f"Unsupported acetal kind: {kind!r}")
 
-        motif_specs.append((res_id, entry, conformer, atom_map_idx, subs, acetals, anomer))
+        motif_specs.append((res_id, entry, conformer, atom_map_idx, subs, acetals, anomer, extra_motif_meta))
 
     # Connect inter-residue linkages
     for idx, lk in enumerate(linkages):
@@ -1210,7 +1432,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
             tag_to_ir_id[atom.GetProp("_sugar_tag")] = ir.atoms[idx].id
 
     motifs: List[MotifTagIR] = []
-    for res_id, entry, conformer, amap_rw, subs, acetals, anomer in motif_specs:
+    for res_id, entry, conformer, amap_rw, subs, acetals, anomer, extra_motif_meta in motif_specs:
         ir_map: Dict[str, str] = {}
         for role, rw_idx in amap_rw.items():
             t = tag_map.get(rw_idx)
@@ -1231,6 +1453,7 @@ def compile_sugar_spec(spec: Dict[str, Any]) -> ChemIR:
                     "c6_kind": entry.c6_kind,
                     "acetals": acetals,
                     "subs": subs,
+                    **extra_motif_meta,
                 },
             )
         )

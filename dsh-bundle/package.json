@@ -1,12 +1,12 @@
 {
   "name": "chemsmith",
-  "version": "0.4.6",
+  "version": "0.5.0",
   "private": false,
   "description": "Clean-room chemistry vector drawing engine for DeepSeek Harness: general organic reaction schemes, mechanisms, catalytic cycles, condition screening tables, and substrate scopes alongside stereochemical and carbohydrate scaffolds, with strict dual-gate CDXML, SVG, and PNG export.",
   "type": "module",
   "license": "MIT",
   "keywords": ["dsh-plugin", "deepseek-harness", "chemistry", "cdxml", "svg", "rdkit", "carbohydrates", "mcp", "ai4s"],
-  "files": ["cordis.patch.yml", "chemsmith-exoskeleton.mjs", "README.md"],
+  "files": ["cordis.patch.yml", "chemsmith-exoskeleton.mjs", "rules", "README.md"],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

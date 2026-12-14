@@ -4,6 +4,25 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Added
+- **Agent-Native ChemDraw Workbench (`chemsmith.workbench`, MCP `draw_workbench`, CLI `chemsmith workbench`)**:
+  - Added live editable `Mol` + `Canvas` primitives (`Canvas`, `Mol`, `run_workbench_ops` exported top-level from `chemsmith`) mirroring ChemDraw's orthogonal workflows with zero raw XML authoring: `stamp`, `clone`, `markush`, `clear_site`, `clear_charge`, `attach`, `set_label`, `recolor`, `dim`, `show_terminal_me` (with `include_alkene_ch2`), true 3D `flip_h`/`flip_v`, `rotate`, `place`, `step` (auto-measuring condition text width and aligning `ring_cy`), `bracket`, `arrow` (including `parallel_2`, `dashed`, `no_go`, `eq`, `retro`), `curved_arrow`, `text`, `divider`, `align`, `distribute`, `group`, and `Canvas.for_slide`.
+  - Added the 7th converged MCP tool `draw_workbench` (with `"auto"` / `"custom"`-first preset schema) and `chemsmith workbench` CLI subcommand, exporting DTD-valid `.cdxml`, pure-Python binary `.cdx`, `.png`, and `.svg`.
+- **Fixed-Width Invisible White Locking Frame & Canvas Presets (`workbench/canvas.py`, `workbench/ops.py`, `recipe.py`, `mcp_server.py`)**:
+  - Added fixed-width pure-white unfilled locking frames (`frame_width_pt` / `canvas_frame_width_pt`, `white_frame=True`) and `Canvas` presets (`paper`, `thesis_a4` at `1300.0 pt`, `slide_16_9` at `1056 × 594 pt`) across both `Canvas` and `render_recipe`.
+  - Locks identical printed bond-length scale (`< 1%` variance) between narrow single molecules and wide multi-step reactions in Word/PowerPoint, prevents ChemDraw OLE size jumps after double-click editing, preserves exact width across binary `.cdx` round-trips, and reports `frame_overflow_warning` when content exceeds the locked frame width.
+- **Correctness-by-Construction Single-Molecule & Chemistry Upgrades (`scaffolds/bicyclic_and_metallocene.py`, `scaffolds/pyranose_chair.py`, `core/label_truth.py`, `core/ir.py`, `layout/pose_seed.py`, `layout/mol_assembler.py`, `layout/scene_layout.py`, `layout/scene_primitives.py`, `gates/identity_gate.py`, `stoich.py`)**:
+  - Added true 3D `y_flip` (`transform: "rotate_180_h"` / `Mol.flip_h`) preserving absolute stereochemistry on pyranose chairs with front-bottom `Bold` `O5–C5`.
+  - Added `norbornane` (`exo`/`endo`-norborneol) and `bicyclo[2.2.2]octane` (`DABCO`) scaffolds (`37` registered `RING_TEMPLATES` total) with plain-solid 3D cage projections (zero spurious cage wedges) and exact `lift_3d` verification, plus plain-solid equatorial `C7–Ph` `lift_3d` verification on `4,6-O-benzylidene` acetals.
+  - Added cyclic α-oxy `[C+]–O` ↔ `C=[O+]` resonance canonicalization in `core/ir.py` and `gates/identity_gate.py` (eliminating `AtomValenceException` and recognizing resonance equivalence cleanly in Gate 1).
+  - Added `PoseSeed` forward-only reaction-chain pose inheritance (`inherit_pose: true` default + explicit `clone` + local `edits`) keeping `0°` core orientation drift across `donor → oxocarbenium → product` chains.
+  - Added Layer 0 single canvas truth (`core/label_truth.py` `resolve_chem_label` + `VisualFrame`), compact `AuPPh3` (`Ph3PAu`) superatom folding, compact horizontal axial `O–CH2–CF3` and downward-right `C1–CH2–C(=O)–Ph` sidechain refinement, strict vertical `C4` axial locking (`dx == 0`), `explicit_heteroatom_me=True` terminal heteroatom-methyl labeling, `fishhook` single-electron curved arrow standoff (`HalfLeft`/`HalfRight`), and 4-decimal `hrms` adduct ions (`[M+H]+`, `[M+Na]+`, `[M+NH4]+`, `[M-H]-`, `[M+Cl]-`) alongside `exact_mass` in `chem_stoich`.
+- **Universal Chemistry Extensibility & Anti-Bypass Discipline (`mcp_server.py`, `docs/CUSTOM_PACKS.md`, `docs/ARCHITECTURE_V05.md`, `dsh-bundle/rules/chemsmith-anti-bypass.md`)**:
+  - Updated MCP dropdown schemas to lead with `"auto"` and include `"custom"` so agents across every chemistry domain are never boxed into rigid presets.
+  - Added zero-code custom pack documentation (`docs/CUSTOM_PACKS.md`), v0.5 architecture specification (`docs/ARCHITECTURE_V05.md`), and anti-bypass agent discipline rule (`dsh-bundle/rules/chemsmith-anti-bypass.md`).
+
 ## [0.4.6] - 2026-12-14
 
 ### Fixed

@@ -477,7 +477,7 @@ class TestWave1EnginePrimitives(unittest.TestCase):
         self.assertEqual(pon_nodes[0].find("t").attrib.get("Justification"), "Right")
         self.assertEqual(
             [(s.text or "", s.attrib.get("face", "0")) for s in pon_nodes[0].find("t").findall("s")],
-            [("(PO)", "0"), ("n", "32")],
+            [("(PO)", "0"), ("n", "34")],
         )
 
         # 5. Pyranose C1=[O+]5 oxocarbenium half-chair (authentic 60-deg sidewall, flush C2->C1 WedgeEnd; C2..C5 stereo intact)

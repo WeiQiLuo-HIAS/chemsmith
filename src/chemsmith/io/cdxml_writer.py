@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape
 
-from ..core.rich_text import parse_atom_label, parse_rich_text, resolve_atom_label_layout
-try:
-    from ..core.rich_text import flip_left_chem_label as _flip_left_chem_label
-except ImportError:  # pragma: no cover - fallback when rich_text lacks flip_left_chem_label
-    _flip_left_chem_label = None
+from ..canvas.vector_doc import (
+    _SOFT_HIGHLIGHT_COLORS,
+    expand_scene_arrow_specs,
+    resolve_lone_pair_geometry,
+)
+from ..core.label_truth import label_runs_to_spans, resolve_node_label
+from ..core.rich_text import parse_rich_text
 from ..layout.models import (
     AssembledMolecule,
     AssembledScene,
@@ -26,39 +28,6 @@ from ..layout.scene_primitives import (
     scene_bbox,
     scene_heteroatom_label_bounds,
 )
-
-
-_FALLBACK_LEFT_FLIPS: Dict[str, str] = {
-    "CF3": "F3C", "CCl3": "Cl3C", "CBr3": "Br3C", "CI3": "I3C",
-    "OCF3": "F3CO", "SCF3": "F3CS", "SF5": "F5S",
-    "NO2": "O2N", "CN": "NC", "CHO": "OHC",
-    "CO2Me": "MeO2C", "CO2Et": "EtO2C", "CO2Bn": "BnO2C", "CO2tBu": "tBuO2C", "CO2H": "HO2C",
-    "SO2Me": "MeO2S", "SO2Ph": "PhO2S", "SO2CF3": "F3CO2S",
-    "PPh3": "Ph3P", "AuPPh3": "Ph3PAu",
-    "CH2CF3": "F3CCH2", "CH2OH": "HOH2C",
-    "NHAc": "AcHN", "NHBoc": "BocHN", "NHFmoc": "FmocHN", "NHTroc": "TrocHN",
-    "NHTs": "TsHN", "NHNs": "NsHN", "NHMs": "MsHN", "NHCbz": "CbzHN",
-    "NPhth": "PhthN", "NMe2": "Me2N", "NEt2": "Et2N",
-}
-
-
-def _safe_flip_left_chem_label(text: str) -> str:
-    if _flip_left_chem_label is not None:
-        return _flip_left_chem_label(text)
-    s = str(text or "").strip()
-    if not s or len(s) < 2:
-        return text
-    if s in _FALLBACK_LEFT_FLIPS:
-        return _FALLBACK_LEFT_FLIPS[s]
-    if s.startswith("Au") and len(s) >= 3 and not s.endswith("Au"):
-        return _safe_flip_left_chem_label(s[2:]) + "Au"
-    if s[0] == "O" and not s[1].isdigit() and not s.startswith(("Os", "Og")) and not s.endswith("O"):
-        return s[1:] + "O"
-    if s[0] == "S" and not s[1].isdigit() and not s.startswith(("Si", "Se", "Sn", "Sb", "Sc", "Sm", "Sr")) and not s.endswith("S"):
-        return s[1:] + "S"
-    if s.startswith("NH") and len(s) >= 3 and not s.endswith(("N", "HN")):
-        return s[2:] + "HN"
-    return s
 
 
 def _format_sshaded_orbital_xml(
@@ -140,6 +109,26 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
     label_font_name = str(style.get("label_font_name", "Arial"))
     symbol_font_id = int(style.get("symbol_font_id", 7))
     symbol_font_name = str(style.get("symbol_font_name", "Symbol"))
+
+    # Pre-normalize soft highlight fill/color presets into color_hex before building <colortable>
+    def _prep_highlight_colors(gr_list: List[Dict[str, Any]]) -> None:
+        for gr_h in gr_list:
+            gk_h = str(gr_h.get("kind", "")).lower()
+            if gk_h in ("highlight_circle", "highlight_oval", "soft_highlight", "highlight_poly", "highlight_polygon", "highlight_ring", "highlight_rect"):
+                if not gr_h.get("color_hex"):
+                    raw_c = gr_h.get("fill") or gr_h.get("color")
+                    if isinstance(raw_c, str) and raw_c.strip():
+                        rc_low = raw_c.strip().lower()
+                        if rc_low in _SOFT_HIGHLIGHT_COLORS:
+                            gr_h["color_hex"] = _SOFT_HIGHLIGHT_COLORS[rc_low]
+                        elif raw_c.strip().startswith("#"):
+                            gr_h["color_hex"] = raw_c.strip().upper()
+                    if not gr_h.get("color_hex") and (gr_h.get("color_idx") is None or gr_h.get("color_idx") == 3):
+                        gr_h["color_hex"] = "#FDE68A"
+
+    _prep_highlight_colors(getattr(scene, "graphics", []))
+    for _m_prep in scene.molecules:
+        _prep_highlight_colors(getattr(_m_prep, "graphics", []))
 
     colors_dict, cidx_map = resolve_scene_color_table(scene)
 
@@ -283,12 +272,64 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
         elif gkind == "symbol":
             cx_s, cy_s = gr["center"]
             stype = str(gr.get("symbol_type", "Electron"))
-            sz_s = float(gr.get("radius", 10.0))
+            if "lonepair" in stype.lower() or "lone_pair" in stype.lower():
+                (lpcx, lpcy), lp1, lp2, _, _ = resolve_lone_pair_geometry(gr, bond_len=bond_len)
+                dx_lp, dy_lp = lp2[0] - lp1[0], lp2[1] - lp1[1]
+                lines.append(
+                    f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" GraphicType="Symbol" '
+                    f'SymbolType="LonePair" '
+                    f'BoundingBox="{sx(lpcx)} {sy(lpcy)} {sx(lpcx + dx_lp)} {sy(lpcy + dy_lp)}" '
+                    f'color="{gcol}"/>'
+                )
+            else:
+                sz_s = float(gr.get("radius", 10.0))
+                lines.append(
+                    f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" GraphicType="Symbol" '
+                    f'SymbolType="{escape(stype)}" '
+                    f'BoundingBox="{sx(cx_s)} {sy(cy_s)} {sx(cx_s + sz_s)} {sy(cy_s)}" '
+                    f'color="{gcol}"/>'
+                )
+        elif gkind == "lone_pair":
+            (lpcx, lpcy), lp1, lp2, _, _ = resolve_lone_pair_geometry(gr, bond_len=bond_len)
+            dx_lp, dy_lp = lp2[0] - lp1[0], lp2[1] - lp1[1]
             lines.append(
                 f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" GraphicType="Symbol" '
-                f'SymbolType="{escape(stype)}" '
-                f'BoundingBox="{sx(cx_s)} {sy(cy_s)} {sx(cx_s + sz_s)} {sy(cy_s)}" '
+                f'SymbolType="LonePair" '
+                f'BoundingBox="{sx(lpcx)} {sy(lpcy)} {sx(lpcx + dx_lp)} {sy(lpcy + dy_lp)}" '
                 f'color="{gcol}"/>'
+            )
+        elif gkind in ("highlight_circle", "highlight_oval", "soft_highlight"):
+            cx_h, cy_h = gr["center"]
+            r_h = float(gr.get("radius", 0.48 * bond_len))
+            rx_h = float(gr.get("rx", r_h))
+            ry_h = float(gr.get("ry", r_h))
+            lines.append(
+                f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" '
+                f'GraphicType="Oval" OvalType="Circle Filled" FillType="Solid" '
+                f'BoundingBox="{sx(cx_h - rx_h)} {sy(cy_h - ry_h)} {sx(cx_h + rx_h)} {sy(cy_h + ry_h)}" '
+                f'Center3D="{sx(cx_h)} {sy(cy_h)} 0" '
+                f'MajorAxisEnd3D="{sx(cx_h + rx_h)} {sy(cy_h)} 0" '
+                f'MinorAxisEnd3D="{sx(cx_h)} {sy(cy_h + ry_h)} 0" '
+                f'color="{gcol}"/>'
+            )
+        elif gkind in ("highlight_poly", "highlight_polygon", "highlight_ring"):
+            pts_hp = [p for p in (gr.get("points") or ()) if len(p) >= 2]
+            if len(pts_hp) >= 3:
+                xs_hp = [float(p[0]) for p in pts_hp]
+                ys_hp = [float(p[1]) for p in pts_hp]
+                cpts_s = " ".join(f"{sx(float(p[0]))} {sy(float(p[1]))}" for p in pts_hp)
+                lines.append(
+                    f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" '
+                    f'GraphicType="Polygon" FillType="Solid" '
+                    f'BoundingBox="{sx(min(xs_hp))} {sy(min(ys_hp))} {sx(max(xs_hp))} {sy(max(ys_hp))}" '
+                    f'CurvePoints="{cpts_s}" color="{gcol}"/>'
+                )
+        elif gkind == "highlight_rect":
+            lines.append(
+                f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" '
+                f'GraphicType="Rectangle" RectangleType="RoundEdge" FillType="Solid" CornerRadius="600" '
+                f'BoundingBox="{sx(gr["x0"])} {sy(gr["y0"])} {sx(gr["x1"])} {sy(gr["y1"])}" '
+                f'color="{gcol}" LineWidth="0.00"/>'
             )
 
     # Pre-allocate bond XML IDs across all molecules so cross-fragment Markush CrossingBonds resolve cleanly!
@@ -304,7 +345,43 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
         per_mol_bond_xml_ids.append(bmap_m)
 
     for mol_idx, mol in enumerate(scene.molecules):
-        # 0. Emit semantic atom highlight halos underneath molecules (lowest Z among mol primitives)
+        # 0. Emit semantic atom/ring highlight halos & soft highlights underneath molecules (lowest Z among mol primitives)
+        for gr_bg in getattr(mol, "graphics", []):
+            gk_bg = str(gr_bg.get("kind", "")).lower()
+            gcol_bg = int(gr_bg.get("color_idx", 3))
+            if gk_bg in ("highlight_circle", "highlight_oval", "soft_highlight"):
+                cx_h, cy_h = gr_bg["center"]
+                r_h = float(gr_bg.get("radius", 0.48 * bond_len))
+                rx_h = float(gr_bg.get("rx", r_h))
+                ry_h = float(gr_bg.get("ry", r_h))
+                lines.append(
+                    f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" '
+                    f'GraphicType="Oval" OvalType="Circle Filled" FillType="Solid" '
+                    f'BoundingBox="{sx(cx_h - rx_h)} {sy(cy_h - ry_h)} {sx(cx_h + rx_h)} {sy(cy_h + ry_h)}" '
+                    f'Center3D="{sx(cx_h)} {sy(cy_h)} 0" '
+                    f'MajorAxisEnd3D="{sx(cx_h + rx_h)} {sy(cy_h)} 0" '
+                    f'MinorAxisEnd3D="{sx(cx_h)} {sy(cy_h + ry_h)} 0" '
+                    f'color="{gcol_bg}"/>'
+                )
+            elif gk_bg in ("highlight_poly", "highlight_polygon", "highlight_ring"):
+                pts_hp = [p for p in (gr_bg.get("points") or ()) if len(p) >= 2]
+                if len(pts_hp) >= 3:
+                    xs_hp = [float(p[0]) for p in pts_hp]
+                    ys_hp = [float(p[1]) for p in pts_hp]
+                    cpts_s = " ".join(f"{sx(float(p[0]))} {sy(float(p[1]))}" for p in pts_hp)
+                    lines.append(
+                        f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" '
+                        f'GraphicType="Polygon" FillType="Solid" '
+                        f'BoundingBox="{sx(min(xs_hp))} {sy(min(ys_hp))} {sx(max(xs_hp))} {sy(max(ys_hp))}" '
+                        f'CurvePoints="{cpts_s}" color="{gcol_bg}"/>'
+                    )
+            elif gk_bg == "highlight_rect":
+                lines.append(
+                    f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" '
+                    f'GraphicType="Rectangle" RectangleType="RoundEdge" FillType="Solid" CornerRadius="600" '
+                    f'BoundingBox="{sx(gr_bg["x0"])} {sy(gr_bg["y0"])} {sx(gr_bg["x1"])} {sy(gr_bg["y1"])}" '
+                    f'color="{gcol_bg}" LineWidth="0.00"/>'
+                )
         for hl in mol.halos:
             lines.append(
                 f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" '
@@ -411,35 +488,22 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
             px, py = sx(nd["x"]), sy(nd["y"])
             if nd["node_type"] == "Fragment" and nd.get("fragment_data"):
                 fd = nd["fragment_data"]
-                tl = fd["text_layout"]
-                just = tl["justification"]
-                tx_f = float(tl["x"])
-                ty_f = float(tl["y"])
-                nb_ids_f = [x for x in adj_mol.get(aid, []) if x in mol.nodes]
-                left_geom_f = False
-                right_geom_f = False
-                if len(nb_ids_f) == 1:
-                    nb_f = mol.nodes[nb_ids_f[0]]
-                    dx_f = float(nd["x"]) - float(nb_f["x"])
-                    dy_f = float(nd["y"]) - float(nb_f["y"])
-                    len_f = math.hypot(dx_f, dy_f)
-                    if len_f > 1e-4:
-                        left_geom_f = dx_f < -0.35 * len_f
-                        right_geom_f = dx_f > 0.35 * len_f
-                is_rev_f = (not tl.get("preserve_ltr")) and (
-                    left_geom_f or (bool(tl.get("reversed_visual")) and not right_geom_f)
-                )
-                if is_rev_f and just != "Right":
-                    just = "Right"
-                    tx_f = float(nd["x"]) + 0.39 * label_size
-                frag_disp = _safe_flip_left_chem_label(str(fd["label"])) if is_rev_f else str(fd["label"])
-                frag_spans = parse_atom_label(
-                    frag_disp,
-                    default_color_idx=col,
-                    default_size=label_size,
+                nbr_pts_f = [
+                    (float(mol.nodes[x]["x"]), float(mol.nodes[x]["y"]))
+                    for x in adj_mol.get(aid, [])
+                    if x in mol.nodes
+                ]
+                res_f = resolve_node_label(nd, nbr_pts_f, font_size=label_size, bond_len=bond_len)
+                assert res_f is not None
+                just = res_f.justification
+                tx_f = float(nd["x"]) + res_f.anchor_offset[0]
+                ty_f = float(nd["y"]) + res_f.anchor_offset[1]
+                frag_spans = label_runs_to_spans(
+                    res_f.display_runs,
+                    color_idx=col,
+                    font_size=label_size,
                     label_font_id=label_font_id,
                     symbol_font_id=symbol_font_id,
-                    style=style,
                 )
                 lines.append(
                     f'    <n id="{nid}" p="{px} {py}" Z="{nz}" NodeType="Fragment" NeedsClean="yes" '
@@ -545,47 +609,26 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 col_attr = f' color="{col}"' if col != 3 else ""
                 ldisp_val = nd.get("label_display")
                 ldisp_attr = f' LabelDisplay="{escape(str(ldisp_val))}"' if ldisp_val else ""
-                extra_custom = nd.get("custom_text")
-                exp_lbl = nd.get("explicit_label")
-                shown_lbl = extra_custom or exp_lbl or ("H" if el == 1 else None)
-                if shown_lbl and not nd.get("suppress_label"):
-                    lbl_node = nd if (extra_custom or exp_lbl) else {**nd, "explicit_label": shown_lbl}
-                    explicit_just = str(nd.get("label_justification") or "").strip()
-                    if explicit_just.lower() == "center":
-                        disp_lbl = str(shown_lbl)
-                        just = "Center"
-                        tx = float(nd["x"])
-                        ty = float(nd["y"]) + 0.35 * label_size
-                    elif explicit_just.lower() in ("left", "right"):
-                        disp_lbl = str(shown_lbl)
-                        just = "Right" if explicit_just.lower() == "right" else "Left"
-                        tx = float(nd["x"]) + (0.36 * label_size if just == "Right" else -0.36 * label_size)
-                        ty = float(nd["y"]) + 0.39 * label_size
-                    else:
-                        disp_lbl, just, tx, ty = resolve_atom_label_layout(
-                            lbl_node, nbr_xs_map.get(aid, []), bond_len=bond_len, label_size=label_size
-                        )
-                        nb_ids_g = [x for x in adj_mol.get(aid, []) if x in mol.nodes]
-                        if len(nb_ids_g) == 1:
-                            nb_g = mol.nodes[nb_ids_g[0]]
-                            dx_g = float(nd["x"]) - float(nb_g["x"])
-                            dy_g = float(nd["y"]) - float(nb_g["y"])
-                            len_g = math.hypot(dx_g, dy_g)
-                            if len_g > 1e-4 and dx_g < -0.35 * len_g:
-                                just = "Right"
-                                tx = float(nd["x"]) + 0.36 * label_size
-                                if disp_lbl == str(shown_lbl):
-                                    disp_lbl = _safe_flip_left_chem_label(str(shown_lbl))
+                nbr_pts_g = [
+                    (float(mol.nodes[x]["x"]), float(mol.nodes[x]["y"]))
+                    for x in adj_mol.get(aid, [])
+                    if x in mol.nodes
+                ]
+                res_g = resolve_node_label(nd, nbr_pts_g, font_size=label_size, bond_len=bond_len)
+                if res_g is not None:
+                    disp_lbl = res_g.display_text
+                    just = res_g.justification
+                    tx = float(nd["x"]) + res_g.anchor_offset[0]
+                    ty = float(nd["y"]) + res_g.anchor_offset[1]
                     if nt_val == "GenericNickname" and just == "Right" and ("(" in disp_lbl or ")" in disp_lbl):
                         nt_val = "Nickname"
                     nt_attr = f' NodeType="{nt_val}"' if nt_val not in ("", "Element") else ""
-                    lbl_spans = parse_atom_label(
-                        disp_lbl,
-                        default_color_idx=col,
-                        default_size=label_size,
+                    lbl_spans = label_runs_to_spans(
+                        res_g.display_runs,
+                        color_idx=col,
+                        font_size=label_size,
                         label_font_id=label_font_id,
                         symbol_font_id=symbol_font_id,
-                        style=style,
                     )
                     lines.append(
                         f'    <n id="{nid}" p="{px} {py}" Z="{nz}"{nt_attr}{el_attr}{chg_attr}{rad_attr}{iso_attr}{nh_attr}{col_attr}{ldisp_attr}>'
@@ -819,11 +862,30 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
             elif gkind == "symbol":
                 cx_sm, cy_sm = gr["center"]
                 stype_m = str(gr.get("symbol_type", "Electron"))
-                sz_sm = float(gr.get("radius", 10.0))
+                if "lonepair" in stype_m.lower() or "lone_pair" in stype_m.lower():
+                    (lpcx, lpcy), lp1, lp2, _, _ = resolve_lone_pair_geometry(gr, bond_len=bond_len)
+                    dx_lp, dy_lp = lp2[0] - lp1[0], lp2[1] - lp1[1]
+                    lines.append(
+                        f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" GraphicType="Symbol" '
+                        f'SymbolType="LonePair" '
+                        f'BoundingBox="{sx(lpcx)} {sy(lpcy)} {sx(lpcx + dx_lp)} {sy(lpcy + dy_lp)}" '
+                        f'color="{gcol}"/>'
+                    )
+                else:
+                    sz_sm = float(gr.get("radius", 10.0))
+                    lines.append(
+                        f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" GraphicType="Symbol" '
+                        f'SymbolType="{escape(stype_m)}" '
+                        f'BoundingBox="{sx(cx_sm)} {sy(cy_sm)} {sx(cx_sm + sz_sm)} {sy(cy_sm)}" '
+                        f'color="{gcol}"/>'
+                    )
+            elif gkind == "lone_pair":
+                (lpcx, lpcy), lp1, lp2, _, _ = resolve_lone_pair_geometry(gr, bond_len=bond_len)
+                dx_lp, dy_lp = lp2[0] - lp1[0], lp2[1] - lp1[1]
                 lines.append(
                     f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" GraphicType="Symbol" '
-                    f'SymbolType="{escape(stype_m)}" '
-                    f'BoundingBox="{sx(cx_sm)} {sy(cy_sm)} {sx(cx_sm + sz_sm)} {sy(cy_sm)}" '
+                    f'SymbolType="LonePair" '
+                    f'BoundingBox="{sx(lpcx)} {sy(lpcy)} {sx(lpcx + dx_lp)} {sy(lpcy + dy_lp)}" '
                     f'color="{gcol}"/>'
                 )
         for cap in getattr(mol, "captions", []):
@@ -869,8 +931,9 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
             )
         )
 
-    # 6. Scene arrows (linear, curved, dashed, retrosynthetic, double-headed, no-go) and multi-span captions
-    for arr in scene.arrows:
+    # 6. Scene arrows (linear, curved, fishhook, equilibrium/unequal_equilibrium, dashed, retrosynthetic, double-headed, no-go) and multi-span captions
+    for raw_arr in scene.arrows:
+      for arr in expand_scene_arrow_specs(raw_arr):
         tx, ty = arr["tail"]
         hx, hy = arr["head"]
         acol = int(arr.get("color_idx", 3))

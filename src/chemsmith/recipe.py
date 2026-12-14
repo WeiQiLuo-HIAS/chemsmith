@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
+from .canvas.vector_doc import VRect, cdxml_to_vector_doc
 from .core.ir import (
     ChemIR,
     DisplayIntent,
@@ -17,7 +20,20 @@ from .core.ir import (
     reject_unknown_keys,
 )
 from .core.sugar_truth import compile_sugar_spec
+from .io.normalizer import (
+    _element_visual_bbox,
+    _parse_xy,
+    _serialize_cdxml,
+    _transform_coords_subtree,
+    cdxml_to_cdx,
+)
+from .layout.mol_assembler import assemble_molecule
+from .layout.pose_seed import PoseSeed, apply_clone_edits, extract_pose_seed
 from .pipeline import draw_from_ir, ir_from_dict
+from .render.external import run_external_cdx
+from .render.png_renderer import render_png
+from .render.preview import render_preview
+from .render.svg_renderer import render_svg
 
 
 _INTENT_KEYS = INTENT_KEYS
@@ -32,12 +48,17 @@ _RECIPE_ALLOWED_KEYS = frozenset({
     "sugar_spec",
     "ir",
     "generic_haworth",
+    "clone",
+    "edits",
     "intent",
     "style",
     "emit_svg",
     "emit_png",
     "emit_cdx",
     "width_px",
+    "canvas_frame_width_pt",
+    "frame_width_pt",
+    "white_frame",
     "title",
     "subtitle",
     "yield_note",
@@ -48,6 +69,9 @@ _RECIPE_ALLOWED_KEYS = frozenset({
 })
 
 _ITEM_ALLOWED_KEYS = frozenset({
+    "id",
+    "clone",
+    "edits",
     "smiles",
     "sugar_spec",
     "ir",
@@ -61,12 +85,24 @@ _ITEM_ALLOWED_KEYS = frozenset({
     "style_overrides",
     "scaffolds",
     "alkyne_dir",
+    "transform",
+    "fold_hint",
+    "face_toward",
+    "highlight_atoms",
+    "highlight_rings",
+    "flip_label",
     "color",
     "balls",
     "substituent_spheres",
     "markush_protect",
+    "bracketed",
+    "bracket",
+    "bracket_charge",
+    "bracket_style",
     "oxocarbenium_conformer",
     "conformer",
+    "inherit_pose",
+    "hero_bond",
     "intent",
     "display_intent",
     "panel_label",
@@ -76,10 +112,23 @@ _ITEM_ALLOWED_KEYS = frozenset({
 })
 
 
-def resolve_item_ir(spec: Union[Dict[str, Any], ChemIR]) -> ChemIR:
-    """Resolve one molecule item dict (smiles / sugar_spec / ir / generic_haworth) into ChemIR."""
+def resolve_item_ir(
+    spec: Union[Dict[str, Any], ChemIR],
+    *,
+    item_registry: Optional[Dict[str, Tuple[ChemIR, Dict[str, Any]]]] = None,
+    seed_registry: Optional[Dict[str, PoseSeed]] = None,
+) -> ChemIR:
+    """Resolve one molecule item dict (smiles / sugar_spec / ir / generic_haworth / clone) into ChemIR."""
     if isinstance(spec, ChemIR):
         return spec
+    if "clone" in spec and spec["clone"] is not None:
+        src_id = str(spec["clone"]).strip()
+        if not item_registry or src_id not in item_registry:
+            raise ValueError(f"Unknown clone source id {src_id!r}; must match an earlier item's 'id'.")
+        src_ir, src_spec = item_registry[src_id]
+        src_seed = (seed_registry or {}).get(src_id) if spec.get("inherit_pose") is not False else None
+        cloned_ir, _ = apply_clone_edits(src_ir, src_spec, spec.get("edits") or [], source_seed=src_seed)
+        return cloned_ir
     if "generic_haworth" in spec and spec["generic_haworth"] is not None:
         return ir_from_generic_haworth(spec["generic_haworth"])
     if "ir" in spec and spec["ir"] is not None:
@@ -89,7 +138,7 @@ def resolve_item_ir(spec: Union[Dict[str, Any], ChemIR]) -> ChemIR:
         return compile_sugar_spec(spec["sugar_spec"])
     if "smiles" in spec and spec["smiles"]:
         return ir_from_smiles(str(spec["smiles"]))
-    raise ValueError("Item must specify one of 'smiles', 'sugar_spec', 'ir', or 'generic_haworth'.")
+    raise ValueError("Item must specify one of 'smiles', 'sugar_spec', 'ir', 'generic_haworth', or 'clone'.")
 
 
 def _parse_text_payload(raw_text: str) -> Dict[str, Any]:
@@ -201,12 +250,24 @@ def normalize_item_captions(
                 "style_overrides",
                 "scaffolds",
                 "alkyne_dir",
+                "transform",
+                "fold_hint",
+                "face_toward",
+                "highlight_atoms",
+                "highlight_rings",
+                "flip_label",
                 "color",
                 "balls",
                 "substituent_spheres",
                 "markush_protect",
+                "bracketed",
+                "bracket",
+                "bracket_charge",
+                "bracket_style",
                 "oxocarbenium_conformer",
                 "conformer",
+                "inherit_pose",
+                "hero_bond",
             ):
                 if it.get(item_ik) is not None and item_ik not in pmi_d:
                     pmi_d[item_ik] = it[item_ik]
@@ -299,6 +360,134 @@ def _resolve_output_path(
     return p
 
 
+def _ensure_white_color_index(root: ET.Element) -> int:
+    """Return 1-based CDXML colortable index (2+) of pure white #FFFFFF, adding it if missing."""
+    ct_el = root.find("colortable")
+    if ct_el is None:
+        ct_el = ET.Element("colortable")
+        ET.SubElement(ct_el, "color", {"r": "1.0000", "g": "1.0000", "b": "1.0000"})
+        ET.SubElement(ct_el, "color", {"r": "0.0000", "g": "0.0000", "b": "0.0000"})
+        root.insert(0, ct_el)
+        return 2
+    colors = ct_el.findall("color")
+    for idx, c_el in enumerate(colors):
+        try:
+            r = float(c_el.attrib.get("r", "0"))
+            g = float(c_el.attrib.get("g", "0"))
+            b = float(c_el.attrib.get("b", "0"))
+            if r >= 0.99 and g >= 0.99 and b >= 0.99:
+                return 2 + idx
+        except ValueError:
+            continue
+    ET.SubElement(ct_el, "color", {"r": "1.0000", "g": "1.0000", "b": "1.0000"})
+    return 2 + len(colors)
+
+
+def _measure_page_ink_bbox(page: ET.Element, default_size: float) -> Tuple[float, float, float, float]:
+    """Compute true visual ink bounding box on a CDXML <page>, including implicit heteroatom labels."""
+    base_bb = _element_visual_bbox(page, default_size)
+    xs: List[float] = []
+    ys: List[float] = []
+    if base_bb is not None:
+        xs.extend([base_bb[0], base_bb[2]])
+        ys.extend([base_bb[1], base_bb[3]])
+    # Account for implicit heteroatom text extent on unlabeled non-carbon atoms (e.g. O, OH, NH2)
+    for n_el in page.iter("n"):
+        if n_el.find("t") is not None or "p" not in n_el.attrib:
+            continue
+        el_s = str(n_el.attrib.get("Element", "6")).strip()
+        if el_s not in ("6", "0", ""):
+            nx, ny = _parse_xy(n_el.attrib["p"])
+            xs.extend([nx - 0.70 * default_size, nx + 0.70 * default_size])
+            ys.extend([ny - 0.50 * default_size, ny + 0.50 * default_size])
+    if not xs or not ys:
+        return (0.0, 0.0, 100.0, 100.0)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _apply_canvas_frame_lock_to_cdxml(
+    cdxml_path: Path,
+    *,
+    frame_width_pt: float,
+    white_frame: bool = True,
+    margin_pt: float = 24.0,
+) -> Dict[str, Any]:
+    """Center a rendered CDXML page horizontally inside [0, frame_width_pt] and inject an invisible white frame."""
+    root = ET.parse(str(cdxml_path)).getroot()
+    page = root.find("page")
+    if page is None:
+        return {
+            "frame_width_pt": round(float(frame_width_pt), 2),
+            "ink_width_pt": 0.0,
+            "width_pt": round(float(frame_width_pt), 2),
+            "height_pt": 0.0,
+            "frame_overflow_warning": None,
+        }
+
+    default_size = float(root.attrib.get("LabelSize", "14.0"))
+    min_x, min_y, max_x, max_y = _measure_page_ink_bbox(page, default_size)
+    ink_w = max(0.0, max_x - min_x)
+    ink_h = max(0.0, max_y - min_y)
+    fw = float(frame_width_pt)
+    frame_overflow_warning: Optional[str] = None
+
+    if ink_w > fw:
+        frame_overflow_warning = (
+            f"Content width ({ink_w:.1f} pt) exceeds canvas_frame_width_pt ({fw:.1f} pt) "
+            f"by {ink_w - fw:.1f} pt."
+        )
+        dx = float(margin_pt) - min_x
+        page_w = max(fw, ink_w + 2.0 * float(margin_pt))
+    else:
+        dx = 0.5 * (fw - ink_w) - min_x
+        page_w = fw
+
+    dy = float(margin_pt) - min_y
+    page_h = max(60.0, ink_h + 2.0 * float(margin_pt))
+
+    for ch in list(page):
+        _transform_coords_subtree(ch, scale=1.0, dx=dx, dy=dy)
+
+    bb_str = f"0.00 0.00 {page_w:.2f} {page_h:.2f}"
+    root.attrib["BoundingBox"] = bb_str
+    page.attrib["BoundingBox"] = bb_str
+    page.attrib["Width"] = f"{page_w:.2f}"
+    page.attrib["Height"] = f"{page_h:.2f}"
+
+    if white_frame:
+        white_idx = _ensure_white_color_index(root)
+        max_id = 100
+        for el in root.iter():
+            raw_id = el.attrib.get("id", "")
+            if raw_id.isdigit():
+                max_id = max(max_id, int(raw_id))
+        frame_el = ET.Element(
+            "graphic",
+            {
+                "id": str(max_id + 1),
+                "Z": "1",
+                "GraphicType": "Rectangle",
+                "FillType": "None",
+                "LineType": "Solid",
+                "BoundingBox": bb_str,
+                "color": str(white_idx),
+                "LineWidth": "0.60",
+            },
+        )
+        page.insert(0, frame_el)
+
+    xml_text = _serialize_cdxml(root)
+    ET.fromstring(xml_text)
+    cdxml_path.write_text(xml_text, encoding="utf-8")
+    return {
+        "frame_width_pt": round(fw, 2),
+        "ink_width_pt": round(ink_w, 2),
+        "width_pt": round(page_w, 2),
+        "height_pt": round(page_h, 2),
+        "frame_overflow_warning": frame_overflow_warning,
+    }
+
+
 def render_recipe(
     recipe: Union[str, Path, Dict[str, Any]],
     out_cdxml: Optional[Union[str, Path]] = None,
@@ -307,6 +496,8 @@ def render_recipe(
     emit_png: Optional[bool] = None,
     emit_cdx: Optional[bool] = None,
     width_px: Optional[int] = None,
+    canvas_frame_width_pt: Optional[float] = None,
+    white_frame: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Compile and render a declarative YAML/JSON recipe into CDXML, SVG, and PNG."""
     source_p = Path(recipe) if isinstance(recipe, (str, Path)) and "\n" not in str(recipe) and Path(recipe).is_file() else None
@@ -315,6 +506,42 @@ def render_recipe(
     target_out = _resolve_output_path(data, out_cdxml, source_path=source_p)
 
     intent_dict = _extract_intent_dict(data)
+
+    # Extract canvas_frame_width_pt / white_frame from kwargs, top-level recipe, or scene dict
+    # (popping from scene before DisplayIntent.from_dict so strict scene key validation passes cleanly)
+    scene_frame_w: Any = None
+    scene_white_f: Any = None
+    if isinstance(intent_dict.get("scene"), dict):
+        sc_copy = dict(intent_dict["scene"])
+        for fk in ("canvas_frame_width_pt", "frame_width_pt"):
+            if fk in sc_copy:
+                val = sc_copy.pop(fk)
+                if scene_frame_w is None and val is not None:
+                    scene_frame_w = val
+        if "white_frame" in sc_copy:
+            val = sc_copy.pop("white_frame")
+            if val is not None:
+                scene_white_f = val
+        intent_dict["scene"] = sc_copy
+
+    raw_fw = (
+        canvas_frame_width_pt
+        if canvas_frame_width_pt is not None
+        else (
+            data.get("canvas_frame_width_pt")
+            if data.get("canvas_frame_width_pt") is not None
+            else (data.get("frame_width_pt") if data.get("frame_width_pt") is not None else scene_frame_w)
+        )
+    )
+    eff_frame_w: Optional[float] = float(raw_fw) if raw_fw is not None and float(raw_fw) > 0.0 else None
+
+    raw_wf = (
+        white_frame
+        if white_frame is not None
+        else (data.get("white_frame") if data.get("white_frame") is not None else scene_white_f)
+    )
+    eff_white_frame: bool = True if raw_wf is None else bool(raw_wf)
+
     top_yn = data.get("yield_note") if data.get("yield_note") is not None else data.get("product_note")
     raw_items = data.get("items")
     if isinstance(raw_items, list) and raw_items:
@@ -325,8 +552,68 @@ def render_recipe(
             top_subtitle=data.get("subtitle"),
             top_yield_note=top_yn,
         )
+        pmis: List[Dict[str, Any]] = [
+            dict(p) if isinstance(p, dict) else {}
+            for p in list(scene_norm.get("per_molecule_intents") or [])
+        ]
+        while len(pmis) < len(raw_items):
+            pmis.append({})
+
+        id_to_entry: Dict[str, Tuple[ChemIR, Dict[str, Any], int]] = {}
+        id_to_seed: Dict[str, PoseSeed] = {}
+        irs: List[ChemIR] = []
+        pmis_mutated = False
+        base_mol_intent_dict = {k: v for k, v in intent_dict.items() if k != "scene"}
+
+        for idx_it, it in enumerate(raw_items):
+            if isinstance(it, dict) and it.get("clone") is not None:
+                src_id = str(it["clone"]).strip()
+                if src_id not in id_to_entry:
+                    raise ValueError(
+                        f"Unknown clone source id {src_id!r} in items[{idx_it}]; must match an earlier item's 'id'."
+                    )
+                src_ir, src_spec, src_idx = id_to_entry[src_id]
+                want_inherit = (
+                    it.get("inherit_pose") is not False
+                    and pmis[idx_it].get("inherit_pose") is not False
+                    and intent_dict.get("inherit_pose") is not False
+                )
+                src_seed: Optional[PoseSeed] = None
+                if want_inherit:
+                    if src_id not in id_to_seed:
+                        src_in_d = dict(base_mol_intent_dict)
+                        src_in_d.update(pmis[src_idx])
+                        src_in_d["scene"] = {"kind": "single"}
+                        src_asm = assemble_molecule(src_ir, intent=DisplayIntent.from_dict(src_in_d))
+                        id_to_seed[src_id] = extract_pose_seed(src_asm, src_ir)
+                    src_seed = id_to_seed[src_id]
+
+                cloned_ir, edit_ov = apply_clone_edits(
+                    src_ir,
+                    src_spec,
+                    it.get("edits") or [],
+                    source_seed=src_seed,
+                )
+                if edit_ov:
+                    cur_pmi = pmis[idx_it]
+                    for ek, ev in edit_ov.items():
+                        if ek == "highlights":
+                            cur_pmi["highlights"] = list(ev) + list(cur_pmi.get("highlights") or [])
+                        elif cur_pmi.get(ek) is None:
+                            cur_pmi[ek] = ev
+                    pmis_mutated = True
+                irs.append(cloned_ir)
+                if it.get("id") is not None and str(it["id"]).strip():
+                    id_to_entry[str(it["id"]).strip()] = (cloned_ir, dict(it), idx_it)
+            else:
+                ir_i = resolve_item_ir(it)
+                irs.append(ir_i)
+                if isinstance(it, dict) and it.get("id") is not None and str(it["id"]).strip():
+                    id_to_entry[str(it["id"]).strip()] = (ir_i, dict(it), idx_it)
+
+        if pmis_mutated:
+            scene_norm["per_molecule_intents"] = pmis
         intent_dict["scene"] = scene_norm
-        irs: List[ChemIR] = [resolve_item_ir(it) for it in raw_items]
     else:
         if raw_items is not None and not isinstance(raw_items, list):
             raise ValueError("Field 'recipe.items' must be a list.")
@@ -352,13 +639,128 @@ def render_recipe(
     svg_flag = bool(data.get("emit_svg", True)) if emit_svg is None else bool(emit_svg)
     png_flag = bool(data.get("emit_png", True)) if emit_png is None else bool(emit_png)
     cdx_flag = bool(data.get("emit_cdx", False)) if emit_cdx is None else bool(emit_cdx)
+    eff_width_px = width_px if width_px is not None else data.get("width_px")
 
-    return draw_from_ir(
+    if eff_frame_w is None:
+        return draw_from_ir(
+            irs=irs,
+            out_cdxml=target_out,
+            intent=intent,
+            emit_svg=svg_flag,
+            emit_png=png_flag,
+            emit_cdx=cdx_flag,
+            width_px=eff_width_px,
+        )
+
+    res = draw_from_ir(
         irs=irs,
         out_cdxml=target_out,
         intent=intent,
-        emit_svg=svg_flag,
-        emit_png=png_flag,
-        emit_cdx=cdx_flag,
-        width_px=width_px if width_px is not None else data.get("width_px"),
+        emit_svg=False,
+        emit_png=False,
+        emit_cdx=False,
+        width_px=eff_width_px,
     )
+    cdxml_out = Path(res["cdxml"]) if res.get("cdxml") else Path(target_out)
+    if not cdxml_out.is_file():
+        return res
+
+    lock_meta = _apply_canvas_frame_lock_to_cdxml(
+        cdxml_out,
+        frame_width_pt=eff_frame_w,
+        white_frame=eff_white_frame,
+    )
+    res["frame_width_pt"] = lock_meta["frame_width_pt"]
+    res["ink_width_pt"] = lock_meta["ink_width_pt"]
+    res["width_pt"] = lock_meta["width_pt"]
+    res["height_pt"] = lock_meta["height_pt"]
+    res["frame_overflow_warning"] = lock_meta["frame_overflow_warning"]
+
+    warnings: List[str] = list(res.get("warnings") or [])
+    if lock_meta["frame_overflow_warning"]:
+        warnings.append(str(lock_meta["frame_overflow_warning"]))
+
+    if cdx_flag:
+        if os.environ.get("CHEMSMITH_CDX_CMD", "").strip():
+            cdx_res = run_external_cdx(cdxml_out)
+            if cdx_res.get("ok"):
+                res["cdx"] = cdx_res["path"]
+            else:
+                res["cdx"] = str(cdxml_to_cdx(cdxml_out))
+        else:
+            res["cdx"] = str(cdxml_to_cdx(cdxml_out))
+
+    if svg_flag or png_flag:
+        if eff_white_frame:
+            vdoc = cdxml_to_vector_doc(cdxml_out, pad=0.0)
+            if svg_flag:
+                res["svg"] = str(render_svg(vdoc, cdxml_out.with_suffix(".svg")))
+            if png_flag:
+                try:
+                    page_w_l = float(lock_meta["width_pt"])
+                    page_h_l = float(lock_meta["height_pt"])
+                    frame_vr = next(
+                        (
+                            it
+                            for it in vdoc.items
+                            if isinstance(it, VRect)
+                            and it.fill is None
+                            and (it.stroke or "").upper() == "#FFFFFF"
+                            and abs((it.x2 - it.x1) - page_w_l) < 1.0
+                            and abs((it.y2 - it.y1) - page_h_l) < 1.0
+                        ),
+                        None,
+                    )
+                    target_w_px = (
+                        int(eff_width_px)
+                        if (eff_width_px is not None and int(eff_width_px) > 0)
+                        else (960 if page_w_l < 360 else 1800)
+                    )
+                    render_w_px = (
+                        int(round(target_w_px * (vdoc.width / max(1.0, page_w_l))))
+                        if frame_vr is not None
+                        else target_w_px
+                    )
+                    png_out = render_png(
+                        vdoc,
+                        cdxml_out.with_suffix(".png"),
+                        width_px=render_w_px,
+                        pad_px=0,
+                    )
+                    png_p = str(png_out)
+                    try:
+                        from PIL import Image
+
+                        im = Image.open(png_p).convert("RGB")
+                        if frame_vr is not None and vdoc.width > 0 and vdoc.height > 0:
+                            sx_p = im.width / float(vdoc.width)
+                            sy_p = im.height / float(vdoc.height)
+                            cx0 = max(0, int(round(frame_vr.x1 * sx_p)))
+                            cy0 = max(0, int(round(frame_vr.y1 * sy_p)))
+                            cx1 = min(im.width, int(round(frame_vr.x2 * sx_p)))
+                            cy1 = min(im.height, int(round(frame_vr.y2 * sy_p)))
+                            if cx1 > cx0 and cy1 > cy0:
+                                im = im.crop((cx0, cy0, cx1, cy1))
+                        exp_h_px = max(1, int(round(target_w_px * (page_h_l / max(1.0, page_w_l)))))
+                        if im.width != target_w_px or abs(im.height - exp_h_px) > 1:
+                            im = im.resize((target_w_px, exp_h_px), Image.Resampling.LANCZOS)
+                        im.save(png_p, dpi=(300, 300))
+                    except Exception as exc:
+                        warnings.append(f"PNG frame finalize skipped: {exc}")
+                    res["png"] = png_p
+                except ImportError as exc:
+                    warnings.append(str(exc))
+        else:
+            prev = render_preview(
+                cdxml_out,
+                emit_svg=svg_flag,
+                emit_png=png_flag,
+                width_px=eff_width_px,
+            )
+            res["svg"] = prev.get("svg")
+            res["png"] = prev.get("png")
+            warnings.extend(prev.get("warnings") or [])
+
+    if warnings:
+        res["warnings"] = warnings
+    return res

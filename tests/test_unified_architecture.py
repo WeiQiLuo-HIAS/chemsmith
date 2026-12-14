@@ -84,7 +84,7 @@ class TestUnifiedArchitecture(unittest.TestCase):
             self.assertGreater(Path(prev["png"]).stat().st_size, 500)
 
     def test_ring_template_registry_and_oxo_parity(self) -> None:
-        self.assertEqual(len(RING_TEMPLATES), 29)
+        self.assertEqual(len(RING_TEMPLATES), 37)
         for key in (
             "oxo_half_chair_4H3",
             "oxo_half_chair_3H4",
@@ -215,7 +215,72 @@ class TestUnifiedArchitecture(unittest.TestCase):
             with contextlib.redirect_stdout(buf3):
                 rc3 = cli_main(["mcp", "--selftest"])
             self.assertEqual(rc3, 0)
-            self.assertTrue(json.loads(buf3.getvalue())["ok"])
+            st_payload = json.loads(buf3.getvalue())
+            self.assertTrue(st_payload["ok"])
+            self.assertTrue(st_payload.get("workbench_ok"))
+
+            # CLI `chemsmith workbench` subcommand (with defaults + --no-cdx --no-png)
+            wb_ops_path = Path(tmp) / "wb_ops.json"
+            wb_ops_path.write_text(
+                json.dumps(
+                    {
+                        "ops": [
+                            {"op": "stamp", "as": "sm", "smiles": "COc1ccc(Br)cc1"},
+                            {"op": "stamp", "as": "pr", "smiles": "COc1ccc(-c2ccccc2)cc1"},
+                            {"op": "place", "mol": "sm", "as": "h_sm", "x": 0.0, "y": 0.0},
+                            {"op": "step", "src": "h_sm", "mol": "pr", "as": "h_pr", "above": "Pd(PPh_{3})_{4}", "below": "80 °C"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            wb_out_full = Path(tmp) / "cli_wb_full.cdxml"
+            buf_wb1 = io.StringIO()
+            with contextlib.redirect_stdout(buf_wb1):
+                rc_wb1 = cli_main(
+                    ["workbench", str(wb_ops_path), "-o", str(wb_out_full), "--preset", "paper", "--frame-width-pt", "480"]
+                )
+            self.assertEqual(rc_wb1, 0, buf_wb1.getvalue())
+            wb1_res = json.loads(buf_wb1.getvalue())
+            self.assertTrue(wb1_res["ok"])
+            self.assertTrue(wb_out_full.is_file())
+            self.assertTrue(wb_out_full.with_suffix(".cdx").is_file())
+            self.assertTrue(wb_out_full.with_suffix(".png").is_file())
+
+            wb_out_min = Path(tmp) / "cli_wb_min.cdxml"
+            buf_wb2 = io.StringIO()
+            with contextlib.redirect_stdout(buf_wb2):
+                rc_wb2 = cli_main(["workbench", str(wb_ops_path), "-o", str(wb_out_min), "--no-cdx", "--no-png"])
+            self.assertEqual(rc_wb2, 0, buf_wb2.getvalue())
+            wb2_res = json.loads(buf_wb2.getvalue())
+            self.assertTrue(wb2_res["ok"])
+            self.assertTrue(wb_out_min.is_file())
+            self.assertIsNone(wb2_res.get("cdx"))
+            self.assertIsNone(wb2_res.get("png"))
+
+            # MCP `draw_workbench` direct dispatch (preset='auto' -> 'paper')
+            wb_mcp_out = Path(tmp) / "mcp_wb.cdxml"
+            wb_mcp_res = dispatch_tool(
+                "draw_workbench",
+                {
+                    "preset": "auto",
+                    "out_cdxml": str(wb_mcp_out),
+                    "frame_width_pt": 460.0,
+                    "white_frame": True,
+                    "ops": [
+                        {"op": "stamp", "as": "ar", "smiles": "c1ccccc1"},
+                        {"op": "place", "mol": "ar", "as": "h_ar", "x": 0.0, "y": 0.0},
+                    ],
+                },
+            )
+            self.assertTrue(wb_mcp_res["ok"], wb_mcp_res)
+            self.assertTrue(wb_mcp_out.is_file())
+            self.assertTrue(wb_mcp_out.with_suffix(".cdx").is_file())
+            self.assertTrue(wb_mcp_out.with_suffix(".png").is_file())
+
+            wb_err = dispatch_tool("draw_workbench", {"bogus_key": 1})
+            self.assertFalse(wb_err["ok"])
 
         cat = dispatch_tool("chem_catalog", {"section": "all"})
         self.assertTrue(cat["ok"])
@@ -288,7 +353,7 @@ class TestUnifiedArchitecture(unittest.TestCase):
         pkg_meta = json.loads((ROOT / "dsh-bundle" / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_match.group(1), chemsmith.__version__)
         self.assertEqual(pkg_meta["version"], chemsmith.__version__)
-        self.assertEqual(chemsmith.__version__, "0.4.6")
+        self.assertEqual(chemsmith.__version__, "0.5.0")
         changelog_txt = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"## [{chemsmith.__version__}]", changelog_txt)
 

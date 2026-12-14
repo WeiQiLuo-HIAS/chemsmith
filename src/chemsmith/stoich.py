@@ -17,6 +17,24 @@ VALID_ROLES = frozenset({
     "product",
 })
 
+# Monoisotopic HRMS adduct mass shifts (Da), accounting for electron mass (0.00054858 Da)
+_ELECTRON_MASS = 0.00054858
+_HRMS_ADDUCT_SHIFTS: Tuple[Tuple[str, float], ...] = (
+    ("[M+H]+", 1.007825032 - _ELECTRON_MASS),
+    ("[M+Na]+", 22.98976928 - _ELECTRON_MASS),
+    ("[M+NH4]+", 14.003074005 + 4.0 * 1.007825032 - _ELECTRON_MASS),
+    ("[M-H]-", -(1.007825032 - _ELECTRON_MASS)),
+    ("[M+Cl]-", 34.96885268 + _ELECTRON_MASS),
+)
+
+
+def _compute_hrms_ions(exact_mass_raw: float) -> Dict[str, float]:
+    """Return standard ESI/HRMS calculated adduct m/z values rounded to 4 decimal places."""
+    return {
+        adduct: round(exact_mass_raw + shift, 4)
+        for adduct, shift in _HRMS_ADDUCT_SHIFTS
+    }
+
 
 def _to_pos_float(val: Any, field: str, idx: int, name: str, *, allow_zero: bool = False) -> Tuple[Optional[float], Optional[str]]:
     if val is None or val == "":
@@ -52,14 +70,17 @@ def _resolve_mol_props(
         mol = Chem.MolFromSmiles(smiles_str)
         if mol is None:
             return None, f"Entry #{idx} ({name}): invalid SMILES {smiles_str!r}."
-        if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()) and mw_override is None:
+        has_dummy = any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms())
+        if has_dummy and mw_override is None:
             return None, (
                 f"Entry #{idx} ({name}): SMILES {smiles_str!r} contains dummy atom '*'; "
                 "provide a closed-shell SMILES or numeric 'mw' override."
             )
         formula = rdMolDescriptors.CalcMolFormula(mol)
         calc_mw = round(float(Descriptors.MolWt(mol)), 2)
-        exact_mass = round(float(Descriptors.ExactMolWt(mol)), 4)
+        exact_mass_raw = float(rdMolDescriptors.CalcExactMolWt(mol))
+        exact_mass = round(exact_mass_raw, 4)
+        hrms = _compute_hrms_ions(exact_mass_raw) if (not has_dummy and exact_mass_raw > 0.0) else None
         canon_smiles = Chem.MolToSmiles(mol, isomericSmiles=True)
         mw_final = round(mw_override, 2) if mw_override is not None else calc_mw
         return {
@@ -67,6 +88,7 @@ def _resolve_mol_props(
             "formula": formula,
             "mw": mw_final,
             "exact_mass": exact_mass,
+            "hrms": hrms,
         }, None
 
     if mw_override is not None:
@@ -75,6 +97,7 @@ def _resolve_mol_props(
             "formula": str(entry.get("formula") or "").strip(),
             "mw": round(mw_override, 2),
             "exact_mass": None,
+            "hrms": None,
         }, None
 
     return None, (
@@ -284,6 +307,7 @@ def compute_stoichiometry(
             "formula": mp["formula"],
             "mw": mw,
             "exact_mass": mp["exact_mass"],
+            "hrms": mp["hrms"],
             "purity": purity,
         }
 

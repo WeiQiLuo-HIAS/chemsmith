@@ -27,6 +27,18 @@ def _xflip_coords(coords: Dict[str, Tuple[float, float]]) -> Dict[str, Tuple[flo
     return {k: (x, -y) for k, (x, y) in coords.items()}
 
 
+def _yflip_coords(coords: Dict[str, Tuple[float, float]]) -> Dict[str, Tuple[float, float]]:
+    """True 3D R_y(180 deg) viewed from above: C1 far-left, C4 far-right, O5-C5 front-bottom."""
+    return {
+        "C1": (-coords["C1"][0], coords["C1"][1]),
+        "C4": (-coords["C4"][0], coords["C4"][1]),
+        "O5": (-coords["C2"][0], coords["C2"][1]),
+        "C5": (-coords["C3"][0], coords["C3"][1]),
+        "C2": (-coords["O5"][0], coords["O5"][1]),
+        "C3": (-coords["C5"][0], coords["C5"][1]),
+    }
+
+
 _CHAIR_4C1_COORDS: Dict[str, Tuple[float, float]] = {
     # Lab-stretched 4C1 chair (W = 2.4290 BL, H = 0.9850 BL, C4-C3 = O5-C1 = 1.1046 BL,
     # C4-C5 = C1-C2 = 0.9944 BL, C5-O5 = C2-C3 = 1.0002 BL).
@@ -202,6 +214,33 @@ _FURANOSE_OXO_3E_LEFT_COORDS: Dict[str, Tuple[float, float]] = {
 
 _FURANOSE_OXO_BICYCLIC_330_COORDS: Dict[str, Tuple[float, float]] = dict(_FURANOSE_OXO_3E_COORDS)
 
+_NORBORNANE_ROLES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7")
+_NORBORNANE_COORDS: Dict[str, Tuple[float, float]] = {
+    # Classic ChemDraw bicyclo[2.2.1]heptane boat silhouette with elevated C7 apex bridge;
+    # all 8 bonds in [0.720, 1.333] BL, min non-bonded 0.705 BL, 1 clean crossing C3-C4 over C5-C6.
+    "C7": (-0.0200, -0.9400),
+    "C1": (-0.9000, -0.2200),
+    "C4": (+0.9600, -0.3400),
+    "C2": (-0.7000, +0.8400),
+    "C3": (+0.3400, +0.8400),
+    "C6": (-0.0600, +0.2600),
+    "C5": (+0.9400, +0.3800),
+}
+
+_BICYCLO_222_ROLES = ("C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8")
+_BICYCLO_222_COORDS: Dict[str, Tuple[float, float]] = {
+    # Classic ChemDraw bicyclo[2.2.2]octane 3-bridge perspective silhouette;
+    # all 9 bonds in [0.727, 1.372] BL, min non-bonded 0.756 BL, 1 clean crossing C3-C4 over C5-C6.
+    "C1": (-1.0200, -0.0600),
+    "C4": (+1.0400, -0.2800),
+    "C7": (-0.5000, -0.9400),
+    "C8": (+0.5000, -1.0000),
+    "C2": (-0.6800, +0.9000),
+    "C3": (+0.3400, +0.9000),
+    "C6": (-0.0600, +0.2400),
+    "C5": (+0.9400, +0.4400),
+}
+
 _PYR_ROLES = ("O5", "C1", "C2", "C3", "C4", "C5")
 _FUR_ROLES = ("O4", "C1", "C2", "C3", "C4")
 
@@ -241,6 +280,24 @@ CHAIR_1C4_XFLIP = RingTemplate(
     wedge_edges=(("C4", "C5"), ("O5", "C1")),
     notes="180-deg X-rotated 1C4 chair view",
 )
+CHAIR_4C1_YFLIP = RingTemplate(
+    name="chair_4C1_yflip",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_yflip_coords(_CHAIR_4C1_COORDS),
+    bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C1", "O5"), ("C5", "C4")),
+    notes="True 3D 180-deg Y-rotated 4C1 chair view (viewed from above, C1 far-left, O5-C5 front-bottom Bold)",
+)
+CHAIR_1C4_YFLIP = RingTemplate(
+    name="chair_1C4_yflip",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_yflip_coords(_CHAIR_1C4_COORDS),
+    bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C1", "O5"), ("C5", "C4")),
+    notes="True 3D 180-deg Y-rotated 1C4 chair view (viewed from above, C1 far-left, O5-C5 front-bottom Bold)",
+)
 
 PYRANOSE_OXO_CHAIR_4C1 = RingTemplate(
     name="pyranose_oxo_chair_4C1",
@@ -277,6 +334,24 @@ PYRANOSE_OXO_CHAIR_1C4_XFLIP = RingTemplate(
     bold_edges=(("O5", "C5"),),
     wedge_edges=(("C4", "C5"),),
     notes="180-deg X-rotated Chair-direct 1C4 pyranosyl oxocarbenium",
+)
+PYRANOSE_OXO_CHAIR_4C1_YFLIP = RingTemplate(
+    name="pyranose_oxo_chair_4C1_yflip",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_yflip_coords(_OXO_CHAIR_4C1_COORDS),
+    bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C5", "C4"),),
+    notes="True 3D 180-deg Y-rotated Chair-direct 4C1 pyranosyl oxocarbenium",
+)
+PYRANOSE_OXO_CHAIR_1C4_YFLIP = RingTemplate(
+    name="pyranose_oxo_chair_1C4_yflip",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_yflip_coords(_OXO_CHAIR_1C4_COORDS),
+    bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C5", "C4"),),
+    notes="True 3D 180-deg Y-rotated Chair-direct 1C4 pyranosyl oxocarbenium",
 )
 
 PYRANOSE_OXO_4E_ENVELOPE = RingTemplate(
@@ -370,6 +445,24 @@ HALF_CHAIR_5H4_XFLIP = RingTemplate(
     coords=_xflip_coords(_HALF_CHAIR_5H4_COORDS),
     bold_edges=(("O5", "C5"),),
     notes="180-deg X-rotated 5H4 half-chair",
+)
+HALF_CHAIR_4H5_YFLIP = RingTemplate(
+    name="half_chair_4H5_yflip",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_yflip_coords(_HALF_CHAIR_4H5_COORDS),
+    bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C5", "C4"),),
+    notes="True 3D 180-deg Y-rotated 4H5 half-chair",
+)
+HALF_CHAIR_5H4_YFLIP = RingTemplate(
+    name="half_chair_5H4_yflip",
+    ring_size=6,
+    role_order=_PYR_ROLES,
+    coords=_yflip_coords(_HALF_CHAIR_5H4_COORDS),
+    bold_edges=(("O5", "C5"),),
+    wedge_edges=(("C5", "C4"),),
+    notes="True 3D 180-deg Y-rotated 5H4 half-chair",
 )
 
 OXO_HALF_CHAIR_4H3 = RingTemplate(
@@ -471,6 +564,25 @@ FURANOSE_OXO_BICYCLIC_330 = RingTemplate(
     notes="Literature zero-crossing [3.3.0] bicyclic 3E furanosyl oxocarbenium envelope for cis-2,3-acetals",
 )
 
+NORBORNANE = RingTemplate(
+    name="norbornane",
+    ring_size=7,
+    role_order=_NORBORNANE_ROLES,
+    coords=_NORBORNANE_COORDS,
+    bold_edges=(),
+    wedge_edges=(),
+    notes="Classic ChemDraw bicyclo[2.2.1]heptane (norbornane) perspective boat with elevated C7 apex bridge",
+)
+BICYCLO_222 = RingTemplate(
+    name="bicyclo_222",
+    ring_size=8,
+    role_order=_BICYCLO_222_ROLES,
+    coords=_BICYCLO_222_COORDS,
+    bold_edges=(),
+    wedge_edges=(),
+    notes="Classic ChemDraw bicyclo[2.2.2]octane 3-bridge perspective cage with clean crossing halo",
+)
+
 RING_TEMPLATES: Dict[str, RingTemplate] = {}
 
 
@@ -485,15 +597,21 @@ for _tpl in (
     CHAIR_1C4,
     CHAIR_4C1_XFLIP,
     CHAIR_1C4_XFLIP,
+    CHAIR_4C1_YFLIP,
+    CHAIR_1C4_YFLIP,
     PYRANOSE_OXO_CHAIR_4C1,
     PYRANOSE_OXO_CHAIR_1C4,
     PYRANOSE_OXO_CHAIR_4C1_XFLIP,
     PYRANOSE_OXO_CHAIR_1C4_XFLIP,
+    PYRANOSE_OXO_CHAIR_4C1_YFLIP,
+    PYRANOSE_OXO_CHAIR_1C4_YFLIP,
     PYRANOSE_OXO_4E_ENVELOPE,
     HALF_CHAIR_4H5,
     HALF_CHAIR_5H4,
     HALF_CHAIR_4H5_XFLIP,
     HALF_CHAIR_5H4_XFLIP,
+    HALF_CHAIR_4H5_YFLIP,
+    HALF_CHAIR_5H4_YFLIP,
     OXO_HALF_CHAIR_4H3,
     OXO_HALF_CHAIR_3H4,
     OXO_HALF_CHAIR_4H3_XFLIP,
@@ -510,6 +628,8 @@ for _tpl in (
     FURANOSE_OXO_3E,
     FURANOSE_OXO_3E_LEFT,
     FURANOSE_OXO_BICYCLIC_330,
+    NORBORNANE,
+    BICYCLO_222,
 ):
     register_template(_tpl)
 
@@ -518,6 +638,7 @@ def get_pyranose_template(
     conformer: str,
     *,
     xflip: bool = False,
+    yflip: bool = False,
     glycal: bool = False,
     oxocarbenium: bool = False,
 ) -> RingTemplate:
@@ -541,6 +662,8 @@ def get_pyranose_template(
         "4H3", "3H4", "4H3_GENERIC", "3H4_GENERIC", "4H3_SCHEMATIC", "3H4_SCHEMATIC",
         "HALF_CHAIR_GENERIC", "OXO_HALF_CHAIR_4H3", "OXO_HALF_CHAIR_3H4",
     ):
+        if yflip:
+            return PYRANOSE_OXO_CHAIR_1C4_YFLIP if is_inv else PYRANOSE_OXO_CHAIR_4C1_YFLIP
         if is_inv:
             return OXO_HALF_CHAIR_3H4_XFLIP if xflip else OXO_HALF_CHAIR_3H4
         return OXO_HALF_CHAIR_4H3_XFLIP if xflip else OXO_HALF_CHAIR_4H3
@@ -548,13 +671,19 @@ def get_pyranose_template(
         "OXO_CHAIR", "OXO_CHAIR_4C1", "OXO_CHAIR_1C4",
         "PYRANOSE_OXO_CHAIR_4C1", "PYRANOSE_OXO_CHAIR_1C4",
     ):
+        if yflip:
+            return PYRANOSE_OXO_CHAIR_1C4_YFLIP if is_inv else PYRANOSE_OXO_CHAIR_4C1_YFLIP
         if is_inv:
             return PYRANOSE_OXO_CHAIR_1C4_XFLIP if xflip else PYRANOSE_OXO_CHAIR_1C4
         return PYRANOSE_OXO_CHAIR_4C1_XFLIP if xflip else PYRANOSE_OXO_CHAIR_4C1
     if glycal or conf in ("4H5", "5H4"):
+        if yflip:
+            return HALF_CHAIR_5H4_YFLIP if is_inv else HALF_CHAIR_4H5_YFLIP
         if is_inv:
             return HALF_CHAIR_5H4_XFLIP if xflip else HALF_CHAIR_5H4
         return HALF_CHAIR_4H5_XFLIP if xflip else HALF_CHAIR_4H5
+    if yflip:
+        return CHAIR_1C4_YFLIP if is_inv else CHAIR_4C1_YFLIP
     if is_inv:
         return CHAIR_1C4_XFLIP if xflip else CHAIR_1C4
     return CHAIR_4C1_XFLIP if xflip else CHAIR_4C1
@@ -583,15 +712,21 @@ CHAIR_4C1_REL = dict(CHAIR_4C1.coords)
 CHAIR_1C4_REL = dict(CHAIR_1C4.coords)
 CHAIR_4C1_XFLIP_REL = dict(CHAIR_4C1_XFLIP.coords)
 CHAIR_1C4_XFLIP_REL = dict(CHAIR_1C4_XFLIP.coords)
+CHAIR_4C1_YFLIP_REL = dict(CHAIR_4C1_YFLIP.coords)
+CHAIR_1C4_YFLIP_REL = dict(CHAIR_1C4_YFLIP.coords)
 PYRANOSE_OXO_CHAIR_4C1_REL = dict(PYRANOSE_OXO_CHAIR_4C1.coords)
 PYRANOSE_OXO_CHAIR_1C4_REL = dict(PYRANOSE_OXO_CHAIR_1C4.coords)
 PYRANOSE_OXO_CHAIR_4C1_XFLIP_REL = dict(PYRANOSE_OXO_CHAIR_4C1_XFLIP.coords)
 PYRANOSE_OXO_CHAIR_1C4_XFLIP_REL = dict(PYRANOSE_OXO_CHAIR_1C4_XFLIP.coords)
+PYRANOSE_OXO_CHAIR_4C1_YFLIP_REL = dict(PYRANOSE_OXO_CHAIR_4C1_YFLIP.coords)
+PYRANOSE_OXO_CHAIR_1C4_YFLIP_REL = dict(PYRANOSE_OXO_CHAIR_1C4_YFLIP.coords)
 PYRANOSE_OXO_4E_ENVELOPE_REL = dict(PYRANOSE_OXO_4E_ENVELOPE.coords)
 HALF_CHAIR_4H5_REL = dict(HALF_CHAIR_4H5.coords)
 HALF_CHAIR_5H4_REL = dict(HALF_CHAIR_5H4.coords)
 HALF_CHAIR_4H5_XFLIP_REL = dict(HALF_CHAIR_4H5_XFLIP.coords)
 HALF_CHAIR_5H4_XFLIP_REL = dict(HALF_CHAIR_5H4_XFLIP.coords)
+HALF_CHAIR_4H5_YFLIP_REL = dict(HALF_CHAIR_4H5_YFLIP.coords)
+HALF_CHAIR_5H4_YFLIP_REL = dict(HALF_CHAIR_5H4_YFLIP.coords)
 OXO_HALF_CHAIR_4H3_REL = dict(OXO_HALF_CHAIR_4H3.coords)
 OXO_HALF_CHAIR_3H4_REL = dict(OXO_HALF_CHAIR_3H4.coords)
 OXO_HALF_CHAIR_4H3_XFLIP_REL = dict(OXO_HALF_CHAIR_4H3_XFLIP.coords)
@@ -608,3 +743,5 @@ FURANOSE_OXO_E3_LEFT_REL = dict(FURANOSE_OXO_E3_LEFT.coords)
 FURANOSE_OXO_3E_REL = dict(FURANOSE_OXO_3E.coords)
 FURANOSE_OXO_3E_LEFT_REL = dict(FURANOSE_OXO_3E_LEFT.coords)
 FURANOSE_OXO_BICYCLIC_330_REL = dict(FURANOSE_OXO_BICYCLIC_330.coords)
+NORBORNANE_REL = dict(NORBORNANE.coords)
+BICYCLO_222_REL = dict(BICYCLO_222.coords)

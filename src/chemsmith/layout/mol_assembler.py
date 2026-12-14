@@ -724,6 +724,963 @@ def _apply_face_toward_hints(
                     coords[k] = xy
 
 
+_STEREO_FLIP_DISPLAY: Dict[str, str] = {
+    "WedgeBegin": "WedgedHashBegin",
+    "WedgedHashBegin": "WedgeBegin",
+    "WedgeEnd": "WedgedHashEnd",
+    "WedgedHashEnd": "WedgeEnd",
+    "Hash": "WedgeBegin",
+    "Hashed": "WedgeBegin",
+    "WedgedHash": "WedgeBegin",
+}
+
+_DIRECTION_VECTORS: Dict[str, Tuple[float, float]] = {
+    "right": (+1.0, 0.0),
+    "arrow": (+1.0, 0.0),
+    "left": (-1.0, 0.0),
+    "up": (0.0, -1.0),
+    "down": (0.0, +1.0),
+}
+
+_NON_METAL_ELEMENTS: Set[str] = {
+    "H", "C", "N", "O", "F", "P", "S", "Cl", "Se", "Br", "I",
+}
+
+_METAL_LABEL_TOKENS: Tuple[str, ...] = (
+    "Au", "Pd", "Pt", "Rh", "Ir", "Ru", "Ni", "Cu", "Ag", "Co", "Fe",
+    "Zn", "Sn", "Hg", "Mg", "Li", "Mn", "Cr", "Mo", "W", "Ti", "Zr", "Al",
+)
+
+
+def _swap_stereo_display(disp: str) -> str:
+    if not disp:
+        return disp
+    return _STEREO_FLIP_DISPLAY.get(str(disp).strip(), disp)
+
+
+def _swap_double_position(dp: Optional[str]) -> Optional[str]:
+    if not dp:
+        return dp
+    s = str(dp).strip()
+    if s == "Left":
+        return "Right"
+    if s == "Right":
+        return "Left"
+    return dp
+
+
+def _parse_transform_spec(raw_tf: Any) -> Optional[str]:
+    if raw_tf is None:
+        return None
+    s = str(raw_tf).strip().lower().replace("-", "_").replace(" ", "_")
+    if not s or s in ("auto", "none", "identity"):
+        return None
+    return s
+
+
+def _apply_discrete_transform(
+    *,
+    transform_name: str,
+    coords: Dict[str, Tuple[float, float]],
+    bond_styles: Dict[Tuple[str, str], Dict[str, Any]],
+    extra_display_h: Dict[str, Dict[str, Any]],
+    crossing_pairs: List[Tuple[Tuple[str, str], Tuple[str, str]]],
+    z_overrides: Dict[Tuple[str, str], int],
+) -> Tuple[bool, bool]:
+    """Apply a ChemDraw discrete 3D flip, 2D mirror, or discrete rotation in-place.
+
+    Returns (stereo_swapped, double_position_swapped).
+    """
+    if not coords:
+        return False, False
+    tf = _parse_transform_spec(transform_name)
+    if not tf:
+        return False, False
+
+    xs = [p[0] for p in coords.values()]
+    ys = [p[1] for p in coords.values()]
+    cx = 0.5 * (min(xs) + max(xs))
+    cy = 0.5 * (min(ys) + max(ys))
+
+    def _flip_stereo_and_crossings() -> None:
+        for bs in bond_styles.values():
+            d0 = str(bs.get("display", "") or "")
+            if d0:
+                bs["display"] = _swap_stereo_display(d0)
+        for h_info in extra_display_h.values():
+            d0 = str(h_info.get("display", "") or "")
+            if d0:
+                h_info["display"] = _swap_stereo_display(d0)
+        for i_c in range(len(crossing_pairs)):
+            p_front, p_rear = crossing_pairs[i_c]
+            crossing_pairs[i_c] = (p_rear, p_front)
+        for zk in list(z_overrides.keys()):
+            z_overrides[zk] = -int(z_overrides[zk])
+
+    def _flip_double_positions() -> None:
+        for bs in bond_styles.values():
+            if bs.get("double_position"):
+                bs["double_position"] = _swap_double_position(bs["double_position"])
+
+    if tf == "rotate_180_h":
+        for aid, (x, y) in list(coords.items()):
+            coords[aid] = (2.0 * cx - x, y)
+        _flip_stereo_and_crossings()
+        _flip_double_positions()
+        return True, True
+
+    if tf == "rotate_180_v":
+        for aid, (x, y) in list(coords.items()):
+            coords[aid] = (x, 2.0 * cy - y)
+        _flip_stereo_and_crossings()
+        _flip_double_positions()
+        return True, True
+
+    if tf == "mirror_h":
+        for aid, (x, y) in list(coords.items()):
+            coords[aid] = (2.0 * cx - x, y)
+        _flip_double_positions()
+        return False, True
+
+    if tf == "mirror_v":
+        for aid, (x, y) in list(coords.items()):
+            coords[aid] = (x, 2.0 * cy - y)
+        _flip_double_positions()
+        return False, True
+
+    m_rot = re.fullmatch(r"rotate_(-?\d+(?:\.\d+)?)", tf)
+    if m_rot:
+        deg = float(m_rot.group(1))
+        if abs(deg % 360.0) > 1e-6:
+            rad = math.radians(deg)
+            for aid, (x, y) in list(coords.items()):
+                rx, ry = _rot_xy((x - cx, y - cy), rad)
+                coords[aid] = (cx + rx, cy + ry)
+        return False, False
+
+    return False, False
+
+
+def _parse_face_toward_config(
+    raw_ft: Any,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split DisplayIntent.face_toward into (directional_spec, legacy_from_to_hints)."""
+    if not raw_ft:
+        return None, []
+    dir_spec: Optional[Dict[str, Any]] = None
+    legacy_hints: List[Dict[str, Any]] = []
+
+    if isinstance(raw_ft, str):
+        d = raw_ft.strip().lower()
+        if d in _DIRECTION_VECTORS:
+            dir_spec = {"dir": d}
+        return dir_spec, legacy_hints
+
+    if isinstance(raw_ft, dict):
+        if "from" in raw_ft and "to" in raw_ft and "dir" not in raw_ft and "direction" not in raw_ft:
+            legacy_hints.append(dict(raw_ft))
+        else:
+            d = str(raw_ft.get("dir", raw_ft.get("direction", "")) or "").strip().lower()
+            if d in _DIRECTION_VECTORS:
+                dir_spec = dict(raw_ft)
+                dir_spec["dir"] = d
+        return dir_spec, legacy_hints
+
+    if isinstance(raw_ft, (list, tuple)):
+        for entry in raw_ft:
+            if isinstance(entry, dict):
+                if "from" in entry and "to" in entry and "dir" not in entry and "direction" not in entry:
+                    legacy_hints.append(dict(entry))
+                else:
+                    d = str(entry.get("dir", entry.get("direction", "")) or "").strip().lower()
+                    if d in _DIRECTION_VECTORS and dir_spec is None:
+                        dir_spec = dict(entry)
+                        dir_spec["dir"] = d
+            elif isinstance(entry, str) and dir_spec is None:
+                d = entry.strip().lower()
+                if d in _DIRECTION_VECTORS:
+                    dir_spec = {"dir": d}
+    return dir_spec, legacy_hints
+
+
+def _resolve_target_atom_selector(
+    sel: Any,
+    ir: ChemIR,
+    coords: Dict[str, Tuple[float, float]],
+    scaffold_hits: List[Tuple[Any, ScaffoldMatch]],
+    superatoms: Dict[str, FoldedSuperatom],
+    extra_display_h: Dict[str, Dict[str, Any]],
+) -> Optional[str]:
+    if sel is None or isinstance(sel, bool):
+        return None
+    if isinstance(sel, int):
+        if 0 <= sel < len(ir.atoms) and ir.atoms[sel].id in coords:
+            return ir.atoms[sel].id
+        return None
+    s = str(sel).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        idx = int(s)
+        if 0 <= idx < len(ir.atoms) and ir.atoms[idx].id in coords:
+            return ir.atoms[idx].id
+    # Direct atom id / scaffold role / label / unique element
+    direct = _resolve_hint_atom(s, ir, scaffold_hits, coords, extra_display_h)
+    if direct:
+        return direct
+    # Match superatom label (exact or containing token like "AuPPh3" / "Au")
+    s_low = s.lower()
+    for sa_id, sa in superatoms.items():
+        if sa_id in coords and sa.label.lower() == s_low:
+            return sa_id
+    for sa_id, sa in superatoms.items():
+        if sa_id in coords and s_low in sa.label.lower():
+            return sa_id
+    # Element match even if multiple (pick first terminal/outermost one)
+    el_hits = [a.id for a in ir.atoms if a.id in coords and a.element.lower() == s_low]
+    if el_hits:
+        return el_hits[0]
+    return None
+
+
+def _find_six_rings_kept(
+    kept_ids: Set[str],
+    adj_kept: Dict[str, List[str]],
+    coords: Dict[str, Tuple[float, float]],
+) -> List[List[str]]:
+    """Find chordless 6-membered rings within kept_ids for hexagonal grid snapping."""
+    rings: List[List[str]] = []
+    seen: Set[frozenset[str]] = set()
+    nodes = sorted(a for a in kept_ids if a in coords and len(adj_kept.get(a, ())) >= 2)
+    adj_sets = {a: set(adj_kept.get(a, ())) for a in nodes}
+
+    def _dfs(start: str, path: List[str]) -> None:
+        cur = path[-1]
+        if len(path) == 6:
+            if start in adj_sets.get(cur, ()):
+                fset = frozenset(path)
+                if fset in seen:
+                    return
+                for i_c in range(6):
+                    u_c = path[i_c]
+                    prev_c = path[(i_c - 1) % 6]
+                    next_c = path[(i_c + 1) % 6]
+                    if any(nb in fset and nb not in (prev_c, next_c) for nb in adj_sets.get(u_c, ())):
+                        return
+                seen.add(fset)
+                rings.append(list(path))
+            return
+        for nb in adj_kept.get(cur, ()):
+            if nb in adj_sets and nb not in path and nb >= start:
+                _dfs(start, path + [nb])
+
+    for nid in nodes:
+        _dfs(nid, [nid])
+    return rings
+
+
+def _detect_reactive_bond(
+    *,
+    dir_spec: Dict[str, Any],
+    ir: ChemIR,
+    intent: DisplayIntent,
+    coords: Dict[str, Tuple[float, float]],
+    scaffold_hits: List[Tuple[Any, ScaffoldMatch]],
+    adj_kept: Dict[str, List[str]],
+    kept_ids: Set[str],
+    superatoms: Dict[str, FoldedSuperatom],
+    extra_display_h: Dict[str, Dict[str, Any]],
+) -> Optional[Tuple[Optional[str], str]]:
+    """Identify reactive bond (u_core, v_target) to orient along face_toward direction.
+
+    u_core may be None, in which case the molecule centroid is used as the origin.
+    """
+    if not coords:
+        return None
+    pts = list(coords.values())
+    cent = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+    def _pick_core_nb(v_id: str) -> Optional[str]:
+        if v_id in superatoms and superatoms[v_id].parent_atom_id in coords:
+            return superatoms[v_id].parent_atom_id
+        nbs = [nb for nb in adj_kept.get(v_id, ()) if nb in coords]
+        if len(nbs) == 1:
+            return nbs[0]
+        if nbs:
+            # Prefer ring carbon / atom closest to molecule centroid
+            return min(nbs, key=lambda nid: _dist_pt(coords[nid], cent))
+        return None
+
+    # 1. Explicit bond: [a, b]
+    raw_b = dir_spec.get("bond")
+    if isinstance(raw_b, (list, tuple)) and len(raw_b) == 2:
+        a_id = _resolve_target_atom_selector(raw_b[0], ir, coords, scaffold_hits, superatoms, extra_display_h)
+        b_id = _resolve_target_atom_selector(raw_b[1], ir, coords, scaffold_hits, superatoms, extra_display_h)
+        if a_id and b_id and a_id != b_id:
+            return (a_id, b_id)
+
+    # 2. Explicit atom / site / target
+    for key_t in ("atom", "site", "target"):
+        if dir_spec.get(key_t) is not None:
+            v_id = _resolve_target_atom_selector(
+                dir_spec[key_t], ir, coords, scaffold_hits, superatoms, extra_display_h
+            )
+            if v_id:
+                return (_pick_core_nb(v_id), v_id)
+
+    # 3. Explicit hero_bond from intent / provenance
+    hero_raw = getattr(intent, "hero_bond", None)
+    hero_list = hero_raw if isinstance(hero_raw, list) else ([hero_raw] if hero_raw else [])
+    for hb in hero_list:
+        if isinstance(hb, dict) and isinstance(hb.get("bond"), (list, tuple)) and len(hb["bond"]) == 2:
+            a_id = _resolve_target_atom_selector(hb["bond"][0], ir, coords, scaffold_hits, superatoms, extra_display_h)
+            b_id = _resolve_target_atom_selector(hb["bond"][1], ir, coords, scaffold_hits, superatoms, extra_display_h)
+            if a_id and b_id and a_id != b_id:
+                if _dist_pt(coords[b_id], cent) >= _dist_pt(coords[a_id], cent):
+                    return (a_id, b_id)
+                return (b_id, a_id)
+
+    # 4. Metal atom or metal-containing superatom bonded to a core carbon/atom
+    ring_atoms: Set[str] = {
+        aid for r in _find_six_rings_kept(kept_ids, adj_kept, coords) for aid in r
+    }
+    metal_cands: List[Tuple[int, int, str, Optional[str]]] = []
+    for aid in sorted(kept_ids):
+        if aid not in coords:
+            continue
+        if aid in superatoms:
+            lbl = superatoms[aid].label
+            if any(tok in lbl for tok in _METAL_LABEL_TOKENS):
+                par = superatoms[aid].parent_atom_id
+                in_r = 1 if par in ring_atoms else 0
+                metal_cands.append((3, in_r, aid, par if par in coords else None))
+        else:
+            air = ir.atom_by_id(aid)
+            z = _element_z(air.element)
+            if z > 0 and air.element not in _NON_METAL_ELEMENTS and air.element not in ("B", "Si"):
+                c_nbs = [
+                    nb for nb in adj_kept.get(aid, ())
+                    if nb in coords and ir.atom_by_id(nb).element == "C"
+                ]
+                par = (
+                    min(c_nbs, key=lambda x: (0 if x in ring_atoms else 1, _dist_pt(coords[x], cent)))
+                    if c_nbs
+                    else _pick_core_nb(aid)
+                )
+                in_r = 1 if par in ring_atoms else 0
+                metal_cands.append((4, in_r, aid, par))
+    if metal_cands:
+        metal_cands.sort(key=lambda x: (x[0], x[1], _dist_pt(coords[x[2]], cent)), reverse=True)
+        _, _, v_m, u_m = metal_cands[0]
+        return (u_m, v_m)
+
+    # 5. Halogen / pseudohalogen / cross-coupling partner (I > Br > Cl > B/Bpin/OTf/OTs/OMs/Sn > F > Si)
+    hal_prio = {"I": 10, "Br": 9, "Cl": 8, "B": 7, "F": 5, "Si": 4}
+    lg_super_prio = {"OTf": 9, "ONf": 9, "OTs": 8, "OMs": 8, "Bpin": 8, "B(OH)2": 8, "SnBu3": 8, "SnMe3": 8, "N2": 7}
+    cx_cands: List[Tuple[int, int, float, str, Optional[str]]] = []
+    for aid in sorted(kept_ids):
+        if aid not in coords:
+            continue
+        if aid in superatoms:
+            pr = lg_super_prio.get(superatoms[aid].label, 0)
+            if pr > 0:
+                par = superatoms[aid].parent_atom_id
+                cx_cands.append((pr, 1 if par in ring_atoms else 0, _dist_pt(coords[aid], cent), aid, par if par in coords else None))
+        else:
+            air = ir.atom_by_id(aid)
+            pr = hal_prio.get(air.element, 0)
+            if pr > 0:
+                par = _pick_core_nb(aid)
+                cx_cands.append((pr, 1 if par in ring_atoms else 0, _dist_pt(coords[aid], cent), aid, par))
+    if cx_cands:
+        cx_cands.sort(reverse=True)
+        _, _, _, v_x, u_x = cx_cands[0]
+        return (u_x, v_x)
+
+    # 6. Wildcard / radical / labeled attachment site
+    for aid in sorted(kept_ids):
+        if aid not in coords:
+            continue
+        air = ir.atom_by_id(aid)
+        if _element_z(air.element) == 0 or int(air.radical or 0) > 0:
+            return (_pick_core_nb(aid), aid)
+
+    # 7. Fallback: outermost terminal heteroatom or superatom
+    term_cands: List[Tuple[int, float, str, Optional[str]]] = []
+    for aid in sorted(kept_ids):
+        if aid not in coords:
+            continue
+        if len(adj_kept.get(aid, ())) == 1:
+            is_het = 1 if (aid in superatoms or ir.atom_by_id(aid).element != "C") else 0
+            term_cands.append((is_het, _dist_pt(coords[aid], cent), aid, _pick_core_nb(aid)))
+    if term_cands:
+        term_cands.sort(reverse=True)
+        return (term_cands[0][3], term_cands[0][2])
+
+    return None
+
+
+def _apply_directional_face_toward_d6(
+    *,
+    dir_spec: Dict[str, Any],
+    coords: Dict[str, Tuple[float, float]],
+    ir: ChemIR,
+    intent: DisplayIntent,
+    scaffold_hits: List[Tuple[Any, ScaffoldMatch]],
+    adj_kept: Dict[str, List[str]],
+    kept_ids: Set[str],
+    superatoms: Dict[str, FoldedSuperatom],
+    bond_styles: Dict[Tuple[str, str], Dict[str, Any]],
+    extra_display_h: Dict[str, Dict[str, Any]],
+    crossing_pairs: List[Tuple[Tuple[str, str], Tuple[str, str]]],
+    z_overrides: Dict[Tuple[str, str], int],
+) -> Tuple[bool, bool]:
+    """Orient a non-sugar molecule via ONLY the 24-state discrete D6 symmetry group.
+
+    D6 = {k * 30 deg | k = 0..11} x {normal, rotate_180_h}, preserving absolute (R)/(S) chirality
+    and snapping 6-membered aromatic rings strictly onto the 30-degree hexagonal lattice.
+    """
+    if len(coords) < 2:
+        return False, False
+    d_name = str(dir_spec.get("dir", "") or "").strip().lower()
+    tvec = _DIRECTION_VECTORS.get(d_name)
+    if tvec is None:
+        return False, False
+    tx, ty = tvec
+
+    reactive = _detect_reactive_bond(
+        dir_spec=dir_spec,
+        ir=ir,
+        intent=intent,
+        coords=coords,
+        scaffold_hits=scaffold_hits,
+        adj_kept=adj_kept,
+        kept_ids=kept_ids,
+        superatoms=superatoms,
+        extra_display_h=extra_display_h,
+    )
+    if reactive is None:
+        return False, False
+    u_core, v_target = reactive
+    if v_target not in coords:
+        return False, False
+
+    xs0 = [p[0] for p in coords.values()]
+    ys0 = [p[1] for p in coords.values()]
+    cx0 = 0.5 * (min(xs0) + max(xs0))
+    cy0 = 0.5 * (min(ys0) + max(ys0))
+
+    # Pre-snap 6-membered rings onto exact 30-degree hexagonal grid so ZERO crooked rings (e.g. 17 deg) survive!
+    six_rings = _find_six_rings_kept(kept_ids, adj_kept, coords)
+    if six_rings:
+        residuals: List[float] = []
+        for r in six_rings:
+            for i_r in range(6):
+                p1, p2 = coords[r[i_r]], coords[r[(i_r + 1) % 6]]
+                ang_d = math.degrees(math.atan2(p2[1] - p1[1], p2[0] - p1[0]))
+                # Distance to nearest multiple of 30 deg in (-15, +15]
+                res = ((ang_d + 15.0) % 30.0) - 15.0
+                residuals.append(res)
+        if residuals:
+            residuals.sort()
+            med_res = residuals[len(residuals) // 2]
+            if 0.25 < abs(med_res) <= 15.0:
+                snap_rad = math.radians(-med_res)
+                for aid, (x, y) in list(coords.items()):
+                    rx, ry = _rot_xy((x - cx0, y - cy0), snap_rad)
+                    coords[aid] = (cx0 + rx, cy0 + ry)
+
+    # Recompute pivot after snap
+    xs = [p[0] for p in coords.values()]
+    ys = [p[1] for p in coords.values()]
+    cx = 0.5 * (min(xs) + max(xs))
+    cy = 0.5 * (min(ys) + max(ys))
+    cent_all = (
+        sum(p[0] for p in coords.values()) / len(coords),
+        sum(p[1] for p in coords.values()) / len(coords),
+    )
+
+    # Identify fused shared ring edges (for horizontal/upright bicyclic tie-breaking)
+    edge_ring_cnt: Dict[Tuple[str, str], int] = {}
+    for r in six_rings:
+        for i_r in range(6):
+            ek = tuple(sorted((r[i_r], r[(i_r + 1) % 6])))
+            edge_ring_cnt[ek] = edge_ring_cnt.get(ek, 0) + 1
+    fused_edges = [ek for ek, cnt in edge_ring_cnt.items() if cnt >= 2]
+
+    def _xform_pt(pt: Tuple[float, float], flip_h: bool, rad: float) -> Tuple[float, float]:
+        px, py = pt
+        if flip_h:
+            px = 2.0 * cx - px
+        rx, ry = _rot_xy((px - cx, py - cy), rad)
+        return (cx + rx, cy + ry)
+
+    best_state: Optional[Tuple[bool, float]] = None
+    best_key: Optional[Tuple[Any, ...]] = None
+
+    for flip_h in (False, True):
+        for k in range(12):
+            ang_deg = k * 30.0
+            rad = math.radians(ang_deg)
+            pv = _xform_pt(coords[v_target], flip_h, rad)
+            pc = _xform_pt(cent_all, flip_h, rad)
+            if u_core is not None and u_core in coords:
+                pu = _xform_pt(coords[u_core], flip_h, rad)
+            else:
+                pu = pc
+
+            bvx, bvy = pv[0] - pu[0], pv[1] - pu[1]
+            bln = math.hypot(bvx, bvy)
+            dot_bond = ((bvx * tx + bvy * ty) / bln) if bln > 1e-6 else 0.0
+
+            cvx, cvy = pv[0] - pc[0], pv[1] - pc[1]
+            cln = math.hypot(cvx, cvy)
+            dot_cent = ((cvx * tx + cvy * ty) / cln) if cln > 1e-6 else 0.0
+
+            # Tie-breaker: prefer upright benzene rings (vertical 90-deg edges) / clean horizontal fused cores
+            upright_bonus = 0
+            if fused_edges:
+                fe_a, fe_b = fused_edges[0]
+                pa_f = _xform_pt(coords[fe_a], flip_h, rad)
+                pb_f = _xform_pt(coords[fe_b], flip_h, rad)
+                dx_f, dy_f = abs(pb_f[0] - pa_f[0]), abs(pb_f[1] - pa_f[1])
+                # Vertical shared bond = horizontal fused bicyclic (e.g. naphthalene / isocoumarin)
+                if dy_f > dx_f * 2.0:
+                    upright_bonus = 2
+                elif dx_f > dy_f * 2.0:
+                    upright_bonus = 1
+            elif six_rings:
+                r0 = six_rings[0]
+                has_vert = False
+                for i_r in range(6):
+                    pa_r = _xform_pt(coords[r0[i_r]], flip_h, rad)
+                    pb_r = _xform_pt(coords[r0[(i_r + 1) % 6]], flip_h, rad)
+                    if abs(pb_r[0] - pa_r[0]) < 0.15 * max(1.0, abs(pb_r[1] - pa_r[1])):
+                        has_vert = True
+                        break
+                upright_bonus = 1 if has_vert else 0
+
+            # Prefer molecule overall span aligned horizontally when target is right/left
+            rot_pen = min(ang_deg, 360.0 - ang_deg)
+            key = (
+                round(dot_bond, 3),
+                round(dot_cent, 2),
+                upright_bonus,
+                1 if not flip_h else 0,
+                -rot_pen,
+            )
+            if best_key is None or key > best_key:
+                best_key = key
+                best_state = (flip_h, ang_deg)
+
+    if best_state is None:
+        return False, False
+
+    win_flip, win_deg = best_state
+    s_swap = False
+    dp_swap = False
+    if win_flip:
+        s1, d1 = _apply_discrete_transform(
+            transform_name="rotate_180_h",
+            coords=coords,
+            bond_styles=bond_styles,
+            extra_display_h=extra_display_h,
+            crossing_pairs=crossing_pairs,
+            z_overrides=z_overrides,
+        )
+        s_swap ^= s1
+        dp_swap ^= d1
+    if abs(win_deg % 360.0) > 1e-6:
+        _apply_discrete_transform(
+            transform_name=f"rotate_{int(round(win_deg))}",
+            coords=coords,
+            bond_styles=bond_styles,
+            extra_display_h=extra_display_h,
+            crossing_pairs=crossing_pairs,
+            z_overrides=z_overrides,
+        )
+    return s_swap, dp_swap
+
+
+def _apply_pseudo_ring_6_fold(
+    *,
+    coords: Dict[str, Tuple[float, float]],
+    ir: ChemIR,
+    scaffold_hits: List[Tuple[Any, ScaffoldMatch]],
+    adj_kept: Dict[str, List[str]],
+    kept_ids: Set[str],
+    superatoms: Dict[str, FoldedSuperatom],
+    bond_pairs_all: List[Tuple[str, str]],
+    bond_styles: Dict[Tuple[str, str], Dict[str, Any]],
+    crossing_pairs: List[Tuple[Tuple[str, str], Tuple[str, str]]],
+    bond_len: float,
+    label_size: float,
+) -> None:
+    """Fold acyclic 4-6 carbon chains terminating in a C=C alkene (e.g. n-pentenyl) onto a 60/120-deg unit-BL hexagonal loop.
+
+    Leaves a crisp 1.000-BL open gap hinting 5-exo/6-endo cyclization, with the C=C double bond strictly inward.
+    """
+    core_all: Set[str] = set()
+    scaffold_centroids: List[Tuple[Set[str], Tuple[float, float]]] = []
+    for _, m in scaffold_hits:
+        cids = set(m.core_atom_ids)
+        core_all |= cids
+        pts_c = [coords[a] for a in cids if a in coords]
+        if pts_c:
+            scaffold_centroids.append(
+                (cids, (sum(p[0] for p in pts_c) / len(pts_c), sum(p[1] for p in pts_c) / len(pts_c)))
+            )
+
+    b_ord: Dict[Tuple[str, str], float] = {}
+    for b in ir.bonds:
+        if b.kind != "covalent":
+            continue
+        ov = float(b.order or 1.0)
+        b_ord[(b.a, b.b)] = ov
+        b_ord[(b.b, b.a)] = ov
+
+    # Detect cyclic atoms via RDKit (or fallback cycle check) so we never break real rings
+    ring_atoms: Set[str] = set(core_all)
+    try:
+        mol_r, id_to_idx = ir_to_rdkit(ir)
+        idx_to_id = {v: k for k, v in id_to_idx.items()}
+        for r_t in mol_r.GetRingInfo().AtomRings():
+            for idx_a in r_t:
+                if idx_a in idx_to_id:
+                    ring_atoms.add(idx_to_id[idx_a])
+    except Exception:
+        pass
+
+    chiral_atoms = {
+        st.atoms[0]
+        for st in ir.stereo
+        if st.kind == "tetrahedral" and st.atoms and st.value in ("R", "S")
+    }
+    known_cross = {
+        tuple(sorted((tuple(sorted(p1)), tuple(sorted(p2)))))
+        for p1, p2 in crossing_pairs
+    }
+
+    def _is_acyclic_non_core(aid: str) -> bool:
+        return (
+            aid in coords
+            and aid in kept_ids
+            and aid not in ring_atoms
+            and aid not in superatoms
+        )
+
+    def _collect_side_tree(root: str, blocked: Set[str]) -> Optional[Set[str]]:
+        sub: Set[str] = set()
+        q = [root]
+        while q:
+            cur = q.pop()
+            if cur in sub:
+                continue
+            if cur in ring_atoms or cur in blocked:
+                return None
+            sub.add(cur)
+            for nb in adj_kept.get(cur, ()):
+                if nb in blocked:
+                    if cur == root:
+                        continue
+                    return None
+                if nb not in sub and nb in coords:
+                    q.append(nb)
+        return sub
+
+    # Find terminal/near-terminal acyclic C=C alkenes
+    alkene_pairs: List[Tuple[str, str]] = []
+    seen_alk: Set[frozenset[str]] = set()
+    for b in ir.bonds:
+        if b.kind != "covalent":
+            continue
+        ov = float(b.order or 1.0)
+        if not (1.8 <= ov <= 2.3):
+            continue
+        u, v = b.a, b.b
+        if not (_is_acyclic_non_core(u) and _is_acyclic_non_core(v)):
+            continue
+        if ir.atom_by_id(u).element != "C" or ir.atom_by_id(v).element != "C":
+            continue
+        fk = frozenset((u, v))
+        if fk in seen_alk:
+            continue
+        seen_alk.add(fk)
+        deg_u = len([n for n in adj_kept.get(u, ()) if n in coords])
+        deg_v = len([n for n in adj_kept.get(v, ()) if n in coords])
+        if deg_v == 1 and deg_u >= 2:
+            alkene_pairs.append((u, v))
+        elif deg_u == 1 and deg_v >= 2:
+            alkene_pairs.append((v, u))
+        elif deg_u >= 2 and deg_v >= 2:
+            # Allow substituted terminal alkene (e.g. -CH=C(Me)2): pick heavier side as c4
+            alkene_pairs.append((u, v))
+            alkene_pairs.append((v, u))
+
+    folded_atoms: Set[str] = set()
+    for c_inner, c_term in alkene_pairs:
+        if c_inner in folded_atoms or c_term in folded_atoms:
+            continue
+
+        # Walk backward from c_inner along single-bonded acyclic atoms (len 4..6 total vertices)
+        best_chain: Optional[Tuple[List[str], Optional[str]]] = None
+
+        def _walk_back(path_rev: List[str]) -> None:
+            nonlocal best_chain
+            cur = path_rev[-1]
+            # path_rev is [c_term, c_inner, ..., cur]
+            n_cur = len(path_rev)
+            # Check if cur is bonded to a ring/scaffold anchor (ideal 6-atom n-pentenyl O-C-C-C-C=C or 5-atom C-C-C-C=C!)
+            ring_nbs = [nb for nb in adj_kept.get(cur, ()) if nb in ring_atoms and nb in coords and nb not in path_rev]
+            if ring_nbs and 5 <= n_cur <= 6:
+                chain_fwd = list(reversed(path_rev))
+                cand = (chain_fwd, ring_nbs[0])
+                # Prefer 6-atom chain (e.g. O-C1'-C2'-C3'-C4'=C5') over 5-atom
+                if best_chain is None or (len(chain_fwd) == 6 and len(best_chain[0]) != 6):
+                    best_chain = cand
+                return
+            if n_cur == 6:
+                # Standalone 6-atom chain (e.g. HO-CH2-CH2-CH2-CH=CH2 or C=CCCCC)
+                ext_nbs = [nb for nb in adj_kept.get(cur, ()) if nb not in path_rev and nb in coords]
+                if not ext_nbs:
+                    chain_fwd = list(reversed(path_rev))
+                    if best_chain is None:
+                        best_chain = (chain_fwd, None)
+                return
+            if n_cur >= 6:
+                return
+            for nb in adj_kept.get(cur, ()):
+                if nb in path_rev or not _is_acyclic_non_core(nb):
+                    continue
+                if abs(b_ord.get((cur, nb), 1.0) - 1.0) > 0.2:
+                    continue
+                el_nb = ir.atom_by_id(nb).element
+                if el_nb not in ("C", "O", "S", "N"):
+                    continue
+                if nb in chiral_atoms:
+                    continue
+                _walk_back(path_rev + [nb])
+            # Also allow standalone 4-5 carbon alkene chain terminating cleanly
+            if best_chain is None and n_cur in (4, 5):
+                ext_nbs = [nb for nb in adj_kept.get(cur, ()) if nb not in path_rev and nb in coords]
+                if not ext_nbs:
+                    best_chain = (list(reversed(path_rev)), None)
+
+        _walk_back([c_term, c_inner])
+        if best_chain is None:
+            continue
+
+        chain, anchor_id = best_chain
+        chain_set = set(chain)
+        if chain_set & folded_atoms:
+            continue
+        if any(a in chiral_atoms for a in chain[1:]):
+            continue
+
+        # Collect acyclic side substituents attached to chain[1:]
+        side_branches: Dict[str, List[Tuple[str, Set[str]]]] = {}
+        movable_atoms: Set[str] = set(chain[1:])
+        valid_sides = True
+        for cid_k in chain[1:]:
+            for nb in adj_kept.get(cid_k, ()):
+                if nb in chain_set or nb == anchor_id or nb not in coords:
+                    continue
+                stree = _collect_side_tree(nb, chain_set | ({anchor_id} if anchor_id else set()))
+                if stree is None or (stree & chiral_atoms):
+                    valid_sides = False
+                    break
+                side_branches.setdefault(cid_k, []).append((nb, stree))
+                movable_atoms |= stree
+            if not valid_sides:
+                break
+        if not valid_sides:
+            continue
+
+        # Build candidate (ang0, turn_sign) hexagonal loops!
+        p0 = coords[chain[0]]
+        ang0_cands: List[Tuple[float, float]] = []  # (ang0_rad, bend_penalty)
+        if anchor_id is not None and anchor_id in coords:
+            p_anc = coords[anchor_id]
+            ang_in = math.atan2(p0[1] - p_anc[1], p0[0] - p_anc[0])
+            # Prefer upright canonical ChemDraw 30/90/150-deg hexagonal lattice orientations
+            # whenever the anchor->O->C1' bend angle lies cleanly within [105, 150] deg
+            # (keeps C1-O strictly beta-equatorial while forming a crisp 120-deg upright hexagon!).
+            for deg0 in (30.0, -30.0, 150.0, -150.0, 90.0, -90.0):
+                rad0 = math.radians(deg0)
+                turn_ang = abs(math.degrees(math.atan2(math.sin(rad0 - ang_in), math.cos(rad0 - ang_in))))
+                if 28.0 <= turn_ang <= 76.0:
+                    ang0_cands.append((rad0, 0.15 * abs(turn_ang - 60.0)))
+            if len(chain) == 5:
+                # anchor_id acts as vertex 0, chain[0] is vertex 1 -> first turn at chain[0] is +-60 deg!
+                for d_deg in (60.0, -60.0, 45.0, -45.0, 75.0, -75.0):
+                    ang0_cands.append((ang_in + math.radians(d_deg), 8.0 + abs(abs(d_deg) - 60.0)))
+            else:
+                # 6-atom chain (e.g. O-C1'-C2'-C3'-C4'=C5'): anchor -> O -> C1' bends cleanly at ~120 deg (delta = +-60 deg)
+                for d_deg in (60.0, -60.0, 45.0, -45.0, 75.0, -75.0, 90.0, -90.0, 30.0, -30.0):
+                    ang0_cands.append((ang_in + math.radians(d_deg), 8.0 + abs(abs(d_deg) - 60.0)))
+        else:
+            # Standalone chain: try canonical 30-deg hexagonal lattice orientations
+            for deg0 in (-30.0, 30.0, -90.0, 90.0, 150.0, -150.0, 0.0, 60.0, -60.0, 120.0, -120.0):
+                ang0_cands.append((math.radians(deg0), 0.0 if int(abs(deg0)) % 60 == 30 else 5.0))
+
+        # Find parent scaffold centroid (if any) so pseudo-ring extends smoothly outward
+        parent_cent: Optional[Tuple[float, float]] = None
+        if anchor_id is not None:
+            for cids_s, cent_s in scaffold_centroids:
+                if anchor_id in cids_s:
+                    parent_cent = cent_s
+                    break
+            if parent_cent is None:
+                ext_pts = [coords[k] for k in coords if k not in movable_atoms]
+                if ext_pts:
+                    parent_cent = (sum(p[0] for p in ext_pts) / len(ext_pts), sum(p[1] for p in ext_pts) / len(ext_pts))
+
+        non_mov = [k for k in coords if k not in movable_atoms]
+        mov_bonds = [(a, b) for a, b in bond_pairs_all if a in movable_atoms or b in movable_atoms]
+        ext_bonds = [(a, b) for a, b in bond_pairs_all if a not in movable_atoms and b not in movable_atoms]
+
+        best_pose: Optional[Tuple[Dict[str, Tuple[float, float]], Tuple[float, float]]] = None
+        best_sc: Optional[Tuple[Any, ...]] = None
+
+        for ang0, bend_pen in ang0_cands:
+            for turn_s in (+1.0, -1.0):
+                # For 5-atom chain anchored on ring atom, ensure turn_s continues the same sense as anchor->chain[0]->chain[1]
+                pose: Dict[str, Tuple[float, float]] = {chain[0]: p0}
+                for idx_c in range(len(chain) - 1):
+                    th = ang0 + turn_s * idx_c * (math.pi / 3.0)
+                    prev_pt = pose[chain[idx_c]]
+                    pose[chain[idx_c + 1]] = (
+                        prev_pt[0] + bond_len * math.cos(th),
+                        prev_pt[1] + bond_len * math.sin(th),
+                    )
+                hex_pts = [pose[a] for a in chain]
+                if len(chain) == 5 and anchor_id is not None and anchor_id in coords:
+                    hex_pts.append(coords[anchor_id])
+                h_cent = (
+                    sum(p[0] for p in hex_pts) / len(hex_pts),
+                    sum(p[1] for p in hex_pts) / len(hex_pts),
+                )
+
+                # Place side substituents rigidly outward from hexagon centroid
+                for cid_k, br_list in side_branches.items():
+                    pk = pose[cid_k]
+                    ox, oy = pk[0] - h_cent[0], pk[1] - h_cent[1]
+                    oln = math.hypot(ox, oy) or 1.0
+                    base_out = math.atan2(oy / oln, ox / oln)
+                    # Terminal alkene C5 with 1 substituent: point 120 deg from C4=C5 (outward!)
+                    if cid_k == c_term:
+                        p_prev_c = pose[c_inner]
+                        ang_back = math.atan2(p_prev_c[1] - pk[1], p_prev_c[0] - pk[0])
+                        cand_out_1 = ang_back + math.radians(120.0)
+                        cand_out_2 = ang_back - math.radians(120.0)
+                        d1 = math.cos(cand_out_1) * (ox / oln) + math.sin(cand_out_1) * (oy / oln)
+                        d2 = math.cos(cand_out_2) * (ox / oln) + math.sin(cand_out_2) * (oy / oln)
+                        if len(br_list) == 1:
+                            br_angs = [cand_out_1 if d1 >= d2 else cand_out_2]
+                        else:
+                            br_angs = [cand_out_1, cand_out_2]
+                    elif len(br_list) == 1:
+                        br_angs = [base_out]
+                    else:
+                        br_angs = [base_out - math.radians(30.0), base_out + math.radians(30.0)]
+
+                    for idx_b, (nb_root, stree) in enumerate(br_list):
+                        targ_a = br_angs[min(idx_b, len(br_angs) - 1)]
+                        orig_k = coords[cid_k]
+                        orig_r = coords[nb_root]
+                        orig_a = math.atan2(orig_r[1] - orig_k[1], orig_r[0] - orig_k[0])
+                        d_rad = targ_a - orig_a
+                        for s_aid in stree:
+                            rx_s, ry_s = _rot_xy((coords[s_aid][0] - orig_k[0], coords[s_aid][1] - orig_k[1]), d_rad)
+                            pose[s_aid] = (pk[0] + rx_s, pk[1] + ry_s)
+
+                merged = {**coords, **pose}
+                min_clr = float("inf")
+                for ka in movable_atoms:
+                    pa = merged[ka]
+                    nbs_a = set(adj_kept.get(ka, ()))
+                    for kb in non_mov:
+                        if kb in nbs_a:
+                            continue
+                        d_ab = _dist_pt(pa, merged[kb])
+                        if d_ab < min_clr:
+                            min_clr = d_ab
+                # Also check non-bonded clearance inside the folded pseudo-ring itself
+                chain_list = list(movable_atoms)
+                for ii in range(len(chain_list)):
+                    ka = chain_list[ii]
+                    nbs_a = set(adj_kept.get(ka, ()))
+                    for jj in range(ii + 1, len(chain_list)):
+                        kb = chain_list[jj]
+                        if kb in nbs_a:
+                            continue
+                        d_ab = _dist_pt(merged[ka], merged[kb])
+                        if d_ab < min_clr:
+                            min_clr = d_ab
+
+                cross_cnt = 0
+                for a1, b1 in mov_bonds:
+                    if a1 not in merged or b1 not in merged:
+                        continue
+                    for a2, b2 in ext_bonds:
+                        if {a1, b1} & {a2, b2} or a2 not in merged or b2 not in merged:
+                            continue
+                        pk_c = tuple(sorted((tuple(sorted((a1, b1))), tuple(sorted((a2, b2))))))
+                        if pk_c in known_cross:
+                            continue
+                        if _seg_intersect(merged[a1], merged[b1], merged[a2], merged[b2]):
+                            cross_cnt += 1
+
+                lbl_hits = 0
+                all_boxes = collect_label_rects(merged, ir, adj_kept, superatoms, label_size=label_size)
+                for oid, otxt, obx in all_boxes:
+                    if len(otxt) >= 2 and (oid in movable_atoms or _label_hits_graph(obx, oid, merged, mov_bonds, pad=1.5)):
+                        if _label_hits_graph(obx, oid, merged, bond_pairs_all, pad=1.5):
+                            lbl_hits += 1
+
+                clean = (cross_cnt == 0 and lbl_hits == 0 and min_clr >= 0.68 * bond_len)
+                outward_sc = 0.0
+                if parent_cent is not None:
+                    # Prefer hexagon centroid well outside the parent scaffold!
+                    vx_o, vy_o = p0[0] - parent_cent[0], p0[1] - parent_cent[1]
+                    vo_ln = math.hypot(vx_o, vy_o) or 1.0
+                    hx_o, hy_o = h_cent[0] - p0[0], h_cent[1] - p0[1]
+                    ho_ln = math.hypot(hx_o, hy_o) or 1.0
+                    outward_sc = (vx_o * hx_o + vy_o * hy_o) / (vo_ln * ho_ln)
+                else:
+                    # Standalone: prefer horizontal C4=C5 or clean bottom/top open gap with O on left
+                    outward_sc = (h_cent[0] - p0[0]) / bond_len
+
+                sc = (
+                    1 if clean else 0,
+                    -cross_cnt,
+                    -lbl_hits,
+                    round(-bend_pen, 1),
+                    round(outward_sc, 2),
+                    round(min(min_clr / bond_len, 1.4), 2),
+                )
+                if best_sc is None or sc > best_sc:
+                    best_sc = sc
+                    best_pose = (pose, h_cent)
+
+        if best_pose is not None:
+            win_pose, win_cent = best_pose
+            coords.update(win_pose)
+            folded_atoms |= movable_atoms
+            # Force C=C double bond inward toward hexagon centroid!
+            bs_entry = bond_styles.get((c_inner, c_term)) or bond_styles.get((c_term, c_inner))
+            if bs_entry is not None:
+                b_end, e_end = bs_entry["b"], bs_entry["e"]
+            else:
+                b_end, e_end = c_inner, c_term
+                bs_entry = {"display": "", "b": b_end, "e": e_end}
+                bond_styles[(b_end, e_end)] = bs_entry
+            pb, pe = coords[b_end], coords[e_end]
+            mx_d, my_d = 0.5 * (pb[0] + pe[0]), 0.5 * (pb[1] + pe[1])
+            cross_in = (pe[0] - pb[0]) * (win_cent[1] - my_d) - (pe[1] - pb[1]) * (win_cent[0] - mx_d)
+            bs_entry["double_position"] = "Left" if cross_in >= 0.0 else "Right"
+
+
 def _relax_stitched_rotamers(
     *,
     coords: Dict[str, Tuple[float, float]],
@@ -1252,10 +2209,18 @@ def assemble_molecule(
     intent: Optional[DisplayIntent] = None,
     style_override: Optional[Dict[str, Any]] = None,
     bundle: Optional[PackBundle] = None,
+    pose_seed: Optional[Any] = None,
 ) -> AssembledMolecule:
     """Assemble a ChemIR into exact coordinates + native Fragments + balls under DisplayIntent."""
     if intent is None:
         intent = DisplayIntent()
+    if getattr(intent, "inherit_pose", None) is not False:
+        eff_seed = pose_seed if pose_seed is not None else getattr(intent, "_pose_seed", None)
+        if eff_seed is None and isinstance(getattr(ir, "provenance", None), dict):
+            eff_seed = ir.provenance.get("_pose_seed")
+        if eff_seed is not None:
+            from .pose_seed import apply_pose_seed_to_intent
+            intent = apply_pose_seed_to_intent(eff_seed, ir, intent)
     if bundle is None:
         bundle = load_packs()
     style = dict(bundle.styles.get(intent.style_pack, bundle.styles["standard_acs"]))
@@ -1270,9 +2235,304 @@ def assemble_molecule(
     # Check if DisplayIntent.balls substitutes a subgraph!
     if intent.balls:
         from .balls import _assemble_with_balls
-        return _assemble_with_balls(ir, intent, style, bundle, abbr_registry, scaffold_registry)
+        mol_asm = _assemble_with_balls(ir, intent, style, bundle, abbr_registry, scaffold_registry)
+    else:
+        mol_asm = _assemble_core(ir, intent, style, abbr_registry, scaffold_registry, bond_len, label_size)
 
-    return _assemble_core(ir, intent, style, abbr_registry, scaffold_registry, bond_len, label_size)
+    _attach_sugar_spec_markush_pg(mol_asm, ir, intent, style)
+    return mol_asm
+
+
+def _attach_sugar_spec_markush_pg(
+    mol_asm: AssembledMolecule,
+    ir: ChemIR,
+    intent: DisplayIntent,
+    style: Dict[str, Any],
+) -> None:
+    """Attach crossing Markush protecting-group fragment(s) declared inside sugar_spec motifs."""
+    if getattr(intent, "markush_protect", None):
+        return
+    for ann in getattr(intent, "annotations", None) or ():
+        if isinstance(ann, dict) and ann.get("kind") == "markush_pg":
+            return
+    motifs_with_mp = [m for m in (ir.motifs or ()) if isinstance(m.params, dict) and m.params.get("markush_protect") is not None]
+    if not motifs_with_mp:
+        return
+
+    from .scene_primitives import attach_markush_pg_crossing
+
+    for idx_m, motif in enumerate(motifs_with_mp):
+        mp_spec = motif.params.get("markush_protect")
+        amap = motif.atom_map or {}
+        # Detect left-facing (y_flip) pyranose so default (OPG)n sits on the non-anomeric exterior (right)
+        is_left_facing_chair = False
+        c1_id_m = str(amap.get("C1", ""))
+        c4_id_m = str(amap.get("C4", ""))
+        if c1_id_m in mol_asm.nodes and c4_id_m in mol_asm.nodes:
+            is_left_facing_chair = float(mol_asm.nodes[c1_id_m]["x"]) < float(mol_asm.nodes[c4_id_m]["x"])
+        default_side = "right" if is_left_facing_chair else "left"
+        if isinstance(mp_spec, str):
+            lbl = mp_spec.strip()
+            bond_roles: Tuple[str, str] = ("C4", "C3")
+            side = default_side
+            length_bl = 1.25
+            dy_bl = 0.0
+            col_spec: Any = "fg"
+        elif isinstance(mp_spec, dict):
+            lbl = str(mp_spec.get("label", "(OPG)n") or "").strip()
+            raw_bd = mp_spec.get("bond")
+            if isinstance(raw_bd, (list, tuple)) and len(raw_bd) >= 2:
+                bond_roles = (str(raw_bd[0]), str(raw_bd[1]))
+            else:
+                bond_roles = ("C4", "C3")
+            side = str(mp_spec.get("side") or default_side)
+            length_bl = float(mp_spec.get("length_bl", 1.25) or 1.25)
+            dy_bl = float(mp_spec.get("dy_bl", 0.0) or 0.0)
+            col_spec = mp_spec.get("color", "fg")
+        else:
+            continue
+        if not lbl:
+            continue
+        b_u = str(amap.get(bond_roles[0], bond_roles[0]))
+        b_v = str(amap.get(bond_roles[1], bond_roles[1]))
+        col_idx = _resolve_color_idx(col_spec, style, default=3)
+        mpg_asm = attach_markush_pg_crossing(
+            mol_asm,
+            style,
+            label=lbl,
+            bond=(b_u, b_v),
+            length_bl=length_bl,
+            color_idx=col_idx,
+            side=side,
+            dy_bl=dy_bl,
+            tag=f"ss{idx_m}_{len(mol_asm.affiliated_assemblies)}",
+        )
+        if mpg_asm is not None:
+            mol_asm.affiliated_assemblies.append(mpg_asm)
+
+
+def _postprocess_chair_priors(
+    priors: List[ExoPrior],
+    lk: LockedSubgraph,
+    rot_rad: float,
+    ir: Optional[ChemIR] = None,
+) -> None:
+    """Enforce exact vertical C4 axial priors on 4C1/1C4 chairs and outward-right C6 rotamers on y_flip."""
+    if lk.match.plugin_name != "pyranose":
+        return
+    meta = lk.meta or {}
+    conf = str(meta.get("conformer", ""))
+    view = str(meta.get("view", "default"))
+    amap = lk.match.atom_map
+    c4_id = amap.get("C4")
+    rot_deg = math.degrees(rot_rad)
+    for pr in priors:
+        # Strict vertical C4 axial (dx = 0, +-90.00 deg) on 4C1/1C4 chairs
+        if conf in ("4C1", "1C4") and pr.is_axial and pr.core_id == c4_id:
+            pr.lock_angle = True
+        # True 3D y_flip: C6->O6 points outward-right, NEVER backward into the ring
+        if view == "y_flip" and pr.is_c6_rotamer:
+            if conf == "4C1":
+                cands = (45.0, 30.0, 60.0, 0.0)
+            elif conf == "1C4":
+                cands = (0.0, 120.0, 15.0, 135.0)
+            else:
+                cands = (45.0, 0.0, 60.0, 30.0)
+            pr.c6_rotamer_degs = tuple((deg + rot_deg) for deg in cands)
+
+
+def _refine_axial_c1_sidechains(
+    *,
+    lk: LockedSubgraph,
+    ir: ChemIR,
+    coords: Dict[str, Tuple[float, float]],
+    adj_loc: Dict[str, List[str]],
+    bp_loc: List[Tuple[str, str]],
+    superatoms: Dict[str, FoldedSuperatom],
+    stitched_frozen: Set[str],
+    bond_len: float,
+) -> None:
+    """Refine stitched axial C1 sidechains for compact horizontal O-CH2-CF3 and clean downward-outward CH2-C(=O)R."""
+    if lk.match.plugin_name != "pyranose" or "C1" not in lk.match.atom_map:
+        return
+    c1_id = lk.match.atom_map["C1"]
+    if c1_id not in coords:
+        return
+    core_ids = set(lk.match.core_atom_ids)
+    meta = lk.meta or {}
+    view = str(meta.get("view", "default"))
+    dx_out = -1.0 if view == "y_flip" else +1.0
+    p_c1 = coords[c1_id]
+    chair_cy = sum(coords[a][1] for a in core_ids if a in coords) / max(1, len(core_ids))
+
+    bond_ord_map: Dict[Tuple[str, str], float] = {}
+    for b in ir.bonds:
+        if b.kind == "covalent":
+            ov = float(b.order or 1.0)
+            bond_ord_map[(b.a, b.b)] = ov
+            bond_ord_map[(b.b, b.a)] = ov
+
+    def _collect_subtree(root_id: str, blocked: Set[str]) -> Set[str]:
+        vis: Set[str] = set()
+        q = [root_id]
+        while q:
+            cur = q.pop()
+            if cur in vis or cur in blocked:
+                continue
+            vis.add(cur)
+            for nb in adj_loc.get(cur, ()):
+                if nb not in vis and nb not in blocked and nb in coords:
+                    q.append(nb)
+        return vis
+
+    def _check_pose_clean(pose: Dict[str, Tuple[float, float]]) -> Tuple[int, float]:
+        mov = set(pose.keys())
+        merged = {**coords, **pose}
+        non_mov = [k for k in merged if k not in mov]
+        min_clr = float("inf")
+        for ka in mov:
+            pa = merged[ka]
+            nbs_a = set(adj_loc.get(ka, ()))
+            for kb in non_mov:
+                if kb in nbs_a:
+                    continue
+                d = _dist_pt(pa, merged[kb])
+                if d < min_clr:
+                    min_clr = d
+        mov_b = [(u, v) for u, v in bp_loc if (u in mov or v in mov) and u in merged and v in merged]
+        ext_b = [(u, v) for u, v in bp_loc if u not in mov and v not in mov and u in merged and v in merged]
+        cross = 0
+        for u1, v1 in mov_b:
+            for u2, v2 in ext_b:
+                if {u1, v1} & {u2, v2}:
+                    continue
+                if _seg_intersect(merged[u1], merged[v1], merged[u2], merged[v2]):
+                    cross += 1
+        return cross, min_clr
+
+    c30 = math.cos(math.radians(30.0))
+    s30 = math.sin(math.radians(30.0))
+
+    for a1 in adj_loc.get(c1_id, ()):
+        if a1 in core_ids or a1 not in coords or a1 in superatoms:
+            continue
+        if a1.startswith("__"):
+            continue
+        p1 = coords[a1]
+        dx1, dy1 = p1[0] - p_c1[0], p1[1] - p_c1[1]
+        # Require axial C1 bond (near-vertical)
+        if abs(dx1) > 0.35 * bond_len or abs(dy1) < 0.65 * bond_len:
+            continue
+        dy_ax = +1.0 if dy1 > 0.0 else -1.0
+        nbs_a1 = [n for n in adj_loc.get(a1, ()) if n != c1_id and n in coords and not n.startswith("__")]
+        if len(nbs_a1) != 1:
+            continue
+        a2 = nbs_a1[0]
+        el1 = ir.atom_by_id(a1).element
+
+        # Pattern 1: Axial C1 -> O -> CH2 -> CF3 (compact horizontal zigzag: +90 -> +30 -> -30 deg)
+        if el1 == "O" and a2 not in superatoms and ir.atom_by_id(a2).element == "C":
+            nbs_a2 = [n for n in adj_loc.get(a2, ()) if n != a1 and n in coords and not n.startswith("__")]
+            if len(nbs_a2) == 1:
+                a3 = nbs_a2[0]
+                is_cf3_sa = a3 in superatoms and superatoms[a3].label == "CF3"
+                a3_sub_f: List[str] = []
+                is_cf3_exp = False
+                if (not is_cf3_sa) and a3 not in superatoms and ir.atom_by_id(a3).element == "C":
+                    nbs_a3 = [n for n in adj_loc.get(a3, ()) if n != a2 and n in coords]
+                    if len(nbs_a3) == 3 and all(
+                        ir.atom_by_id(fn).element == "F" and len(adj_loc.get(fn, ())) == 1
+                        for fn in nbs_a3
+                    ):
+                        is_cf3_exp = True
+                        a3_sub_f = nbs_a3
+                if is_cf3_sa or is_cf3_exp:
+                    p2_new = (p1[0] + dx_out * c30 * bond_len, p1[1] + dy_ax * s30 * bond_len)
+                    p3_new = (p2_new[0] + dx_out * c30 * bond_len, p2_new[1] - dy_ax * s30 * bond_len)
+                    cand_pose: Dict[str, Tuple[float, float]] = {a2: p2_new, a3: p3_new}
+                    if is_cf3_exp:
+                        old_ang = math.atan2(coords[a3][1] - coords[a2][1], coords[a3][0] - coords[a2][0])
+                        new_ang = math.atan2(p3_new[1] - p2_new[1], p3_new[0] - p2_new[0])
+                        d_rad = new_ang - old_ang
+                        for fn in a3_sub_f:
+                            rx_f, ry_f = _rot_xy(
+                                (coords[fn][0] - coords[a3][0], coords[fn][1] - coords[a3][1]), d_rad
+                            )
+                            cand_pose[fn] = (p3_new[0] + rx_f, p3_new[1] + ry_f)
+                    cross, min_clr = _check_pose_clean(cand_pose)
+                    if cross == 0 and min_clr >= 0.65 * bond_len:
+                        coords.update(cand_pose)
+                        stitched_frozen.update(cand_pose.keys())
+                        continue
+
+        # Pattern 2: Axial C1 -> CH2 -> C(=O)R (e.g. C1-CH2-C(=O)-Ph): extend cleanly downward-outward,
+        # NEVER folding back up-left over the pyranose chair!
+        if el1 == "C" and a2 not in superatoms and ir.atom_by_id(a2).element == "C":
+            nbs_a2 = [n for n in adj_loc.get(a2, ()) if n != a1 and n in coords and not n.startswith("__")]
+            o_double = [
+                nb
+                for nb in nbs_a2
+                if ir.atom_by_id(nb).element == "O"
+                and bond_ord_map.get((a2, nb), 1.0) >= 1.8
+                and len(adj_loc.get(nb, ())) == 1
+            ]
+            if len(o_double) == 1 and len(nbs_a2) == 2:
+                sub_tree = _collect_subtree(a2, {a1})
+                if sub_tree and not (sub_tree & core_ids):
+                    chiral_in_sub = any(
+                        st.kind == "tetrahedral" and st.atoms and st.atoms[0] in sub_tree and st.value in ("R", "S")
+                        for st in (ir.stereo or ())
+                    )
+                    mirror_choices = (False,) if chiral_in_sub else (False, True)
+                    cur_ang = math.atan2(coords[a2][1] - p1[1], coords[a2][0] - p1[0])
+                    targ_angs = (
+                        math.atan2(dy_ax * s30, dx_out * c30),   # +30 deg (downward-outward canonical)
+                        math.atan2(dy_ax * c30, dx_out * s30),   # +60 deg
+                        math.atan2(0.0, dx_out),                 # 0 deg (horizontal outward)
+                    )
+                    best_k = None
+                    best_pose: Optional[Dict[str, Tuple[float, float]]] = None
+                    for idx_t, t_ang in enumerate(targ_angs):
+                        d_rad = t_ang - cur_ang
+                        ux_t, uy_t = math.cos(t_ang), math.sin(t_ang)
+                        for do_mir in mirror_choices:
+                            cand_p: Dict[str, Tuple[float, float]] = {}
+                            for sid in sub_tree:
+                                rx, ry = _rot_xy((coords[sid][0] - p1[0], coords[sid][1] - p1[1]), d_rad)
+                                if do_mir:
+                                    # Reflect across the a1 -> a2 bond axis (ux_t, uy_t)
+                                    proj = rx * ux_t + ry * uy_t
+                                    rx = 2.0 * proj * ux_t - rx
+                                    ry = 2.0 * proj * uy_t - ry
+                                cand_p[sid] = (p1[0] + rx, p1[1] + ry)
+                            cross, min_clr = _check_pose_clean(cand_p)
+                            min_out_x = min((pt[0] - p_c1[0]) * dx_out for pt in cand_p.values())
+                            cent_y = sum(pt[1] for pt in cand_p.values()) / len(cand_p)
+                            below_chair = 1 if (cent_y - chair_cy) * dy_ax >= 0.0 else 0
+                            # Prefer aryl/R group extending downward-outward rather than folding upward over chair
+                            r_other = next((nb for nb in nbs_a2 if nb != o_double[0]), None)
+                            r_down_out = 0.0
+                            if r_other and r_other in cand_p:
+                                rvx = (cand_p[r_other][0] - cand_p[a2][0]) * dx_out
+                                rvy = (cand_p[r_other][1] - cand_p[a2][1]) * dy_ax
+                                r_down_out = (rvx + 0.6 * rvy) / bond_len
+                            clean = 1 if (cross == 0 and min_clr >= 0.65 * bond_len) else 0
+                            outward_ok = 1 if min_out_x >= -0.10 * bond_len else 0
+                            sc_k = (
+                                clean,
+                                -cross,
+                                outward_ok,
+                                below_chair,
+                                -idx_t,
+                                round(r_down_out, 2),
+                                round(min(min_clr / bond_len, 1.5), 2),
+                            )
+                            if best_k is None or sc_k > best_k:
+                                best_k = sc_k
+                                best_pose = cand_p
+                    if best_pose is not None:
+                        coords.update(best_pose)
+                        stitched_frozen.update(best_pose.keys())
 
 
 
@@ -1973,6 +3233,22 @@ def _assemble_core(
         alkyne_dir_opt = (intent.orientations.get("__molecule__") or {}).get("alkyne_dir")
     alkyne_dir_norm = str(alkyne_dir_opt or "auto").strip().lower()
 
+    fold_hint_opt = getattr(intent, "fold_hint", None)
+    if fold_hint_opt is None and isinstance(intent.orientations, dict):
+        fold_hint_opt = (intent.orientations.get("__molecule__") or {}).get("fold_hint")
+    fold_hint_norm = str(fold_hint_opt or "auto").strip().lower()
+    if fold_hint_norm == "alkyne_up" and alkyne_dir_norm == "auto":
+        alkyne_dir_norm = "up"
+    elif fold_hint_norm == "alkyne_down" and alkyne_dir_norm == "auto":
+        alkyne_dir_norm = "down"
+
+    transform_opt = getattr(intent, "transform", None)
+    if transform_opt is None and isinstance(intent.orientations, dict):
+        transform_opt = (intent.orientations.get("__molecule__") or {}).get("transform")
+    transform_norm = _parse_transform_spec(transform_opt)
+
+    dir_face_spec, legacy_face_hints = _parse_face_toward_config(getattr(intent, "face_toward", None))
+
     if not skip_scaffolds:
         anh_asm = _try_assemble_symmetric_anhydride(
             ir, intent, style, abbr_registry, scaffold_registry, bond_len, label_size
@@ -1991,6 +3267,10 @@ def _assemble_core(
     force_abbr = {} if has_explicit_coords else dict(intent.abbreviate.get("force_abbreviate", {}))
     if alkyne_dir_norm in ("up", "down") and force_abbr.get("OABz") is not True:
         force_abbr["OABz"] = False
+    if fold_hint_norm == "pseudo_ring_6":
+        for _alk_lbl in ("All", "OAll"):
+            if force_abbr.get(_alk_lbl) is not True:
+                force_abbr[_alk_lbl] = False
 
     if auto_fold and any(m.plugin_name == "furanose" and m.params.get("auto_matched") for _, m in raw_hits):
         nuc_labels = {e.label for e in abbr_registry.entries if e.category == "nucleotide"}
@@ -2190,8 +3470,96 @@ def _assemble_core(
         registry=abbr_registry,
     )
 
-    kept_ids = folded.kept_atom_ids
-    superatoms = folded.superatoms
+    kept_ids = set(folded.kept_atom_ids)
+    superatoms = dict(folded.superatoms)
+
+    # Fold single-attachment -[Au]P(c1ccccc1)(c1ccccc1)c1ccccc1 into compact superatom AuPPh3
+    # (flips automatically to Ph3PAu when left-facing via rich_text.flip_left_chem_label!).
+    if (
+        not has_explicit_coords
+        and (auto_fold or force_abbr.get("AuPPh3") is True)
+        and force_abbr.get("AuPPh3") is not False
+    ):
+        from ..superatom.fragment_engine import _branch_to_star_mol, _build_adj
+
+        amap_au, adj_au = _build_adj(ir)
+        all_ids_au = {a.id for a in ir.atoms}
+        core_all_au: Set[str] = set()
+        for _, m_au in scaffold_hits:
+            core_all_au |= set(m_au.core_atom_ids)
+        for a_au in ir.atoms:
+            au_id = a_au.id
+            if (
+                a_au.element != "Au"
+                or au_id not in kept_ids
+                or au_id in core_all_au
+                or au_id in expand_atoms
+            ):
+                continue
+            nbs_au = adj_au.get(au_id, [])
+            if len(nbs_au) != 2:
+                continue
+            if any(b_au.kind != "covalent" or abs(float(b_au.order or 1.0) - 1.0) > 1e-3 for _, b_au in nbs_au):
+                continue
+            p_cand = [nb for nb, _ in nbs_au if amap_au[nb].element == "P"]
+            host_cand = [nb for nb, _ in nbs_au if amap_au[nb].element != "P"]
+            if len(p_cand) != 1 or len(host_cand) != 1:
+                continue
+            p_id, parent_id = p_cand[0], host_cand[0]
+            # Collect full branch starting from au_id away from parent_id
+            comp_au: Set[str] = set()
+            q_au = [au_id]
+            touches_host = False
+            while q_au:
+                cur_au = q_au.pop()
+                if cur_au in comp_au:
+                    continue
+                comp_au.add(cur_au)
+                for nb_u, b_u in adj_au.get(cur_au, []):
+                    if cur_au == au_id and nb_u == parent_id:
+                        continue
+                    if nb_u == parent_id:
+                        touches_host = True
+                        continue
+                    if b_u.kind != "covalent":
+                        touches_host = True
+                        continue
+                    if nb_u not in comp_au:
+                        q_au.append(nb_u)
+            if touches_host or len(comp_au) != 20 or (comp_au & expand_atoms) or (comp_au & core_all_au):
+                continue
+            rem_au = all_ids_au - comp_au
+            if len(rem_au) < 2:
+                continue
+            # Verify P + 3 unsubstituted phenyls (18 C + 1 P + 1 Au = 20 heavy atoms)
+            elem_cnt_au: Dict[str, int] = {}
+            for cid_u in comp_au:
+                el_u = amap_au[cid_u].element
+                elem_cnt_au[el_u] = elem_cnt_au.get(el_u, 0) + 1
+            if elem_cnt_au != {"Au": 1, "P": 1, "C": 18}:
+                continue
+            bmol_au = _branch_to_star_mol(parent_id, au_id, comp_au, amap_au, ir)
+            if bmol_au is None:
+                continue
+            # Exact subgraph check against [*][Au]P(c1ccccc1)(c1ccccc1)c1ccccc1 (charge-agnostic topology)
+            p_branch_mol = _branch_to_star_mol(au_id, p_id, comp_au - {au_id}, amap_au, ir)
+            if p_branch_mol is None:
+                continue
+            p_entry = abbr_registry.match_branch(p_branch_mol, parent_atomic_num=79)
+            if p_entry is None or p_entry.label != "PPh3":
+                continue
+            smi_star_au = Chem.MolToSmiles(bmol_au, isomericSmiles=True)
+            for cid_u in comp_au:
+                if cid_u != au_id:
+                    kept_ids.discard(cid_u)
+                    superatoms.pop(cid_u, None)
+            superatoms[au_id] = FoldedSuperatom(
+                attach_atom_id=au_id,
+                parent_atom_id=parent_id,
+                label="AuPPh3",
+                branch_atom_ids=comp_au,
+                branch_smiles_star=smi_star_au,
+            )
 
     # Helper to compute coords + bond_styles
     coords: Dict[str, Tuple[float, float]] = {}
@@ -2206,6 +3574,9 @@ def _assemble_core(
     oriented_ph_parents: Set[str] = set()
     _intent_oxo_conf = getattr(intent, "oxocarbenium_conformer", None)
     _intent_conf = getattr(intent, "conformer", None)
+    _active_seed = None if getattr(intent, "inherit_pose", None) is False else getattr(intent, "_pose_seed", None)
+    transform_handled_by_sugar = False
+    face_toward_handled_by_sugar = False
 
     if not scaffold_hits:
         if has_explicit_coords:
@@ -2267,7 +3638,31 @@ def _assemble_core(
                 extra_display_h=extra_display_h,
                 bond_len=bond_len,
             )
-        rot_deg_mol = float(intent.orientations.get("__molecule__", {}).get("rotate_deg", 0.0))
+        mol_ori_cfg = intent.orientations.get("__molecule__", {}) if isinstance(intent.orientations, dict) else {}
+        rot_deg_mol = float(mol_ori_cfg.get("rotate_deg", 0.0)) if isinstance(mol_ori_cfg, dict) else 0.0
+        if (
+            abs(rot_deg_mol) <= 1e-3
+            and (not has_explicit_coords)
+            and _active_seed is not None
+            and getattr(_active_seed, "core_angle_deg_30", None) is not None
+            and not (isinstance(mol_ori_cfg, dict) and "rotate_deg" in mol_ori_cfg)
+        ):
+            from .pose_seed import measure_core_angle_deg_30
+            tmp_nodes_s = {
+                aid: {"x": coords[aid][0], "y": coords[aid][1], "element": _element_z(ir.atom_by_id(aid).element)}
+                for aid in coords
+                if aid in kept_ids
+            }
+            tmp_bonds_s = [
+                {"b": b.a, "e": b.b, "order": b.order}
+                for b in ir.bonds
+                if b.a in tmp_nodes_s and b.b in tmp_nodes_s
+            ]
+            cur_ang_30 = measure_core_angle_deg_30(tmp_nodes_s, tmp_bonds_s)
+            if cur_ang_30 is not None:
+                delta_30 = ((int(_active_seed.core_angle_deg_30) - cur_ang_30 + 180) % 360) - 180
+                if abs(delta_30) >= 15:
+                    rot_deg_mol = float(delta_30)
         if abs(rot_deg_mol) > 1e-3:
             rot_rad_mol = math.radians(rot_deg_mol)
             for k in list(coords.keys()):
@@ -2314,8 +3709,37 @@ def _assemble_core(
             _fur_c = _intent_oxo_conf or _intent_conf
             if "conformer" not in base_opts and _fur_c and str(_fur_c).strip().lower() in ("3e", "e3", "envelope_330", "bicyclic_330"):
                 base_opts["conformer"] = _fur_c
+        seed_injected_c6 = False
+        if _active_seed is not None and match.plugin_name == "pyranose":
+            if "view" not in base_opts and getattr(_active_seed, "ring_xflip", False):
+                base_opts["view"] = "x_flip"
+            seed_c6 = getattr(_active_seed, "c6_rotamer", None)
+            if "c6_rotamer" not in base_opts and seed_c6:
+                if seed_c6 == "left_180":
+                    base_opts["c6_rotamer"] = "left"
+                    base_opts.pop("_c4_eq_has_sphere", None)
+                    seed_injected_c6 = True
+                elif seed_c6 == "upright_-28":
+                    base_opts["c6_rotamer"] = "right"
+                    if getattr(_active_seed, "c6_compact", False):
+                        base_opts["_c4_eq_has_sphere"] = True
+                    seed_injected_c6 = True
         if "c6_rotamer" not in base_opts and _chair_has_c4_eq_sphere(ir, match, intent, adj):
             base_opts["_c4_eq_has_sphere"] = True
+
+        # Canonical 3D chirality-preserving flips on sugar scaffolds (pyranose chair / furanose Haworth):
+        # pyranose y_flip is genuine 3D R_y(180) viewed from above (O5-C5 FRONT BOTTOM BOLD, C1 left, C4 right!).
+        # pyranose x_flip is R_x(180) = (x, -y, -z) (vertical flip).
+        # furanose left_anomer is R_y(180) = (-x, y, -z); left_anomer + rotate_deg=180 is R_x(180) = (x, -y, -z).
+        if match.plugin_name in ("pyranose", "furanose") and transform_norm in ("rotate_180_h", "rotate_180_v") and "view" not in base_opts:
+            cur_rdeg = float(base_opts.get("rotate_deg", 0.0))
+            if match.plugin_name == "pyranose":
+                base_opts["view"] = "y_flip" if transform_norm == "rotate_180_h" else "x_flip"
+            else:
+                base_opts["view"] = "left_anomer"
+                if transform_norm == "rotate_180_v":
+                    base_opts["rotate_deg"] = (cur_rdeg + 180.0) % 360.0
+            transform_handled_by_sugar = True
 
         def _run_single_scaffold(opts_run: Dict[str, Any]):
             c_loc: Dict[str, Tuple[float, float]] = {}
@@ -2356,6 +3780,16 @@ def _assemble_core(
                     bond_len=bond_len,
                     label_size=label_size,
                 )
+                _refine_axial_c1_sidechains(
+                    lk=lk_loc,
+                    ir=ir,
+                    coords=c_loc,
+                    adj_loc=adj_loc,
+                    bp_loc=bp_loc,
+                    superatoms=superatoms,
+                    stitched_frozen=stitched_frozen,
+                    bond_len=bond_len,
+                )
                 ext_bonds = [
                     (u, v) for u, v in bp_loc
                     if u in unplaced_loc and v in unplaced_loc and u in c_loc and v in c_loc
@@ -2380,6 +3814,7 @@ def _assemble_core(
                     c_loc[k] = _rot_xy(c_loc[k], rot_rad)
 
             priors_loc = build_priors_for_locked(lk_loc, ir, rot_rad, set(match.core_atom_ids))
+            _postprocess_chair_priors(priors_loc, lk_loc, rot_rad, ir)
             known_cross_loc = {tuple(sorted((tuple(sorted(p1)), tuple(sorted(p2))))) for p1, p2 in cp_loc}
             frozen_loc = (
                 set(match.core_atom_ids)
@@ -2445,6 +3880,64 @@ def _assemble_core(
             return lk_loc, rep_loc, c_loc, bs_loc, cp_loc, zo_loc, eh_loc, adj_loc, bp_loc, unplaced_loc
 
         locked, rep, c_win, bs_win, cp_win, zo_win, eh_win, adj_win, bp_win, unplaced = _run_single_scaffold(base_opts)
+
+        # Discrete 2-state {normal, left_facing_xflip} directional face_toward for sugars (ZERO upside-down/sideways sugars!).
+        if (
+            match.plugin_name in ("pyranose", "furanose")
+            and dir_face_spec is not None
+            and not transform_norm
+            and "view" not in base_opts
+        ):
+            tvec_s = _DIRECTION_VECTORS.get(str(dir_face_spec.get("dir", "")).strip().lower())
+            if tvec_s is not None:
+                tx_s, ty_s = tvec_s
+                alt_opts = dict(base_opts)
+                if match.plugin_name == "pyranose":
+                    alt_opts["view"] = "y_flip"
+                else:
+                    alt_opts["view"] = "left_anomer"
+                cand_alt = _run_single_scaffold(alt_opts)
+
+                def _sugar_face_score(c_map: Dict[str, Tuple[float, float]], eh_map: Dict[str, Dict[str, Any]]) -> float:
+                    core_pts = [c_map[a] for a in match.core_atom_ids if a in c_map]
+                    if not core_pts:
+                        return 0.0
+                    rcx = sum(p[0] for p in core_pts) / len(core_pts)
+                    rcy = sum(p[1] for p in core_pts) / len(core_pts)
+                    t_aid: Optional[str] = None
+                    for k_sel in ("atom", "site", "target"):
+                        if dir_face_spec.get(k_sel) is not None:
+                            t_aid = _resolve_target_atom_selector(
+                                dir_face_spec[k_sel], ir, c_map, scaffold_hits, superatoms, eh_map
+                            )
+                            if t_aid:
+                                break
+                    if not t_aid:
+                        t_aid = match.atom_map.get("C1")
+                    if not t_aid or t_aid not in c_map:
+                        return 0.0
+                    vx_s, vy_s = c_map[t_aid][0] - rcx, c_map[t_aid][1] - rcy
+                    vln_s = math.hypot(vx_s, vy_s) or 1.0
+                    return (vx_s * tx_s + vy_s * ty_s) / vln_s
+
+                sc_norm = _sugar_face_score(c_win, eh_win)
+                sc_alt = _sugar_face_score(cand_alt[2], cand_alt[6])
+                if sc_alt > sc_norm + 0.05:
+                    locked, rep, c_win, bs_win, cp_win, zo_win, eh_win, adj_win, bp_win, unplaced = cand_alt
+                    base_opts = alt_opts
+                face_toward_handled_by_sugar = True
+
+        # Safeguard: if an inherited PoseSeed c6_rotamer causes a hard collision (>= 45 energy),
+        # gracefully fall back to unconstrained C6 rotamer selection so PoseSeed never degrades geometry.
+        if seed_injected_c6 and any(float(h.get("energy", 0.0)) >= 45.0 for h in rep.hotspots):
+            unconstrained_opts = {k: v for k, v in base_opts.items() if k not in ("c6_rotamer", "_c4_eq_has_sphere")}
+            if _chair_has_c4_eq_sphere(ir, match, intent, adj):
+                unconstrained_opts["_c4_eq_has_sphere"] = True
+            cand_fb = _run_single_scaffold(unconstrained_opts)
+            fb_hard = sum(1 for h in cand_fb[1].hotspots if float(h.get("energy", 0.0)) >= 45.0)
+            cur_hard = sum(1 for h in rep.hotspots if float(h.get("energy", 0.0)) >= 45.0)
+            if fb_hard < cur_hard or (fb_hard == cur_hard and cand_fb[1].total < rep.total - 5.0):
+                locked, rep, c_win, bs_win, cp_win, zo_win, eh_win, adj_win, bp_win, unplaced = cand_fb
 
         # Smart C5-C6-OR up-right flip when an unfolded bulky substituent on C4-eq of a 4C1 chair
         # crowds or clashes with left-pointing C6-OR (keeps standard D-Glcp(OBn)4 untouched!).
@@ -2526,6 +4019,7 @@ def _assemble_core(
             diagnostics=diagnostics,
             extra_display_h=extra_display_h,
             locked_oxo_meta=locked_oxo_meta,
+            pose_seed=_active_seed,
         )
         energy_report = {"total": rep.total, "terms": rep.terms, "hotspots": rep.hotspots}
 
@@ -2575,6 +4069,7 @@ def _assemble_core(
     bond_color_ov: Dict[Tuple[str, str], int] = {}
     bond_disp_ov: Dict[Tuple[str, str], str] = {}
     halos_out: List[AtomHaloGraphic] = []
+    halo_atom_links: List[Tuple[AtomHaloGraphic, str]] = []
 
     def _find_quaternary_anomeric_ids() -> List[str]:
         c1_set = {
@@ -2634,7 +4129,9 @@ def _assemble_core(
             for aid_h in dict.fromkeys(halo_targets):
                 if aid_h in coords:
                     hx, hy = coords[aid_h]
-                    halos_out.append(AtomHaloGraphic(cx=hx, cy=hy, radius=rad, color_idx=col_i))
+                    hl_obj = AtomHaloGraphic(cx=hx, cy=hy, radius=rad, color_idx=col_i)
+                    halos_out.append(hl_obj)
+                    halo_atom_links.append((hl_obj, aid_h))
             continue
 
         col_i = _resolve_color_idx(hl.get("color", "accent_blue"), style, default=4)
@@ -2821,6 +4318,63 @@ def _assemble_core(
                 if hl.get("display"):
                     bond_disp_ov[k1] = bond_disp_ov[k2] = hl["display"]
 
+    # Honor explicit hero_bond specs from DisplayIntent.hero_bond and cloned ir.provenance["hero_bonds"]
+    hero_specs_raw: List[Any] = []
+    _hb_intent = getattr(intent, "hero_bond", None)
+    if _hb_intent is not None and _hb_intent is not False:
+        if isinstance(_hb_intent, list):
+            hero_specs_raw.extend(_hb_intent)
+        else:
+            hero_specs_raw.append(_hb_intent)
+    if isinstance(getattr(ir, "provenance", None), dict):
+        for hb_p in ir.provenance.get("hero_bonds") or ():
+            hero_specs_raw.append(hb_p)
+
+    for hb_item in hero_specs_raw:
+        if hb_item is None or hb_item is False:
+            continue
+        hb_bond_pair: Optional[Tuple[str, str]] = None
+        hb_site: Optional[str] = None
+        hb_color: Any = "#6A6199"
+        hb_disp = "Bold"
+        if hb_item is True:
+            hb_site = "C1"
+        elif isinstance(hb_item, str):
+            hb_site = "C1"
+            hb_color = hb_item.strip() or "#6A6199"
+        elif isinstance(hb_item, dict):
+            if hb_item.get("color"):
+                hb_color = hb_item["color"]
+            if hb_item.get("display"):
+                hb_disp = str(hb_item["display"])
+            raw_b = hb_item.get("bond")
+            if isinstance(raw_b, (list, tuple)) and len(raw_b) == 2:
+                hb_bond_pair = (str(raw_b[0]), str(raw_b[1]))
+            elif hb_item.get("site") is not None:
+                hb_site = str(hb_item["site"]).strip()
+            else:
+                hb_site = "C1"
+        hb_col_i = _resolve_color_idx(hb_color, style, default=4)
+        if hb_bond_pair is not None:
+            u_h, v_h = hb_bond_pair
+            bond_color_ov[(u_h, v_h)] = bond_color_ov[(v_h, u_h)] = hb_col_i
+            bond_disp_ov[(u_h, v_h)] = bond_disp_ov[(v_h, u_h)] = hb_disp
+        elif hb_site:
+            site_u = hb_site.upper()
+            for _, m_hb in scaffold_hits:
+                amap_hb = m_hb.atom_map or {}
+                core_hb = set(m_hb.core_atom_ids)
+                cid_hb = next((aid for rn, aid in amap_hb.items() if rn.upper() == site_u), None)
+                if cid_hb and cid_hb in kept_ids:
+                    exos_hb = [nb for nb in adj_kept.get(cid_hb, []) if nb not in core_hb]
+                    for ex_h in exos_hb:
+                        bond_color_ov[(cid_hb, ex_h)] = bond_color_ov[(ex_h, cid_hb)] = hb_col_i
+                        bond_disp_ov[(cid_hb, ex_h)] = bond_disp_ov[(ex_h, cid_hb)] = hb_disp
+                    break
+
+    stereo_swap_parity = False
+    dp_swap_parity = False
+
     if not has_explicit_coords:
         _orient_unspecified_imines_outward(
             coords=coords,
@@ -2851,9 +4405,24 @@ def _assemble_core(
                 label_size=label_size,
             )
 
-        if getattr(intent, "face_toward", None):
+        if fold_hint_norm == "pseudo_ring_6":
+            _apply_pseudo_ring_6_fold(
+                coords=coords,
+                ir=ir,
+                scaffold_hits=scaffold_hits,
+                adj_kept=adj_kept,
+                kept_ids=kept_ids,
+                superatoms=superatoms,
+                bond_pairs_all=bond_pairs_all,
+                bond_styles=bond_styles,
+                crossing_pairs=crossing_pairs,
+                bond_len=bond_len,
+                label_size=label_size,
+            )
+
+        if legacy_face_hints:
             _apply_face_toward_hints(
-                intent.face_toward,
+                legacy_face_hints,
                 coords,
                 ir,
                 scaffold_hits,
@@ -2866,6 +4435,53 @@ def _assemble_core(
                 bond_len,
             )
 
+        has_sugar_scaffold = any(m.plugin_name in ("pyranose", "furanose") for _, m in scaffold_hits)
+        if (
+            dir_face_spec is not None
+            and not face_toward_handled_by_sugar
+            and not transform_norm
+            and not has_sugar_scaffold
+        ):
+            s_ft, d_ft = _apply_directional_face_toward_d6(
+                dir_spec=dir_face_spec,
+                coords=coords,
+                ir=ir,
+                intent=intent,
+                scaffold_hits=scaffold_hits,
+                adj_kept=adj_kept,
+                kept_ids=kept_ids,
+                superatoms=superatoms,
+                bond_styles=bond_styles,
+                extra_display_h=extra_display_h,
+                crossing_pairs=crossing_pairs,
+                z_overrides=z_overrides,
+            )
+            stereo_swap_parity ^= s_ft
+            dp_swap_parity ^= d_ft
+
+    if transform_norm and not transform_handled_by_sugar:
+        s_tf, d_tf = _apply_discrete_transform(
+            transform_name=transform_norm,
+            coords=coords,
+            bond_styles=bond_styles,
+            extra_display_h=extra_display_h,
+            crossing_pairs=crossing_pairs,
+            z_overrides=z_overrides,
+        )
+        stereo_swap_parity ^= s_tf
+        dp_swap_parity ^= d_tf
+        # Keep oxocarbenium circled-charge offset synced if a discrete rotation was applied
+        m_rot_oxo = re.fullmatch(r"rotate_(-?\d+(?:\.\d+)?)", transform_norm)
+        if m_rot_oxo and locked_oxo_meta:
+            add_deg_oxo = float(m_rot_oxo.group(1))
+            for o5_k, (om_k, ov_k, or_k) in list(locked_oxo_meta.items()):
+                locked_oxo_meta[o5_k] = (om_k, ov_k, (or_k + add_deg_oxo) % 360.0)
+
+    # Refresh any atom halo coordinates after fold_hint / face_toward / transform
+    for hl_obj, aid_h in halo_atom_links:
+        if aid_h in coords:
+            hl_obj.cx, hl_obj.cy = coords[aid_h]
+
     base_mol_col = _resolve_molecule_tint_idx(intent, style)
 
     extra_h_counts: Dict[str, int] = {}
@@ -2874,6 +4490,11 @@ def _assemble_core(
             _pid = _h_info["parent"]
             extra_h_counts[_pid] = extra_h_counts.get(_pid, 0) + 1
 
+    want_explicit_het_me = bool(
+        getattr(intent, "explicit_heteroatom_me", None)
+        or (intent.style_overrides or {}).get("explicit_heteroatom_me")
+        or style.get("explicit_heteroatom_me")
+    )
     nodes_out: Dict[str, Dict[str, Any]] = {}
     for aid in sorted(kept_ids):
         if aid not in coords:
@@ -2912,7 +4533,7 @@ def _assemble_core(
                 eff_num_h = max(0, int(air.explicit_h) - h_emitted)
             else:
                 eff_num_h = air.explicit_h
-            nodes_out[aid] = {
+            node_dict: Dict[str, Any] = {
                 "id": aid,
                 "element": znum,
                 "symbol": air.element,
@@ -2927,6 +4548,28 @@ def _assemble_core(
                 "color_idx": atom_color_ov.get(aid, base_mol_col),
                 "num_h": eff_num_h,
             }
+            if (
+                want_explicit_het_me
+                and znum == 6
+                and not air.charge
+                and not air.radical
+                and air.isotope is None
+                and not air.label
+                and aid not in explicit_ph_parents
+                and h_emitted == 0
+                and len(adj.get(aid, ())) == 1
+            ):
+                nb_me = adj[aid][0]
+                if nb_me in kept_ids and ir.atom_by_id(nb_me).element in ("N", "O", "S", "P", "Si"):
+                    is_single_me = any(
+                        b_m.kind == "covalent"
+                        and abs(float(b_m.order or 1.0) - 1.0) <= 1e-3
+                        and ((b_m.a == aid and b_m.b == nb_me) or (b_m.b == aid and b_m.a == nb_me))
+                        for b_m in ir.bonds
+                    )
+                    if is_single_me:
+                        node_dict["explicit_label"] = "Me"
+            nodes_out[aid] = node_dict
 
     for h_id, h_info in sorted(extra_display_h.items()):
         if h_id not in coords:
@@ -2981,6 +4624,8 @@ def _assemble_core(
             disp = bond_disp_ov[k_ab]
         elif b.display is not None:
             disp = _BOND_DISPLAY_MAP.get(str(b.display).strip().lower(), "")
+            if stereo_swap_parity and disp:
+                disp = _swap_stereo_display(disp)
         else:
             disp = bs["display"] if bs else ""
         if not disp and b.display is None and b.kind in ("partial", "hbond"):
@@ -2995,6 +4640,10 @@ def _assemble_core(
                 if tuple(sorted(front_p)) == ksort:
                     zb = 5
                     break
+        if b.double_position:
+            eff_dp = _swap_double_position(b.double_position) if dp_swap_parity else b.double_position
+        else:
+            eff_dp = bs.get("double_position") if bs else None
         bonds_out.append(
             {
                 "id": b.id,
@@ -3003,7 +4652,7 @@ def _assemble_core(
                 "order": b.order,
                 "kind": b.kind,
                 "display": disp,
-                "double_position": b.double_position or (bs.get("double_position") if bs else None),
+                "double_position": eff_dp,
                 "color_idx": col,
                 "z_boost": zb,
                 "crosses_keys": sorted(cross_lookup.get(ksort, ())),
@@ -3054,6 +4703,8 @@ def _assemble_core(
                 dx_bl, dy_bl = +0.06, -0.48
             elif oxo_mode_o5 == "B25":
                 dx_bl, dy_bl = -0.36, -0.44
+            elif oxo_view_o5 == "y_flip":
+                dx_bl, dy_bl = -0.36, +0.44
             else:
                 dx_bl = +0.42
                 dy_bl = +0.42 if oxo_view_o5 == "x_flip" else -0.42
@@ -3081,6 +4732,52 @@ def _assemble_core(
             bond_len=bond_len,
             label_size=label_size,
         )
+
+    # Honor explicit flip_label overrides from clone edits after automatic label collision relief
+    flip_labels_map = (ir.provenance or {}).get("flip_labels") if isinstance(getattr(ir, "provenance", None), dict) else None
+    if isinstance(flip_labels_map, dict) and flip_labels_map:
+        from ..core.rich_text import flip_left_chem_label
+        dy_fl = 0.39 * label_size
+        for target_nid, just_req in flip_labels_map.items():
+            if target_nid not in nodes_out:
+                continue
+            nd_fl = nodes_out[target_nid]
+            nx_fl, ny_fl = float(nd_fl["x"]), float(nd_fl["y"])
+            j_norm = str(just_req).strip().capitalize()
+            if j_norm not in ("Left", "Right", "Center"):
+                continue
+            if nd_fl.get("node_type") == "Fragment" and isinstance(nd_fl.get("fragment_data"), dict):
+                fd_fl = nd_fl["fragment_data"]
+                lbl_fl = str(fd_fl.get("label") or "")
+                if j_norm == "Right":
+                    fd_fl["text_layout"] = {
+                        "justification": "Right",
+                        "x": nx_fl + 0.39 * label_size,
+                        "y": ny_fl + dy_fl,
+                        "reversed_visual": True,
+                        "preserve_ltr": False,
+                    }
+                elif j_norm == "Left":
+                    fac_fl = 0.33 if (lbl_fl and lbl_fl[0] in ("S", "N", "F", "I", "l")) else 0.39
+                    fd_fl["text_layout"] = {
+                        "justification": "Left",
+                        "x": nx_fl - fac_fl * label_size,
+                        "y": ny_fl + dy_fl,
+                        "reversed_visual": False,
+                        "preserve_ltr": False,
+                    }
+                else:
+                    fd_fl["text_layout"] = {
+                        "justification": "Center",
+                        "x": nx_fl,
+                        "y": ny_fl + dy_fl,
+                        "reversed_visual": False,
+                        "preserve_ltr": True,
+                    }
+            else:
+                nd_fl["label_justification"] = j_norm
+                if j_norm == "Right" and nd_fl.get("custom_text"):
+                    nd_fl["custom_text"] = flip_left_chem_label(str(nd_fl["custom_text"]))
 
     # Also auto-detect any accidental crossing segments among placed bonds and verify CrossingBonds / Z separation!
     return AssembledMolecule(
@@ -3128,6 +4825,8 @@ def _resolve_vertical_label_collisions(
     _SYM_BY_Z = {1: "H", 5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 14: "Si", 15: "P", 16: "S", 17: "Cl", 35: "Br", 53: "I"}
     coords_n = {nid: (float(nd["x"]), float(nd["y"])) for nid, nd in nodes_out.items()}
 
+    from ..core.label_truth import measure_label_runs_box, resolve_chem_label, resolve_node_label
+
     def _node_rect(nid: str, tl_override: Optional[Dict[str, Any]] = None) -> Optional[Tuple[float, float, float, float]]:
         nd = nodes_out[nid]
         nx, ny = float(nd["x"]), float(nd["y"])
@@ -3154,10 +4853,35 @@ def _resolve_vertical_label_collisions(
             if is_rev and just != "Right":
                 just = "Right"
                 tx_f = nx + 0.39 * label_size
+            res_f = resolve_chem_label(
+                str(fd["label"]),
+                bond_dx=-1.0 if is_rev else 1.0,
+                font_size=label_size,
+                explicit_align=just,
+                auto_flip_left=is_rev,
+            )
+            gbox = measure_label_runs_box((res_f.display_runs,), res_f.justification, tx_f, ty_f, default_size=label_size)
+            if gbox is not None:
+                return gbox
             disp = flip_left_chem_label(str(fd["label"])) if is_rev else str(fd["label"])
             sp = parse_atom_label(disp, default_size=label_size, style=style)
             return estimate_spans_bbox(sp, tx_f, ty_f, just, label_size)
         if (nd.get("custom_text") or nd.get("explicit_label")) and not nd.get("suppress_label"):
+            if tl_override is not None and "custom_text" in tl_override:
+                dlbl = str(tl_override["custom_text"])
+                just = str(tl_override.get("justification", "Left"))
+                tx = float(tl_override["x"])
+                ty = float(tl_override["y"])
+                res_g = resolve_chem_label(dlbl, font_size=label_size, explicit_align=just, auto_flip_left=False)
+                gbox = measure_label_runs_box((res_g.display_runs,), res_g.justification, tx, ty, default_size=label_size)
+                if gbox is not None:
+                    return gbox
+            else:
+                nbr_pts = [(float(nodes_out[x]["x"]), float(nodes_out[x]["y"])) for x in adj_n.get(nid, [])]
+                res_n = resolve_node_label(nd, nbr_pts, font_size=label_size, bond_len=bond_len)
+                if res_n is not None:
+                    dx0, dy0, dx1, dy1 = res_n.ink_bbox
+                    return (nx + dx0, ny + dy0, nx + dx1, ny + dy1)
             nbr_xs = [float(nodes_out[x]["x"]) for x in adj_n.get(nid, [])]
             dlbl, just, tx, ty = resolve_atom_label_layout(nd, nbr_xs, bond_len=bond_len, label_size=label_size)
             sp = parse_atom_label(dlbl, default_size=label_size, style=style)
@@ -3212,17 +4936,26 @@ def _resolve_vertical_label_collisions(
                 min_clr = clr
             if clr < 1.5:
                 overlaps += 1
-        bond_hits = 1 if _label_hits_graph(rect, nid, coords_n, bond_segs, pad=1.5) else 0
+        bond_hits = 1 if _label_hits_graph(rect, nid, coords_n, bond_segs, pad=2.2) else 0
         return (overlaps, bond_hits, -min(min_clr, 12.0))
 
     flippable: List[str] = []
     for nid in sorted(nodes_out):
         nd = nodes_out[nid]
-        if nd.get("node_type") != "Fragment" or not nd.get("fragment_data"):
+        is_frag = nd.get("node_type") == "Fragment" and bool(nd.get("fragment_data"))
+        is_gen = (
+            nd.get("node_type") == "GenericNickname"
+            and bool(nd.get("custom_text"))
+            and not nd.get("suppress_label")
+            and not nd.get("label_justification")
+            and (
+                flip_left_chem_label(str(nd["custom_text"])) != str(nd["custom_text"]).strip()
+                or len(str(nd["custom_text"]).strip()) >= 3
+            )
+        )
+        if not (is_frag or is_gen):
             continue
-        fd = nd["fragment_data"]
-        tl = fd["text_layout"]
-        if tl.get("preserve_ltr"):
+        if is_frag and nd["fragment_data"]["text_layout"].get("preserve_ltr"):
             continue
         nbs = adj_n.get(nid, [])
         if len(nbs) != 1:
@@ -3248,43 +4981,65 @@ def _resolve_vertical_label_collisions(
             if nid not in rects_now:
                 continue
             cur_score = _score_rect(nid, rects_now[nid], rects_now)
-            # Only consider flipping if current placement collides or crowds (< 2.5 pt clearance)
-            if cur_score[0] == 0 and cur_score[1] == 0 and (-cur_score[2]) >= 2.5:
+            # Only consider flipping if current placement collides or crowds (< 4.5 pt clearance)
+            if cur_score[0] == 0 and cur_score[1] == 0 and (-cur_score[2]) >= 4.5:
                 continue
             nd = nodes_out[nid]
-            fd = nd["fragment_data"]
-            tl = fd["text_layout"]
-            lbl = str(fd["label"])
             nx, ny = float(nd["x"]), float(nd["y"])
             dy_lbl = 0.39 * label_size
-            if tl.get("justification") == "Right":
-                factor = 0.33 if (lbl and lbl[0] in ("S", "N", "F", "I", "l")) else 0.39
-                alt_tl = {
-                    "justification": "Left",
-                    "x": nx - factor * label_size,
-                    "y": ny + dy_lbl,
-                    "reversed_visual": False,
-                    "preserve_ltr": False,
-                }
+            if nd.get("node_type") == "Fragment" and nd.get("fragment_data"):
+                fd = nd["fragment_data"]
+                tl = fd["text_layout"]
+                lbl = str(fd["label"])
+                if tl.get("justification") == "Right":
+                    factor = 0.33 if (lbl and lbl[0] in ("S", "N", "F", "I", "l")) else 0.39
+                    alt_tl = {
+                        "justification": "Left",
+                        "x": nx - factor * label_size,
+                        "y": ny + dy_lbl,
+                        "reversed_visual": False,
+                        "preserve_ltr": False,
+                    }
+                else:
+                    alt_tl = {
+                        "justification": "Right",
+                        "x": nx + 0.39 * label_size,
+                        "y": ny + dy_lbl,
+                        "reversed_visual": True,
+                        "preserve_ltr": False,
+                    }
+                alt_rect = _node_rect(nid, tl_override=alt_tl)
+                if alt_rect is None:
+                    continue
+                alt_score = _score_rect(nid, alt_rect, rects_now)
+                if (alt_score[0], alt_score[1]) < (cur_score[0], cur_score[1]) or (
+                    (alt_score[0], alt_score[1]) == (cur_score[0], cur_score[1])
+                    and (-alt_score[2]) > (-cur_score[2]) + 1.5
+                ):
+                    fd["text_layout"] = alt_tl
+                    rects_now[nid] = alt_rect
+                    changed = True
             else:
-                alt_tl = {
+                orig_lbl = str(nd.get("custom_text") or "")
+                flipped_lbl = flip_left_chem_label(orig_lbl)
+                alt_gen = {
+                    "custom_text": flipped_lbl,
                     "justification": "Right",
-                    "x": nx + 0.39 * label_size,
+                    "x": nx + 0.36 * label_size,
                     "y": ny + dy_lbl,
-                    "reversed_visual": True,
-                    "preserve_ltr": False,
                 }
-            alt_rect = _node_rect(nid, tl_override=alt_tl)
-            if alt_rect is None:
-                continue
-            alt_score = _score_rect(nid, alt_rect, rects_now)
-            if (alt_score[0], alt_score[1]) < (cur_score[0], cur_score[1]) or (
-                (alt_score[0], alt_score[1]) == (cur_score[0], cur_score[1])
-                and (-alt_score[2]) > (-cur_score[2]) + 1.5
-            ):
-                fd["text_layout"] = alt_tl
-                rects_now[nid] = alt_rect
-                changed = True
+                alt_rect = _node_rect(nid, tl_override=alt_gen)
+                if alt_rect is None:
+                    continue
+                alt_score = _score_rect(nid, alt_rect, rects_now)
+                if (alt_score[0], alt_score[1]) < (cur_score[0], cur_score[1]) or (
+                    (alt_score[0], alt_score[1]) == (cur_score[0], cur_score[1])
+                    and (-alt_score[2]) > (-cur_score[2]) + 1.5
+                ):
+                    nd["custom_text"] = flipped_lbl
+                    nd["label_justification"] = "Right"
+                    rects_now[nid] = alt_rect
+                    changed = True
         if not changed:
             break
 
@@ -3769,6 +5524,7 @@ def _assemble_multi_scaffolds(
     diagnostics: List[Dict[str, Any]],
     extra_display_h: Optional[Dict[str, Dict[str, Any]]] = None,
     locked_oxo_meta: Optional[Dict[str, Tuple[str, str, float]]] = None,
+    pose_seed: Optional[Any] = None,
 ):
     """Unified 5-term energy two-wing glycosidic assembly + discrete branched x_flip + global relaxation."""
     from ..scaffolds.pyranose_chair import chair_exo_lobes
@@ -3792,6 +5548,15 @@ def _assemble_multi_scaffolds(
                 eff_opts["oxocarbenium_conformer"] = _ms_oxo_conf
             if "conformer" not in eff_opts and _ms_conf:
                 eff_opts["conformer"] = _ms_conf
+            if pose_seed is not None:
+                if "view" not in eff_opts and getattr(pose_seed, "ring_xflip", False):
+                    eff_opts["view"] = "x_flip"
+                seed_c6_ms = getattr(pose_seed, "c6_rotamer", None)
+                if "c6_rotamer" not in eff_opts and seed_c6_ms:
+                    if seed_c6_ms == "left_180":
+                        eff_opts["c6_rotamer"] = "left"
+                    elif seed_c6_ms == "upright_-28":
+                        eff_opts["c6_rotamer"] = "right"
         elif m_i.plugin_name == "furanose":
             _fc_ms = _ms_oxo_conf or _ms_conf
             if "conformer" not in eff_opts and _fc_ms and str(_fc_ms).strip().lower() in ("3e", "e3", "envelope_330", "bicyclic_330"):
@@ -4581,7 +6346,18 @@ def _assemble_multi_scaffolds(
                     elif (not both_ax) and v_deg > 158.0:
                         e_ether += 1.5 * ((v_deg - 158.0) / 8.0) ** 2 + (100.0 if v_deg > 166.0 else 0.0)
 
-                    e_base = e_prior + e_corner + e_ether + (25.0 if abs(rot_deg) > 1.0 else 0.0) + fur_def_pen
+                    e_seed_glyc = 0.0
+                    if pose_seed is not None:
+                        _seed_dih = getattr(pose_seed, "glycosidic_dihedral_deg", None)
+                        if _seed_dih is not None:
+                            _don_ang_d = math.degrees(m_w_ang) if moving_is_donor else math.degrees(f_w_ang)
+                            _d_ang_s = abs((_don_ang_d - float(_seed_dih) + 180.0) % 360.0 - 180.0)
+                            e_seed_glyc += 0.08 * (_d_ang_s / 15.0) ** 2
+                        _seed_wing = getattr(pose_seed, "glycosidic_wing_deg", None)
+                        if _seed_wing is not None:
+                            e_seed_glyc += 0.02 * ((v_deg - float(_seed_wing)) / 10.0) ** 2
+
+                    e_base = e_prior + e_corner + e_ether + e_seed_glyc + (25.0 if abs(rot_deg) > 1.0 else 0.0) + fur_def_pen
                     if min_self_box_clr < 3.5:
                         e_base += 2.5 * ((3.5 - min_self_box_clr) / 2.0) ** 2 + (50.0 if min_self_box_clr < 1.5 else 0.0) + (200.0 if min_self_box_clr < 0.0 else 0.0)
                     if e_base >= prune_e:
@@ -4992,7 +6768,9 @@ def _assemble_multi_scaffolds(
             if lk.match.plugin_name == "furanose" and "C5" in lk.match.atom_map:
                 frozen_tail_ids.add(lk.match.atom_map["C5"])
             s_rot = placed_rot.get(s_idx, 0.0)
-            all_priors.extend(build_priors_for_locked(lk, ir, s_rot, set(lk.match.core_atom_ids)))
+            s_priors = build_priors_for_locked(lk, ir, s_rot, set(lk.match.core_atom_ids))
+            _postprocess_chair_priors(s_priors, lk, s_rot, ir)
+            all_priors.extend(s_priors)
             sc_meta.append({
                 "idx": s_idx,
                 "cx": sum(c_coords[a][0] for a in lk.match.core_atom_ids if a in c_coords) / max(1, len(lk.match.core_atom_ids)),

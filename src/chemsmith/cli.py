@@ -1,8 +1,9 @@
-"""Unified ChemSmith CLI (`chemsmith render | draw | verify | preview | normalize | stoich | packs | mcp`)."""
+"""Unified ChemSmith CLI (`chemsmith render | draw | workbench | verify | preview | normalize | stoich | packs | mcp`)."""
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -68,6 +69,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_drw.add_argument("--cdx", action="store_true")
     p_drw.add_argument("--json", action="store_true")
 
+    p_wb = sub.add_parser(
+        "workbench",
+        help="Execute an Agent-Native ChemDraw Workbench JSON ops file into CDXML, CDX, and PNG",
+    )
+    p_wb.add_argument("ops_file", help="Path to Workbench JSON ops file")
+    p_wb.add_argument("-o", "--out", dest="out_cdxml", default=None, help="Output .cdxml path")
+    p_wb.add_argument("--no-cdx", action="store_true", help="Disable binary .cdx output")
+    p_wb.add_argument("--no-png", action="store_true", help="Disable .png preview output")
+    p_wb.add_argument("--svg", action="store_true", help="Also emit .svg preview output")
+    p_wb.add_argument(
+        "--frame-width-pt",
+        type=float,
+        default=None,
+        help="Optional fixed-width invisible white locking frame width in pt",
+    )
+    p_wb.add_argument("--no-white-frame", action="store_true", help="Disable white locking frame rectangle")
+    p_wb.add_argument(
+        "--preset",
+        choices=("paper", "thesis_a4", "slide_16_9"),
+        default=None,
+        help="Canvas preset (paper | thesis_a4 | slide_16_9)",
+    )
+    p_wb.add_argument("--width", type=int, default=None, help="Target PNG width in pixels")
+
     p_ver = sub.add_parser("verify", help="Run Gate 2 geometry/hygiene and optional Gate 1 identity checks on CDXML")
     p_ver.add_argument("cdxml", help="Input .cdxml file path")
     p_ver.add_argument("--smiles", help="Expected SMILES for Gate 1 check")
@@ -115,7 +140,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sto.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_mcp = sub.add_parser("mcp", help="Run stdio MCP server or self-test")
-    p_mcp.add_argument("--selftest", action="store_true", help="Run non-interactive self-test of all 6 MCP tools")
+    p_mcp.add_argument("--selftest", action="store_true", help="Run non-interactive self-test of all 7 MCP tools")
 
     args = parser.parse_args(argv)
 
@@ -142,6 +167,56 @@ def main(argv: Optional[List[str]] = None) -> int:
             emit_cdx=bool(args.cdx),
         )
         _print_result(res, args.json)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "workbench":
+        from .workbench.ops import run_workbench_ops
+
+        try:
+            raw_text = Path(args.ops_file).expanduser().read_text(encoding="utf-8")
+            payload = json.loads(raw_text)
+            if isinstance(payload, list):
+                spec_dict: Dict[str, Any] = {"ops": payload}
+            elif isinstance(payload, dict):
+                spec_dict = dict(payload)
+            else:
+                raise ValueError("Workbench JSON file must contain an object or an 'ops' list.")
+
+            if args.preset is not None:
+                spec_dict["preset"] = args.preset
+                cv_cfg = dict(spec_dict.get("canvas") or {})
+                cv_cfg["preset"] = args.preset
+                spec_dict["canvas"] = cv_cfg
+            if args.frame_width_pt is not None:
+                spec_dict["frame_width_pt"] = float(args.frame_width_pt)
+            if args.no_white_frame:
+                spec_dict["white_frame"] = False
+
+            wb_kwargs: Dict[str, Any] = {
+                "emit_cdx": not args.no_cdx,
+                "emit_png": not args.no_png,
+                "emit_svg": bool(args.svg),
+            }
+            if args.width is not None:
+                wb_kwargs["width_px"] = int(args.width)
+
+            sig_params = inspect.signature(run_workbench_ops).parameters
+            if "preset" in sig_params and args.preset is not None:
+                wb_kwargs["preset"] = args.preset
+            if "frame_width_pt" in sig_params and args.frame_width_pt is not None:
+                wb_kwargs["frame_width_pt"] = float(args.frame_width_pt)
+            if "white_frame" in sig_params and args.no_white_frame:
+                wb_kwargs["white_frame"] = False
+
+            res = run_workbench_ops(
+                spec_dict,
+                out_cdxml=args.out_cdxml,
+                **wb_kwargs,
+            )
+        except Exception as exc:
+            _print_result({"ok": False, "error": str(exc)}, True)
+            return 1
+        _print_result(res, True)
         return 0 if res.get("ok") else 1
 
     if args.cmd == "verify":

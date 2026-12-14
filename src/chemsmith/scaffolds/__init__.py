@@ -2,6 +2,7 @@
 
 from .adamantane_cage import AdamantanePlugin
 from .base import ExocyclicSite, LockedSubgraph, ScaffoldMatch, ScaffoldPlugin, ScaffoldRegistry
+from .bicyclic_and_metallocene import Bicyclo222Plugin, NorbornanePlugin
 from .furanose_haworth import FuranoseHaworthPlugin
 from .pyranose_chair import PyranoseChairPlugin
 from .steroid_tetracycle import SteroidPlugin
@@ -14,6 +15,8 @@ def default_scaffold_registry() -> ScaffoldRegistry:
     reg.register(FuranoseHaworthPlugin())
     reg.register(SteroidPlugin())
     reg.register(AdamantanePlugin())
+    reg.register(Bicyclo222Plugin())
+    reg.register(NorbornanePlugin())
     return reg
 
 
@@ -27,6 +30,8 @@ __all__ = [
     "FuranoseHaworthPlugin",
     "SteroidPlugin",
     "AdamantanePlugin",
+    "NorbornanePlugin",
+    "Bicyclo222Plugin",
     "RingTemplate",
     "RING_TEMPLATES",
     "register_template",

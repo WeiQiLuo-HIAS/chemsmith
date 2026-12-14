@@ -247,7 +247,8 @@ def render_png(
                     draw.rounded_rectangle([x0 + off, y0 + off, x1 + off, y1 + off], radius=rad, fill=(148, 163, 184, 95))
                 else:
                     draw.rectangle([x0 + off, y0 + off, x1 + off, y1 + off], fill=(148, 163, 184, 95))
-            fill_c = _hex_to_rgba(item.fill, 255) if item.fill else None
+            alpha_r = max(0, min(255, int(round(255.0 * float(getattr(item, "fill_opacity", 1.0))))))
+            fill_c = _hex_to_rgba(item.fill, alpha_r) if item.fill else None
             stroke_c = _hex_to_rgba(item.stroke, 255) if item.stroke else None
             sw = max(1, int(round(item.stroke_width * s)))
             if item.dash and stroke_c:
@@ -268,7 +269,8 @@ def render_png(
             cx, cy = px(item.cx), py(item.cy)
             rx, ry = item.rx * s, item.ry * s
             box = [cx - rx, cy - ry, cx + rx, cy + ry]
-            fill_c = _hex_to_rgba(item.fill, 255) if item.fill else None
+            alpha_o = max(0, min(255, int(round(255.0 * float(getattr(item, "fill_opacity", 1.0))))))
+            fill_c = _hex_to_rgba(item.fill, alpha_o) if item.fill else None
             stroke_c = _hex_to_rgba(item.stroke, 255) if item.stroke else None
             sw = max(1, int(round(item.stroke_width * s)))
             if item.gradient_sphere and fill_c:
@@ -311,7 +313,8 @@ def render_png(
 
         elif isinstance(item, VPolygon):
             pts = [(px(x), py(y)) for x, y in item.points]
-            fill_c = _hex_to_rgba(item.fill, 255) if item.fill else None
+            alpha_p = max(0, min(255, int(round(255.0 * float(getattr(item, "fill_opacity", 1.0))))))
+            fill_c = _hex_to_rgba(item.fill, alpha_p) if item.fill else None
             stroke_c = _hex_to_rgba(item.stroke, 255) if item.stroke else None
             if fill_c:
                 draw.polygon(pts, fill=fill_c)
@@ -386,14 +389,49 @@ def render_png(
             src_pts = arc_geom["poly_pts"] if arc_geom is not None else item.points
             if len(src_pts) >= 2:
                 pts_a = [(px(x), py(y)) for x, y in src_pts]
+                draw_pts_a = list(pts_a)
+                if arc_geom is None and item.head_style:
+                    p_prev_t, p_end_t = draw_pts_a[-2], draw_pts_a[-1]
+                    tdx_t, tdy_t = p_end_t[0] - p_prev_t[0], p_end_t[1] - p_prev_t[1]
+                    tlen_t = math.hypot(tdx_t, tdy_t)
+                    trim_t = 0.65 * item.head_size * s
+                    if tlen_t > trim_t + 1.0:
+                        draw_pts_a[-1] = (p_end_t[0] - (tdx_t / tlen_t) * trim_t, p_end_t[1] - (tdy_t / tlen_t) * trim_t)
                 col = _hex_to_rgba(item.stroke, 255)
                 sw = max(1, int(round(item.width * s)))
                 if item.dash:
-                    for k in range(len(pts_a) - 1):
-                        if k % 2 == 0:
-                            draw.line([pts_a[k], pts_a[k + 1]], fill=col, width=sw)
+                    on_px = max(2.0, float(item.dash[0]) * s)
+                    off_px = max(1.5, float(item.dash[1]) * s)
+                    dash_on = True
+                    rem = on_px
+                    cur_seg: List[Tuple[float, float]] = [draw_pts_a[0]]
+                    for k in range(len(draw_pts_a) - 1):
+                        p0 = draw_pts_a[k]
+                        p1 = draw_pts_a[k + 1]
+                        seg_dx = p1[0] - p0[0]
+                        seg_dy = p1[1] - p0[1]
+                        seg_len = math.hypot(seg_dx, seg_dy)
+                        if seg_len < 1e-6:
+                            continue
+                        pos = 0.0
+                        while pos < seg_len - 1e-6:
+                            step = min(rem, seg_len - pos)
+                            pos += step
+                            rem -= step
+                            t_f = pos / seg_len
+                            pt_m = (p0[0] + seg_dx * t_f, p0[1] + seg_dy * t_f)
+                            if dash_on:
+                                cur_seg.append(pt_m)
+                            if rem <= 1e-6:
+                                if dash_on and len(cur_seg) >= 2:
+                                    draw.line(cur_seg, fill=col, width=sw, joint="curve")
+                                dash_on = not dash_on
+                                rem = on_px if dash_on else off_px
+                                cur_seg = [pt_m] if dash_on else []
+                    if dash_on and len(cur_seg) >= 2:
+                        draw.line(cur_seg, fill=col, width=sw, joint="curve")
                 else:
-                    draw.line(pts_a, fill=col, width=sw, joint="curve")
+                    draw.line(draw_pts_a, fill=col, width=sw, joint="curve")
                 if item.head_style:
                     if arc_geom is not None:
                         tp, hp = arc_geom["tan_prev"], arc_geom["head_pt"]
@@ -470,7 +508,7 @@ def render_png(
 
         elif isinstance(item, VDot):
             cx, cy = px(item.cx), py(item.cy)
-            r = max(2.0, item.r * s)
+            r = max(1.5, item.r * s)
             draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=_hex_to_rgba(item.fill, 255))
 
         elif isinstance(item, VText):

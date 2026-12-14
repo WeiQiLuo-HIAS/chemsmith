@@ -94,6 +94,7 @@ def render_svg_text(vdoc: VectorDoc) -> str:
     for item in vdoc.sorted_items():
         if isinstance(item, VRect):
             fill_s = escape(item.fill) if item.fill else "none"
+            op_r = f' fill-opacity="{item.fill_opacity:.3f}"' if (item.fill and float(getattr(item, "fill_opacity", 1.0)) < 0.999) else ""
             stroke_s = escape(item.stroke) if item.stroke else "none"
             sw = f"{item.stroke_width:.2f}" if item.stroke else "0"
             dash_a = f' stroke-dasharray="{item.dash[0]:.1f},{item.dash[1]:.1f}"' if item.dash else ""
@@ -102,11 +103,12 @@ def render_svg_text(vdoc: VectorDoc) -> str:
             parts.append(
                 f'<rect x="{item.x1:.2f}" y="{item.y1:.2f}" '
                 f'width="{max(0.1, item.x2 - item.x1):.2f}" height="{max(0.1, item.y2 - item.y1):.2f}" '
-                f'fill="{fill_s}" stroke="{stroke_s}" stroke-width="{sw}"{rx_a}{dash_a}{flt_a}/>'
+                f'fill="{fill_s}"{op_r} stroke="{stroke_s}" stroke-width="{sw}"{rx_a}{dash_a}{flt_a}/>'
             )
 
         elif isinstance(item, VOval):
             fill_s = escape(item.fill) if item.fill else "none"
+            op_o = ""
             if item.gradient_sphere and item.fill:
                 grad_count += 1
                 gid = f"sphere-grad-{grad_count}"
@@ -119,12 +121,14 @@ def render_svg_text(vdoc: VectorDoc) -> str:
                     f"</radialGradient>"
                 )
                 fill_s = f"url(#{gid})"
+            elif item.fill and float(getattr(item, "fill_opacity", 1.0)) < 0.999:
+                op_o = f' fill-opacity="{item.fill_opacity:.3f}"'
             stroke_s = escape(item.stroke) if item.stroke else "none"
             sw = f"{item.stroke_width:.2f}" if item.stroke else "0"
             dash_a = f' stroke-dasharray="{item.dash[0]:.1f},{item.dash[1]:.1f}"' if item.dash else ""
             parts.append(
                 f'<ellipse cx="{item.cx:.2f}" cy="{item.cy:.2f}" rx="{item.rx:.2f}" ry="{item.ry:.2f}" '
-                f'fill="{fill_s}" stroke="{stroke_s}" stroke-width="{sw}"{dash_a}/>'
+                f'fill="{fill_s}"{op_o} stroke="{stroke_s}" stroke-width="{sw}"{dash_a}/>'
             )
 
         elif isinstance(item, VLine):
@@ -137,10 +141,11 @@ def render_svg_text(vdoc: VectorDoc) -> str:
         elif isinstance(item, VPolygon):
             pts_s = " ".join(f"{px:.2f},{py:.2f}" for px, py in item.points)
             fill_s = escape(item.fill) if item.fill else "none"
+            op_p = f' fill-opacity="{item.fill_opacity:.3f}"' if (item.fill and float(getattr(item, "fill_opacity", 1.0)) < 0.999) else ""
             stroke_s = escape(item.stroke) if item.stroke else "none"
             sw = f"{item.stroke_width:.2f}" if item.stroke else "0"
             tag = "polygon" if item.closed else "polyline"
-            parts.append(f'<{tag} points="{pts_s}" fill="{fill_s}" stroke="{stroke_s}" stroke-width="{sw}" stroke-linejoin="round"/>')
+            parts.append(f'<{tag} points="{pts_s}" fill="{fill_s}"{op_p} stroke="{stroke_s}" stroke-width="{sw}" stroke-linejoin="round"/>')
 
         elif isinstance(item, VWavy):
             dx, dy = item.x2 - item.x1, item.y2 - item.y1
@@ -229,10 +234,20 @@ def render_svg_text(vdoc: VectorDoc) -> str:
                         pts_p = " ".join(f"{px:.2f},{py:.2f}" for px, py in poly)
                         parts.append(f'<polygon points="{pts_p}" fill="{escape(item.stroke)}"/>')
             elif len(item.points) >= 2:
-                pts_a = " ".join(f"{px:.2f},{py:.2f}" for px, py in item.points)
+                draw_pts = list(item.points)
+                if item.head_style:
+                    p_prev_t = draw_pts[-2]
+                    p_end_t = draw_pts[-1]
+                    tdx_t, tdy_t = p_end_t[0] - p_prev_t[0], p_end_t[1] - p_prev_t[1]
+                    tlen_t = math.hypot(tdx_t, tdy_t)
+                    trim_t = 0.65 * float(item.head_size)
+                    if tlen_t > trim_t + 0.5:
+                        draw_pts[-1] = (p_end_t[0] - (tdx_t / tlen_t) * trim_t, p_end_t[1] - (tdy_t / tlen_t) * trim_t)
+                pts_a = " ".join(f"{px:.2f},{py:.2f}" for px, py in draw_pts)
+                lcap_p = "butt" if item.head_style else "round"
                 parts.append(
                     f'<polyline points="{pts_a}" fill="none" stroke="{escape(item.stroke)}" '
-                    f'stroke-width="{item.width:.2f}" stroke-linecap="round" stroke-linejoin="round"{dash_a}/>'
+                    f'stroke-width="{item.width:.2f}" stroke-linecap="{lcap_p}" stroke-linejoin="round"{dash_a}/>'
                 )
                 if item.head_style:
                     p_prev = item.points[-2]

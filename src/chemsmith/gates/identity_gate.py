@@ -11,7 +11,14 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from rdkit import Chem
 from rdkit.Geometry import Point3D
 
-from ..core.ir import ChemIR, _element_z, _perm_parity, ir_to_rdkit
+from ..core.ir import (
+    ChemIR,
+    _element_z,
+    _perm_parity,
+    canonicalize_cyclic_oxocarbenium_rdkit,
+    ir_to_rdkit,
+)
+from ..scaffolds.bicyclic_and_metallocene import NorbornanePlugin
 from ..scaffolds.furanose_haworth import FuranoseHaworthPlugin
 from ..scaffolds.pyranose_chair import PyranoseChairPlugin
 
@@ -393,6 +400,112 @@ def _find_simple_cycles(nodes: Dict[str, Any], bonds: List[Dict[str, Any]], leng
     return cycles
 
 
+def _find_norbornane_cages(
+    nodes: Dict[str, Any],
+    bonds: List[Dict[str, Any]],
+) -> List[List[str]]:
+    """Find induced 7-atom bicyclo[2.2.1] cages on the disk graph (independent of metadata)."""
+    adj: Dict[str, List[str]] = {nid: [] for nid in nodes}
+    bond_ord: Dict[Tuple[str, str], float] = {}
+    for b in bonds:
+        bk = str(b.get("kind", "covalent") or "covalent").lower()
+        if bk != "covalent":
+            continue
+        u, v = b["b"], b["e"]
+        if u in adj and v in adj and v not in adj[u]:
+            adj[u].append(v)
+            adj[v].append(u)
+            ov = float(b.get("order", 1.0) or 1.0)
+            bond_ord[(u, v)] = ov
+            bond_ord[(v, u)] = ov
+
+    bh_cands = sorted(
+        nid
+        for nid, nd in nodes.items()
+        if int(nd.get("element", 0)) == 6
+        and len(adj.get(nid, ())) >= 3
+        and all(abs(bond_ord.get((nid, nb), 1.0) - 1.0) <= 1e-4 for nb in adj.get(nid, ()))
+    )
+
+    seen: Set[frozenset[str]] = set()
+    cages: List[List[str]] = []
+    for i in range(len(bh_cands)):
+        bh_a = bh_cands[i]
+        na = set(adj[bh_a])
+        for j in range(i + 1, len(bh_cands)):
+            bh_b = bh_cands[j]
+            if bh_b in na:
+                continue
+            nb = set(adj[bh_b])
+            c7_cands = sorted(c for c in (na & nb) if int(nodes[c].get("element", 0)) in (6, 7, 8))
+            if not c7_cands:
+                continue
+            two_bridges: List[Tuple[str, str]] = []
+            for u in sorted(na):
+                if u == bh_b or int(nodes[u].get("element", 0)) not in (6, 7, 8, 16):
+                    continue
+                for v in sorted(adj[u]):
+                    if v in nb and v != bh_a and v != u and int(nodes[v].get("element", 0)) in (6, 7, 8, 16):
+                        two_bridges.append((u, v))
+            if len(two_bridges) < 2:
+                continue
+            for c7 in c7_cands:
+                for bi in range(len(two_bridges)):
+                    u1, v1 = two_bridges[bi]
+                    if c7 in (u1, v1):
+                        continue
+                    for bj in range(bi + 1, len(two_bridges)):
+                        u2, v2 = two_bridges[bj]
+                        if c7 in (u2, v2) or ({u1, v1} & {u2, v2}):
+                            continue
+                        core = {bh_a, bh_b, c7, u1, v1, u2, v2}
+                        if len(core) != 7:
+                            continue
+                        fkey = frozenset(core)
+                        if fkey in seen:
+                            continue
+                        ind_bonds = sum(
+                            1
+                            for b in bonds
+                            if str(b.get("kind", "covalent") or "covalent").lower() == "covalent"
+                            and b["b"] in core
+                            and b["e"] in core
+                        )
+                        if ind_bonds != 8:
+                            continue
+                        # Reject fused/larger polycyclic cages via external bridge check
+                        ext_bridge = False
+                        vis_ext: Set[str] = set()
+                        for cid in core:
+                            for nb_c in adj[cid]:
+                                if nb_c in core or nb_c in vis_ext:
+                                    continue
+                                comp: Set[str] = set()
+                                touched: Set[str] = {cid}
+                                q = [nb_c]
+                                while q:
+                                    cur = q.pop()
+                                    if cur in comp:
+                                        continue
+                                    comp.add(cur)
+                                    for nxt in adj[cur]:
+                                        if nxt in core:
+                                            touched.add(nxt)
+                                        elif nxt not in comp:
+                                            q.append(nxt)
+                                vis_ext |= comp
+                                if len(touched) >= 2:
+                                    ext_bridge = True
+                                    break
+                            if ext_bridge:
+                                break
+                        if ext_bridge:
+                            continue
+                        seen.add(fkey)
+                        cages.append([bh_a, bh_b, c7, u1, v1, u2, v2])
+    return cages
+
+
 def _chiral_tag_from_star(
     star: Dict[str, Any],
     bond_nbr_ids: List[str],
@@ -546,9 +659,10 @@ def _verify_subgraph(
             "errors": errors,
         }
 
-    # 1. Detect scaffold rings on disk graph and obtain exact 3D stars
+    # 1. Detect scaffold rings/cages on disk graph and obtain exact 3D stars
     pyr_plugin = PyranoseChairPlugin()
     fur_plugin = FuranoseHaworthPlugin()
+    norb_plugin = NorbornanePlugin()
     stars: Dict[str, Dict[str, Any]] = {}
 
     for cyc6 in _find_simple_cycles(nodes, bonds, 6):
@@ -562,6 +676,18 @@ def _verify_subgraph(
         s = fur_plugin.lift_3d(nodes, bonds, cyc5)
         if s:
             stars.update(s)
+
+    has_defined_tetra = any(
+        st.kind == "tetrahedral" and st.value in ("R", "S")
+        for st in (expected_ir.stereo or ())
+    )
+    if has_defined_tetra:
+        for norb_cage in _find_norbornane_cages(nodes, bonds):
+            if any(c in stars for c in norb_cage):
+                continue
+            s = norb_plugin.lift_3d(nodes, bonds, norb_cage)
+            if s:
+                stars.update(s)
 
     wavy_nodes: Set[str] = set()
     popped_star_wavy: Set[str] = set()
@@ -692,6 +818,8 @@ def _verify_subgraph(
 
     mol_no_h = Chem.RemoveHs(mol_final)
     Chem.SanitizeMol(mol_no_h)
+    # Invariant A: recognize [C+]-O <-> C=[O+] resonance equivalence cleanly on cyclic oxocarbeniums
+    mol_no_h = canonicalize_cyclic_oxocarbenium_rdkit(mol_no_h)
     Chem.AssignStereochemistry(mol_no_h, cleanIt=True, force=True)
 
     actual_ik = Chem.MolToInchiKey(mol_no_h)
@@ -699,6 +827,19 @@ def _verify_subgraph(
     expected_ik = expected_ir.identity.get("inchikey", "")
     expected_smi = expected_ir.identity.get("smiles", "")
     ok = (actual_ik == expected_ik) and bool(expected_ik)
+
+    # Also check canonicalized cyclic oxocarbenium equivalence against expected_ir if it was constructed
+    # manually in the [C+]-O resonance form without passing through ir_from_smiles().
+    if (not ok) and expected_ik:
+        try:
+            exp_mol_res, _ = ir_to_rdkit(expected_ir)
+            exp_mol_res = canonicalize_cyclic_oxocarbenium_rdkit(exp_mol_res)
+            Chem.AssignStereochemistry(exp_mol_res, cleanIt=True, force=True)
+            exp_res_ik = Chem.MolToInchiKey(exp_mol_res)
+            if exp_res_ik and actual_ik == exp_res_ik:
+                ok = True
+        except Exception:
+            pass
 
     # 2D drawings of acyclic C=N / C=C double bonds always have a concrete geometric bend, so RDKit's
     # DetectBondStereoChemistry assigns STEREOE/STEREOZ even when input SMILES had NO '/' or '\' on that bond.

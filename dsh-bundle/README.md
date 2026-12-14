@@ -39,12 +39,13 @@ dsh plugin add "github:WeiQiLuo-HIAS/chemsmith#path:dsh-bundle"
 
 > 请帮我安装 ChemSmith 化学作图插件（`https://github.com/WeiQiLuo-HIAS/chemsmith`）：请按仓库里的 `AI_SETUP.md` 和 `SKILL.md` 优先运行根目录一键脚本 `install.ps1`（Mac/Linux 运行 `install.sh`）复用 DSH 自带 Python 完成安装、部署技能文档并跑通 `chemsmith mcp --selftest`，自检通过后带我画第一张图。
 
-挂载成功后，模型侧即可直接调用：
-- `mcp__chemsmith__chem_draw`（绘制 `.cdxml` / `.svg` / `.png` 并自动过化学结构与几何碰撞质检，支持 `standard_acs` / `rsc` / `angew` / `thesis_clean` / `thesis_minimal` / `presentation` 预设）
+挂载成功后，模型侧即可直接调用 7 大 MCP 工具（配套防绕过作图规范见 [`rules/chemsmith-anti-bypass.md`](rules/chemsmith-anti-bypass.md)）：
+- `mcp__chemsmith__chem_draw`（绘制 `.cdxml` / `.cdx` / `.svg` / `.png` 并自动过化学结构与几何碰撞质检，支持固定宽隐形白框、`PoseSeed` 反应链锁姿、`standard_acs` / `rsc` / `angew` / `thesis_clean` / `thesis_minimal` / `presentation` / `custom` 预设）
+- `mcp__chemsmith__draw_workbench`（执行 Agent-Native ChemDraw 活画板操作 `stamp`/`clone`/`markush`/`attach`/`flip_h`/`step`/`parallel_2`/`bracket`/`divider`/`align`/`distribute`，支持 `paper` / `thesis_a4` / `slide_16_9` 预设与固定宽隐形白框导出 `.cdxml`/`.cdx`/`.png`/`.svg`）
 - `mcp__chemsmith__chem_verify`（校验结构或已有 `.cdxml`）
 - `mcp__chemsmith__chem_read`（从 `.cdxml` 反读结构、SMILES 与化学式）
-- `mcp__chemsmith__chem_catalog`（查看支持的期刊样式、29 套糖环模板、74 个标准缩写、排版场景与 5 大设计剧本含 `lab_notebook`）
-- `mcp__chemsmith__chem_stoich`（纯本地 RDKit 化学计量与产率计算：自动核算分子式、MW、当量、`mol%`、投料质量/体积、理论产量与实际收率）
+- `mcp__chemsmith__chem_catalog`（查看支持的期刊样式、37 套注册环模板、74 个标准缩写、16 种排版场景、`starters` 快捷卡与 5 大设计剧本含 `lab_notebook`）
+- `mcp__chemsmith__chem_stoich`（纯本地 RDKit 化学计量与产率计算：自动核算分子式、MW、`exact_mass`、4 位小数 `hrms` 加合离子、当量、`mol%`、投料质量/体积、理论产量与实际收率）
 - `mcp__chemsmith__normalize_cdxml`（一键规范化清洗外部桌面 ChemDraw `.cdx`/`.cdxml` 文件：去装饰外框保留小内框、统一纯黑文字与 Arial 字体、按目标键长等比缩放、紧致裁边并导出 `.cdxml`/`.cdx`/`.svg`/`.png`）
 
 ## 与 `dsh-exoskeleton`（DSH 外骨骼工作台 / `workbench-v2`）与 `ShellMind` 生态联动

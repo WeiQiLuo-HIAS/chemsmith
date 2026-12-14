@@ -1,0 +1,677 @@
+"""Universal chemistry rich-text parser, measurement, and academic color palette for ChemSmith Workbench."""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+from ..core.label_truth import (
+    estimate_char_width,
+    right_aligned_left_ink_buffer,
+    split_formula_segments,
+)
+from ..core.rich_text import _UNICODE_GREEK_TO_SYMBOL, symbol_ascii_to_unicode
+
+# Built-in low-saturation academic semantic color palette (Zhang-group / JACS Morandi tones)
+PALETTE: Dict[str, str] = {
+    "white": "#FFFFFF",
+    "bg": "#FFFFFF",
+    "black": "#000000",
+    "fg": "#000000",
+    "ochre": "#B96A00",
+    "amber": "#B96A00",
+    "blue": "#17497B",
+    "slate": "#17497B",
+    "red": "#B83227",
+    "crimson": "#B83227",
+    "green": "#1E6B45",
+    "forest": "#1E6B45",
+    "purple": "#5B3E8C",
+    "violet": "#5B3E8C",
+    "gray": "#808080",
+    "grey": "#808080",
+    "dim": "#808080",
+    # Soft highlight tints
+    "hl_amber": "#FDE68A",
+    "hl_yellow": "#FDE68A",
+    "hl_blue": "#BAE6FD",
+    "hl_sky": "#BAE6FD",
+    "hl_rose": "#FECDD3",
+    "hl_red": "#FECDD3",
+    "hl_mint": "#BBF7D0",
+    "hl_green": "#BBF7D0",
+    "hl_lavender": "#DDD6FE",
+    "hl_purple": "#DDD6FE",
+    "hl_peach": "#FED7AA",
+    "hl_orange": "#FED7AA",
+}
+
+SOFT_HIGHLIGHT_MAP: Dict[str, str] = {
+    "amber": "#FDE68A",
+    "ochre": "#FDE68A",
+    "yellow": "#FDE68A",
+    "blue": "#BAE6FD",
+    "slate": "#BAE6FD",
+    "sky": "#BAE6FD",
+    "red": "#FECDD3",
+    "crimson": "#FECDD3",
+    "rose": "#FECDD3",
+    "green": "#BBF7D0",
+    "forest": "#BBF7D0",
+    "mint": "#BBF7D0",
+    "purple": "#DDD6FE",
+    "violet": "#DDD6FE",
+    "lavender": "#DDD6FE",
+    "peach": "#FED7AA",
+    "orange": "#FED7AA",
+}
+
+_HEX_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_ITALIC_SUB_VARS = frozenset({"f", "n", "m", "x", "k"})
+
+
+def normalize_hex_color(color_spec: Any, default: str = "#000000") -> str:
+    """Resolve a palette name or '#RGB'/'#RRGGBB' hex string into uppercase '#RRGGBB'."""
+    if color_spec is None:
+        return default
+    s = str(color_spec).strip()
+    if not s:
+        return default
+    low = s.lower()
+    if low in PALETTE:
+        return PALETTE[low]
+    m = _HEX_RE.match(s)
+    if m:
+        body = m.group(1)
+        if len(body) == 3:
+            body = "".join(ch * 2 for ch in body)
+        return f"#{body.upper()}"
+    return default
+
+
+def resolve_highlight_hex(color_spec: Any, default: str = "#FDE68A") -> str:
+    """Resolve a soft highlight color name or hex into uppercase '#RRGGBB'."""
+    if color_spec is None:
+        return default
+    s = str(color_spec).strip()
+    if not s:
+        return default
+    low = s.lower()
+    if low in SOFT_HIGHLIGHT_MAP:
+        return SOFT_HIGHLIGHT_MAP[low]
+    if low in PALETTE:
+        return PALETTE[low]
+    return normalize_hex_color(s, default=default)
+
+
+def hex_to_rgb01(hex_color: str) -> Tuple[float, float, float]:
+    hx = normalize_hex_color(hex_color).lstrip("#")
+    return (
+        int(hx[0:2], 16) / 255.0,
+        int(hx[2:4], 16) / 255.0,
+        int(hx[4:6], 16) / 255.0,
+    )
+
+
+class ColorTable:
+    """Dynamic CDXML <colortable> registry (index 2 = #FFFFFF bg, index 3 = #000000 fg, 4+ custom)."""
+
+    def __init__(self) -> None:
+        self._hex_list: List[str] = ["#FFFFFF", "#000000"]
+        self._hex_to_idx: Dict[str, int] = {"#FFFFFF": 2, "#000000": 3}
+
+    def register(self, color_spec: Union[str, int, None]) -> int:
+        if isinstance(color_spec, int):
+            return color_spec
+        hx = normalize_hex_color(color_spec, default="#000000")
+        idx = self._hex_to_idx.get(hx)
+        if idx is not None:
+            return idx
+        idx = 2 + len(self._hex_list)
+        self._hex_list.append(hx)
+        self._hex_to_idx[hx] = idx
+        return idx
+
+    def hex_for_index(self, idx: int) -> str:
+        pos = int(idx) - 2
+        if 0 <= pos < len(self._hex_list):
+            return self._hex_list[pos]
+        return "#000000"
+
+    def to_xml_element(self) -> ET.Element:
+        ct = ET.Element("colortable")
+        for hx in self._hex_list:
+            r, g, b = hex_to_rgb01(hx)
+            ET.SubElement(ct, "color", {"r": f"{r:.4f}", "g": f"{g:.4f}", "b": f"{b:.4f}"})
+        return ct
+
+
+@dataclass(frozen=True)
+class RichSpan:
+    """Single formatted text run in ChemSmith Workbench."""
+
+    text: str
+    color: str = "#000000"
+    bold: bool = False
+    italic: bool = False
+    script: str = "normal"  # "normal" | "sub" | "super"
+    is_symbol: bool = False
+    size: Optional[float] = None
+
+    @property
+    def face(self) -> int:
+        fc = (1 if self.bold else 0) | (2 if self.italic else 0)
+        if self.script == "sub":
+            fc |= 32
+        elif self.script == "super":
+            fc |= 64
+        return fc
+
+    def with_color(self, color: str) -> "RichSpan":
+        return RichSpan(
+            text=self.text,
+            color=normalize_hex_color(color),
+            bold=self.bold,
+            italic=self.italic,
+            script=self.script,
+            is_symbol=self.is_symbol,
+            size=self.size,
+        )
+
+
+def _find_matching_brace(s: str, open_idx: int) -> int:
+    depth = 0
+    for i in range(open_idx, len(s)):
+        if s[i] == "{":
+            depth += 1
+        elif s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _is_color_tag(tag: str) -> bool:
+    t = tag.strip()
+    if not t:
+        return False
+    return (t.lower() in PALETTE) or bool(_HEX_RE.match(t))
+
+
+def _emit_greek_and_dots(
+    text: str,
+    *,
+    color: str,
+    bold: bool,
+    italic: bool,
+    script: str,
+    size: Optional[float],
+    out: List[RichSpan],
+) -> None:
+    """Split Unicode Greek into Symbol-font runs and bolden radical dots '•' for crisp legibility."""
+    if not text:
+        return
+    buf: List[str] = []
+    cur_mode: Optional[str] = None  # "plain" | "sym" | "dot"
+
+    def flush() -> None:
+        if not buf or cur_mode is None:
+            return
+        chunk = "".join(buf)
+        buf.clear()
+        if cur_mode == "sym":
+            out.append(
+                RichSpan(
+                    text=chunk,
+                    color=color,
+                    bold=bold,
+                    italic=italic,
+                    script=script,
+                    is_symbol=True,
+                    size=size,
+                )
+            )
+        elif cur_mode == "dot":
+            out.append(
+                RichSpan(
+                    text=chunk,
+                    color=color,
+                    bold=True,
+                    italic=False,
+                    script=script,
+                    is_symbol=False,
+                    size=size,
+                )
+            )
+        else:
+            out.append(
+                RichSpan(
+                    text=chunk,
+                    color=color,
+                    bold=bold,
+                    italic=italic,
+                    script=script,
+                    is_symbol=False,
+                    size=size,
+                )
+            )
+
+    for ch in text:
+        mapped = _UNICODE_GREEK_TO_SYMBOL.get(ch)
+        if mapped is not None:
+            mode = "sym"
+            ch_out = mapped
+        elif ch == "\u2022":
+            mode = "dot"
+            ch_out = ch
+        else:
+            mode = "plain"
+            ch_out = ch
+        if cur_mode is not None and mode != cur_mode:
+            flush()
+        cur_mode = mode
+        buf.append(ch_out)
+    flush()
+
+
+def _emit_plain_chunk(
+    chunk: str,
+    *,
+    color: str,
+    bold: bool,
+    italic: bool,
+    script: str,
+    size: Optional[float],
+    auto_chem: bool,
+    out: List[RichSpan],
+) -> None:
+    if not chunk:
+        return
+    if script != "normal":
+        _emit_greek_and_dots(chunk, color=color, bold=bold, italic=italic, script=script, size=size, out=out)
+        return
+
+    if auto_chem:
+        for f_chunk, f_scr in split_formula_segments(chunk):
+            var_it = (f_scr == "sub") and (f_chunk.strip() in _ITALIC_SUB_VARS)
+            if f_scr == "super" and f_chunk in ("-", "\u2212"):
+                f_chunk = "\u2013"
+            _emit_greek_and_dots(
+                f_chunk,
+                color=color,
+                bold=bold,
+                italic=italic or var_it,
+                script=f_scr,
+                size=size,
+                out=out,
+            )
+    else:
+        _emit_greek_and_dots(chunk, color=color, bold=bold, italic=italic, script="normal", size=size, out=out)
+
+
+def _merge_spans(spans: Sequence[RichSpan]) -> List[RichSpan]:
+    merged: List[RichSpan] = []
+    for sp in spans:
+        if not sp.text:
+            continue
+        if (
+            merged
+            and merged[-1].color == sp.color
+            and merged[-1].bold == sp.bold
+            and merged[-1].italic == sp.italic
+            and merged[-1].script == sp.script
+            and merged[-1].is_symbol == sp.is_symbol
+            and merged[-1].size == sp.size
+        ):
+            merged[-1] = RichSpan(
+                text=merged[-1].text + sp.text,
+                color=sp.color,
+                bold=sp.bold,
+                italic=sp.italic,
+                script=sp.script,
+                is_symbol=sp.is_symbol,
+                size=sp.size,
+            )
+        else:
+            merged.append(sp)
+    return merged
+
+
+def parse_workbench_text(
+    text: str,
+    *,
+    default_color: str = "black",
+    default_bold: bool = False,
+    default_italic: bool = False,
+    default_size: Optional[float] = None,
+    auto_chem: bool = False,
+) -> List[RichSpan]:
+    """Parse universal Workbench chemistry rich-text markup into RichSpan runs.
+
+    Supported markup:
+      - Color spans: ``{ochre:R•}``, ``{blue:+ Nu–H}``, ``{#17497B:ORPC}``, ``{color:blue|text}``
+      - Bold / Italic: ``**Path A:**``, ``*or*``, ``*fac*-Ir(ppy)_3``, ``*(Z)*-selective``, ``(OPG)_*n*``
+      - Subscripts: ``H_2O``, ``CF_3``, ``CH_2Cl_2``, ``Na_2HPO_4``, ``R_fSO_2Na``, ``(OPG)_n``, ``_(n)``, ``_*n*``, ``_{...}``
+      - Superscripts: ``R^1``, ``e^-``, ``H^+``, ``Pt(+)``, ``C(-)``, ``^{2+}``
+      - Auto-formula mode (``auto_chem=True``): ``CF3``, ``CCl3``, ``(OPG)n``, ``Rf``, ``R^1``
+      - Multi-line via ``\\n``
+    """
+    raw = str(text or "")
+    if not raw:
+        return []
+
+    base_col = normalize_hex_color(default_color, default="#000000")
+    out: List[RichSpan] = []
+
+    def walk(s: str, col: str, bold: bool, italic: bool, script: str) -> None:
+        i = 0
+        n = len(s)
+        plain: List[str] = []
+
+        def flush_plain() -> None:
+            if plain:
+                _emit_plain_chunk(
+                    "".join(plain),
+                    color=col,
+                    bold=bold,
+                    italic=italic,
+                    script=script,
+                    size=default_size,
+                    auto_chem=auto_chem,
+                    out=out,
+                )
+                plain.clear()
+
+        while i < n:
+            ch = s[i]
+
+            # 1. Explicit newline boundary
+            if ch == "\n":
+                flush_plain()
+                out.append(RichSpan(text="\n", color=col, bold=bold, italic=italic, script="normal", size=default_size))
+                i += 1
+                continue
+
+            # 2. Inline color span: {ochre:...} / {#17497B:...} / {color:blue|...}
+            if ch == "{":
+                end = _find_matching_brace(s, i)
+                if end != -1:
+                    inner = s[i + 1 : end]
+                    if inner.startswith("color:") and "|" in inner:
+                        cname, body = inner[6:].split("|", 1)
+                        flush_plain()
+                        walk(body, normalize_hex_color(cname.strip(), default=col), bold, italic, script)
+                        i = end + 1
+                        continue
+                    if ":" in inner:
+                        tag, body = inner.split(":", 1)
+                        if _is_color_tag(tag):
+                            flush_plain()
+                            walk(body, normalize_hex_color(tag.strip(), default=col), bold, italic, script)
+                            i = end + 1
+                            continue
+
+            # 3. Bold **...**
+            if s.startswith("**", i):
+                end = s.find("**", i + 2)
+                if end != -1 and end > i + 2:
+                    flush_plain()
+                    walk(s[i + 2 : end], col, True, italic, script)
+                    i = end + 2
+                    continue
+
+            # 4. Italic *...* (allowed after start, punctuation, space, '-', '(', '_', etc.)
+            if ch == "*" and (i == 0 or not s[i - 1].isalnum()):
+                end = s.find("*", i + 1)
+                if end != -1 and end > i + 1 and s[i + 1] != " " and s[end - 1] != " ":
+                    flush_plain()
+                    walk(s[i + 1 : end], col, bold, True, script)
+                    i = end + 1
+                    continue
+
+            # 5. Subscript _...
+            if ch == "_" and i + 1 < n:
+                nxt = s[i + 1]
+                # 5a. _{...}
+                if nxt == "{":
+                    end = _find_matching_brace(s, i + 1)
+                    if end != -1:
+                        flush_plain()
+                        walk(s[i + 2 : end], col, bold, italic, "sub")
+                        i = end + 1
+                        continue
+                # 5b. _*x* -> italic subscript
+                if nxt == "*":
+                    end = s.find("*", i + 2)
+                    if end != -1 and end > i + 2:
+                        flush_plain()
+                        walk(s[i + 2 : end], col, bold, True, "sub")
+                        i = end + 1
+                        continue
+                # 5c. _(n) -> italic variable subscript (or braced parenthetical var)
+                if nxt == "(":
+                    end = s.find(")", i + 2)
+                    if end != -1 and 1 <= (end - (i + 2)) <= 4:
+                        sub_body = s[i + 2 : end]
+                        flush_plain()
+                        is_var = sub_body.isalpha()
+                        walk(sub_body, col, bold, italic or is_var, "sub")
+                        i = end + 1
+                        continue
+                # 5d. _<digits> -> upright numeric subscript
+                if nxt.isdigit():
+                    j = i + 1
+                    while j < n and s[j].isdigit():
+                        j += 1
+                    flush_plain()
+                    _emit_greek_and_dots(s[i + 1 : j], color=col, bold=bold, italic=italic, script="sub", size=default_size, out=out)
+                    i = j
+                    continue
+                # 5e. _f / _n / _m / _x / _k (single variable not followed by lowercase letter)
+                if nxt in _ITALIC_SUB_VARS and (i + 2 >= n or not s[i + 2].islower()):
+                    flush_plain()
+                    _emit_greek_and_dots(nxt, color=col, bold=bold, italic=True, script="sub", size=default_size, out=out)
+                    i += 2
+                    continue
+
+            # 6. Superscript ^...
+            if ch == "^" and i + 1 < n:
+                nxt = s[i + 1]
+                # 6a. ^{...}
+                if nxt == "{":
+                    end = _find_matching_brace(s, i + 1)
+                    if end != -1:
+                        body_sup = s[i + 2 : end]
+                        if body_sup in ("-", "\u2212"):
+                            body_sup = "\u2013"
+                        elif len(body_sup) >= 2 and body_sup[:-1].isdigit() and body_sup[-1] in ("-", "\u2212"):
+                            body_sup = body_sup[:-1] + "\u2013"
+                        flush_plain()
+                        walk(body_sup, col, bold, italic, "super")
+                        i = end + 1
+                        continue
+                # 6a2. ^(+)/^(-)/^(–) explicit parenthesized superscript
+                if nxt == "(":
+                    end = s.find(")", i + 2)
+                    if end != -1 and 1 <= (end - (i + 2)) <= 4:
+                        body_p = s[i + 1 : end + 1].replace("-", "\u2013").replace("\u2212", "\u2013")
+                        flush_plain()
+                        walk(body_p, col, bold, italic, "super")
+                        i = end + 1
+                        continue
+                # 6b. ^<digits>[+-–] or ^<digits>
+                if nxt.isdigit():
+                    j = i + 1
+                    while j < n and s[j].isdigit():
+                        j += 1
+                    if j < n and s[j] in ("+", "-", "\u2212", "\u2013"):
+                        sup_txt = s[i + 1 : j] + ("\u2013" if s[j] in ("-", "\u2212") else s[j])
+                        j += 1
+                    else:
+                        sup_txt = s[i + 1 : j]
+                    flush_plain()
+                    _emit_greek_and_dots(sup_txt, color=col, bold=bold, italic=italic, script="super", size=default_size, out=out)
+                    i = j
+                    continue
+                # 6c. ^+ / ^- / ^– / ^‡ / ^† / ^* / ^<single_letter>
+                if nxt in ("+", "-", "\u2212", "\u2013", "\u2021", "\u2020", "*") or nxt.isalpha():
+                    sup_ch = "\u2013" if nxt in ("-", "\u2212") else nxt
+                    flush_plain()
+                    _emit_greek_and_dots(sup_ch, color=col, bold=bold, italic=italic, script="super", size=default_size, out=out)
+                    i += 2
+                    continue
+
+            plain.append(ch)
+            i += 1
+
+        flush_plain()
+
+    walk(raw, base_col, default_bold, default_italic, "normal")
+    return _merge_spans(out)
+
+
+def split_rich_lines(spans: Sequence[RichSpan]) -> List[List[RichSpan]]:
+    """Split a flat RichSpan list into per-line RichSpan lists on '\\n'."""
+    lines: List[List[RichSpan]] = [[]]
+    for sp in spans:
+        parts = sp.text.split("\n")
+        for idx, part in enumerate(parts):
+            if idx > 0:
+                lines.append([])
+            if part:
+                lines[-1].append(
+                    RichSpan(
+                        text=part,
+                        color=sp.color,
+                        bold=sp.bold,
+                        italic=sp.italic,
+                        script=sp.script,
+                        is_symbol=sp.is_symbol,
+                        size=sp.size,
+                    )
+                )
+    return lines
+
+
+def measure_rich_lines(
+    lines: Sequence[Sequence[RichSpan]],
+    default_size: float = 11.5,
+    line_height_ratio: float = 1.28,
+) -> Tuple[float, float, List[float]]:
+    """Measure (max_width_pt, total_height_pt, per_line_widths) matching Arial / VectorDoc metrics."""
+    if not lines:
+        return (0.0, 0.0, [])
+    line_ws: List[float] = []
+    max_sz = float(default_size)
+    for ln in lines:
+        w = 0.0
+        for sp in ln:
+            sz = float(sp.size if sp.size is not None else default_size)
+            max_sz = max(max_sz, sz)
+            eff_sz = sz * (0.72 if sp.script in ("sub", "super") else 1.0)
+            bold_mul = 1.06 if sp.bold else 1.0
+            txt_m = symbol_ascii_to_unicode(sp.text) if sp.is_symbol else sp.text
+            for ch in txt_m:
+                w += estimate_char_width(ch, eff_sz) * bold_mul
+        line_ws.append(w)
+    max_w = max(line_ws, default=0.0)
+    n_lines = max(1, len(lines))
+    total_h = 0.86 * max_sz + (n_lines - 1) * line_height_ratio * max_sz
+    return (max_w, total_h, line_ws)
+
+
+def measure_rich_spans(
+    spans: Sequence[RichSpan],
+    default_size: float = 11.5,
+    line_height_ratio: float = 1.28,
+) -> Tuple[float, float]:
+    """Return (width_pt, height_pt) for a RichSpan sequence (multi-line aware)."""
+    lines = split_rich_lines(spans)
+    w, h, _ = measure_rich_lines(lines, default_size=default_size, line_height_ratio=line_height_ratio)
+    return (w, h)
+
+
+def measure_rich_bbox(
+    spans: Sequence[RichSpan],
+    x: float,
+    y: float,
+    *,
+    just: str = "Center",
+    default_size: float = 11.5,
+    line_height_ratio: float = 1.28,
+) -> Tuple[float, float, float, float]:
+    """Compute tight visual ink bbox (x0, y0, x1, y1) for a <t> element anchored at baseline (x, y)."""
+    lines = split_rich_lines(spans)
+    w, _, line_ws = measure_rich_lines(lines, default_size=default_size, line_height_ratio=line_height_ratio)
+    max_sz = max((float(sp.size) for ln in lines for sp in ln if sp.size is not None), default=float(default_size))
+    al = str(just or "Center").strip().lower()
+    if al == "right":
+        right_ext = max(
+            (
+                w_ln + right_aligned_left_ink_buffer(ln, max_sz)
+                for w_ln, ln in zip(line_ws, lines)
+            ),
+            default=w,
+        )
+        x0, x1 = x - max(w, right_ext), x
+    elif al == "center":
+        x0, x1 = x - 0.5 * w, x + 0.5 * w
+    else:
+        x0, x1 = x, x + w
+
+    first_ln = lines[0] if lines else ()
+    last_ln = lines[-1] if lines else ()
+    has_asc = any(sp.script == "super" or any(c in "()[]{}" for c in sp.text) for sp in first_ln)
+    has_desc = any(sp.script == "sub" or any(c in "()[]{}gjpqy," for c in sp.text) for sp in last_ln)
+    y0 = y - (0.80 if has_asc else 0.74) * max_sz
+    last_base = y + max(0, len(lines) - 1) * line_height_ratio * max_sz
+    y1 = last_base + (0.24 if has_desc else 0.08) * max_sz
+    return (x0, y0, x1, y1)
+
+
+def spans_to_s_elements(
+    parent_t: ET.Element,
+    spans: Sequence[RichSpan],
+    color_table: ColorTable,
+    *,
+    default_size: float = 11.5,
+    label_font_id: int = 3,
+    symbol_font_id: int = 7,
+) -> None:
+    """Append CDXML <s> child elements to a <t> element from RichSpan runs."""
+    for sp in spans:
+        if not sp.text:
+            continue
+        sz = float(sp.size if sp.size is not None else default_size)
+        cidx = color_table.register(sp.color)
+        attrs: Dict[str, str] = {
+            "font": str(symbol_font_id if sp.is_symbol else label_font_id),
+            "size": f"{sz:.1f}",
+            "color": str(cidx),
+        }
+        fc = sp.face
+        if fc:
+            attrs["face"] = str(fc)
+        else:
+            attrs["face"] = "0"
+        s_el = ET.SubElement(parent_t, "s", attrs)
+        s_el.text = sp.text
+
+
+__all__ = [
+    "PALETTE",
+    "SOFT_HIGHLIGHT_MAP",
+    "ColorTable",
+    "RichSpan",
+    "normalize_hex_color",
+    "resolve_highlight_hex",
+    "hex_to_rgb01",
+    "parse_workbench_text",
+    "split_rich_lines",
+    "measure_rich_lines",
+    "measure_rich_spans",
+    "measure_rich_bbox",
+    "spans_to_s_elements",
+]

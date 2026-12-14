@@ -9,13 +9,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..canvas.vector_doc import _compute_double_side_hint, _heteroatom_h_on_left
-from ..core.rich_text import estimate_spans_bbox, flip_left_chem_label
+from ..core.label_truth import resolve_chem_label, split_formula_segments
+from ..core.rich_text import estimate_spans_bbox
 from ..scaffolds.pyranose_chair import chair_exo_lobes
 from ..scaffolds.templates import (
     CHAIR_1C4_REL,
+    CHAIR_1C4_YFLIP_REL,
     CHAIR_4C1_REL,
+    CHAIR_4C1_YFLIP_REL,
     HALF_CHAIR_4H5_REL,
+    HALF_CHAIR_4H5_YFLIP_REL,
     HALF_CHAIR_5H4_REL,
+    HALF_CHAIR_5H4_YFLIP_REL,
     OXO_HALF_CHAIR_3H4_REL,
     OXO_HALF_CHAIR_4H3_REL,
     PYRANOSE_OXO_3H4_SIDEON_REL,
@@ -23,7 +28,9 @@ from ..scaffolds.templates import (
     PYRANOSE_OXO_4H3_SIDEON_REL,
     PYRANOSE_OXO_B25_BOAT_REL,
     PYRANOSE_OXO_CHAIR_1C4_REL,
+    PYRANOSE_OXO_CHAIR_1C4_YFLIP_REL,
     PYRANOSE_OXO_CHAIR_4C1_REL,
+    PYRANOSE_OXO_CHAIR_4C1_YFLIP_REL,
 )
 from .identity_gate import _collect_fragments, _find_simple_cycles, _parse_xy
 
@@ -37,10 +44,10 @@ _UNAMBIGUOUS_RIGHT_FACING_LABELS: Set[str] = {
     "SiMe3", "SiEt3", "SiPh3", "SnBu3", "B(OH)2", "BF3K",
     "OH", "OMe", "OEt", "OPr", "OiPr", "OtBu", "OBn", "OAc", "OBz", "OPiv", "OLev",
     "OTf", "OTs", "OMs", "ONs", "OTMS", "OTES", "OTBS", "OTBDPS", "OTIPS",
-    "OPMB", "OMOM", "OAllyl", "OAll", "OABz", "OPh", "OCF3", "OCCl3",
-    "SH", "SMe", "SEt", "SPh", "STol", "SBn", "SCF3", "SF5", "SO2Ph", "SO2Me", "SO2Tol",
+    "OPMB", "OMOM", "OAllyl", "OAll", "OABz", "OPh", "OCF3", "OCCl3", "OPG", "OPg", "OR", "OR'",
+    "SH", "SMe", "SEt", "SPh", "STol", "SBn", "SCF3", "SF5", "SO2Ph", "SO2Me", "SO2Tol", "SO2R", "SR",
     "NH2", "NMe2", "NEt2", "NHAc", "NHBoc", "NHCbz", "NHFmoc", "NHTs", "NHNs", "NHMs",
-    "NHTroc", "NHBz", "NHTFA", "NPhth", "CH3",
+    "NHTroc", "NHBz", "NHTFA", "NPhth", "NHPG", "CO2R", "CH3",
 }
 
 
@@ -134,10 +141,11 @@ def _fit_chair_canonical(
     bonds: List[Dict[str, Any]],
     cyc: List[str],
     adj: Dict[str, Set[str]],
-) -> Optional[Tuple[List[str], bool, bool, float, Tuple[float, float], str]]:
+) -> Optional[Tuple[List[str], bool, str, float, Tuple[float, float], str]]:
     """Fit a 6-membered chair, glycal, or oxocarbenium ring to its canonical template frame.
 
-    Returns (order, is_1c4, is_xflip, rot_rad, centroid, conf_name) where conf_name is one of:
+    Returns (order, is_1c4, view_mode, rot_rad, centroid, conf_name) where view_mode is
+    'default', 'x_flip', or 'y_flip' and conf_name is one of:
     '4C1', '1C4', '4H5', '5H4', '4H3', '3H4', '4E', 'B25', '4H3_sideon', '3H4_sideon'.
     """
     bmap: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -160,7 +168,7 @@ def _fit_chair_canonical(
             bold_pair = (u, v)
             break
 
-    is_xflip = False
+    view_mode = "default"
     is_sideon_oxo = False
     is_b25_oxo = False
 
@@ -181,8 +189,7 @@ def _fit_chair_canonical(
         pts = {nid: (nodes[nid]["x"], nodes[nid]["y"]) for nid in order}
         is_sideon_oxo = True
     else:
-        is_xflip = o5 in bold_pair
-        if is_xflip:
+        if o5 in bold_pair:
             c5 = bold_pair[1] if bold_pair[0] == o5 else bold_pair[0]
             c1 = [x for x in nbs_o if x != c5][0]
             order = [o5, c1]
@@ -194,7 +201,19 @@ def _fit_chair_canonical(
                 order.append(nxts[0])
             if (bmap.get((order[0], order[5]), {}).get("display") or "").lower() != "bold":
                 return None
-            pts = {nid: (nodes[nid]["x"], -nodes[nid]["y"]) for nid in order}
+            # Distinguish true 3D y_flip (clockwise from above, area2 > 0) vs x_flip (CCW from below, area2 < 0)
+            raw_pts = {nid: (nodes[nid]["x"], nodes[nid]["y"]) for nid in order}
+            area2_raw = sum(
+                raw_pts[order[i]][0] * raw_pts[order[(i + 1) % 6]][1]
+                - raw_pts[order[(i + 1) % 6]][0] * raw_pts[order[i]][1]
+                for i in range(6)
+            )
+            if area2_raw > 0.0:
+                view_mode = "y_flip"
+                pts = raw_pts
+            else:
+                view_mode = "x_flip"
+                pts = {nid: (nodes[nid]["x"], -nodes[nid]["y"]) for nid in order}
         else:
             order = [o5, nbs_o[0]]
             while len(order) < 6:
@@ -246,25 +265,31 @@ def _fit_chair_canonical(
         if min(err_4h3s, err_3h4s) > 0.45:
             return None
         if err_3h4s < err_4h3s:
-            return order, False, False, rot_3h4s, (cx, cy), "3H4_sideon"
-        return order, False, False, rot_4h3s, (cx, cy), "4H3_sideon"
+            return order, False, "default", rot_3h4s, (cx, cy), "3H4_sideon"
+        return order, False, "default", rot_4h3s, (cx, cy), "4H3_sideon"
 
     if is_b25_oxo:
         rot_b25, err_b25 = _fit(PYRANOSE_OXO_B25_BOAT_REL)
         if err_b25 > 0.55:
             return None
-        return order, False, False, rot_b25, (cx, cy), "B25"
+        return order, False, "default", rot_b25, (cx, cy), "B25"
 
     is_endo_g = float(bmap.get((order[1], order[2]), {}).get("order", 1.0)) >= 2.0
     is_oxo_g = (not is_endo_g) and float(bmap.get((order[0], order[1]), {}).get("order", 1.0)) >= 2.0
     if is_oxo_g:
-        oxo_cands = (
-            ("4C1", PYRANOSE_OXO_CHAIR_4C1_REL, False),
-            ("1C4", PYRANOSE_OXO_CHAIR_1C4_REL, True),
-            ("4E", PYRANOSE_OXO_4E_ENVELOPE_REL, False),
-            ("4H3", OXO_HALF_CHAIR_4H3_REL, False),
-            ("3H4", OXO_HALF_CHAIR_3H4_REL, True),
-        )
+        if view_mode == "y_flip":
+            oxo_cands = (
+                ("4C1", PYRANOSE_OXO_CHAIR_4C1_YFLIP_REL, False),
+                ("1C4", PYRANOSE_OXO_CHAIR_1C4_YFLIP_REL, True),
+            )
+        else:
+            oxo_cands = (
+                ("4C1", PYRANOSE_OXO_CHAIR_4C1_REL, False),
+                ("1C4", PYRANOSE_OXO_CHAIR_1C4_REL, True),
+                ("4E", PYRANOSE_OXO_4E_ENVELOPE_REL, False),
+                ("4H3", OXO_HALF_CHAIR_4H3_REL, False),
+                ("3H4", OXO_HALF_CHAIR_3H4_REL, True),
+            )
         best_err = 1e9
         best_rot = 0.0
         best_conf = "4C1"
@@ -276,15 +301,19 @@ def _fit_chair_canonical(
                 best_rot = c_rot
                 best_conf = cname
                 best_1c4 = c_is_1c4
-        return order, best_1c4, is_xflip, best_rot, (cx, cy), best_conf
+        return order, best_1c4, view_mode, best_rot, (cx, cy), best_conf
 
-    tpl_d = HALF_CHAIR_4H5_REL if is_endo_g else CHAIR_4C1_REL
-    tpl_l = HALF_CHAIR_5H4_REL if is_endo_g else CHAIR_1C4_REL
+    if view_mode == "y_flip":
+        tpl_d = HALF_CHAIR_4H5_YFLIP_REL if is_endo_g else CHAIR_4C1_YFLIP_REL
+        tpl_l = HALF_CHAIR_5H4_YFLIP_REL if is_endo_g else CHAIR_1C4_YFLIP_REL
+    else:
+        tpl_d = HALF_CHAIR_4H5_REL if is_endo_g else CHAIR_4C1_REL
+        tpl_l = HALF_CHAIR_5H4_REL if is_endo_g else CHAIR_1C4_REL
     rot4, err4 = _fit(tpl_d)
     rot1, err1 = _fit(tpl_l)
     is_1c4 = err1 < err4
     conf_name = ("5H4" if is_1c4 else "4H5") if is_endo_g else ("1C4" if is_1c4 else "4C1")
-    return order, is_1c4, is_xflip, (rot1 if is_1c4 else rot4), (cx, cy), conf_name
+    return order, is_1c4, view_mode, (rot1 if is_1c4 else rot4), (cx, cy), conf_name
 
 
 def _label_rect_from_t(
@@ -314,15 +343,20 @@ def _rect_from_t_elem(
 ) -> Tuple[Tuple[float, float, float, float], str]:
     s_elems = t_elem.findall(".//s")
     if s_elems:
-        spans = [
-            {
-                "text": se.text or "",
-                "size": float(se.attrib.get("size", default_size)),
-                "face": int(se.attrib.get("face", "0")),
-            }
-            for se in s_elems
-            if se.text
-        ]
+        spans: List[Dict[str, Any]] = []
+        for se in s_elems:
+            stxt = se.text or ""
+            if not stxt:
+                continue
+            ssz = float(se.attrib.get("size", default_size))
+            sfc = int(se.attrib.get("face", "0"))
+            if (sfc & 96) == 96:
+                base_fc = sfc & ~96
+                for chunk, scr in split_formula_segments(stxt):
+                    s_flag = 32 if scr == "sub" else (64 if scr == "super" else 0)
+                    spans.append({"text": chunk, "size": ssz, "face": base_fc | s_flag})
+            else:
+                spans.append({"text": stxt, "size": ssz, "face": sfc})
         txt = "".join(sp["text"] for sp in spans)
         if txt:
             return estimate_spans_bbox(spans, tx, ty, just, default_size), txt
@@ -613,7 +647,7 @@ def _validate_geometry_page(
 
         chair_rings = _find_simple_cycles(nodes, bonds, 6)
         five_rings = _find_simple_cycles(nodes, bonds, 5)
-        fitted_chairs: List[Tuple[List[str], bool, bool, float, Tuple[float, float], str]] = []
+        fitted_chairs: List[Tuple[List[str], bool, str, float, Tuple[float, float], str]] = []
         oxo_4h3_c2_exo: Set[Tuple[str, str]] = set()
         bmap_pre = {(b["b"], b["e"]): b for b in bonds} | {(b["e"], b["b"]): b for b in bonds}
         for cyc in chair_rings:
@@ -632,7 +666,7 @@ def _validate_geometry_page(
             if fit is not None:
                 sugar_like_ring_indices.add(cur_ridx)
                 fitted_chairs.append(fit)
-                order, is_1c4, is_xflip, _, _, conf_name = fit
+                order, is_1c4, view_mode, _, _, conf_name = fit
                 for j in range(6):
                     chair_ring_edges.add(tuple(sorted((order[j], order[(j + 1) % 6]))))
                 if conf_name == "B25":
@@ -641,7 +675,7 @@ def _validate_geometry_page(
                     front_exo_nodes: Tuple[str, ...] = (order[3], order[4])
                 elif conf_name in ("4H3_sideon", "3H4_sideon"):
                     front_exo_nodes = ()
-                elif is_xflip:
+                elif view_mode in ("x_flip", "y_flip"):
                     chair_bold_edges.add(tuple(sorted((order[0], order[5]))))
                     chair_o5c5_edges.add(tuple(sorted((order[2], order[3]))))
                     front_exo_nodes = (order[5],)
@@ -869,8 +903,8 @@ def _validate_geometry_page(
         chair_axial_bonds: Set[Tuple[str, str]] = set()
         upright_chair_c1s: Set[str] = {
             ord_c[1]
-            for ord_c, _, xf_c, _, _, _ in fitted_chairs
-            if (not xf_c) and (nodes[ord_c[0]]["y"] <= sum(nodes[n]["y"] for n in ord_c) / 6.0 + 0.12 * bl)
+            for ord_c, _, vm_c, _, _, _ in fitted_chairs
+            if vm_c == "default" and (nodes[ord_c[0]]["y"] <= sum(nodes[n]["y"] for n in ord_c) / 6.0 + 0.12 * bl)
         }
         all_chair_ring_atoms: Set[str] = {n for ord_c, _, _, _, _, _ in fitted_chairs for n in ord_c}
 
@@ -894,11 +928,11 @@ def _validate_geometry_page(
                         frontier.append((nxt_h, dist_h + 1))
             return False
 
-        for order, is_1c4, is_xflip, rot_to_tpl, _, conf_name in fitted_chairs:
+        for order, is_1c4, view_mode, rot_to_tpl, _, conf_name in fitted_chairs:
             is_non_chair_oxo = conf_name in ("B25", "4H3_sideon", "3H4_sideon", "4E")
             # 2b-i. Gently warn on upside-down (180-deg inverted) standard pyranose chairs where O5 sits in lower half!
-            # Exempt symmetric C1-to-C1 head-to-head partner chairs (e.g. trehalose or Glc-C#C-Glc) paired with an upright chair.
-            if not is_xflip and conf_name not in ("B25", "4H3_sideon", "3H4_sideon"):
+            # Exempt true 3D y_flip (O5-C5 is intentionally front bottom) and symmetric C1-to-C1 head-to-head partner chairs.
+            if view_mode == "default" and conf_name not in ("B25", "4H3_sideon", "3H4_sideon"):
                 y_center_ch = sum(nodes[nid]["y"] for nid in order) / 6.0
                 y_o5_ch = nodes[order[0]]["y"]
                 if y_o5_ch > y_center_ch + 0.12 * bl and not (
@@ -912,7 +946,12 @@ def _validate_geometry_page(
 
             is_endo_g = conf_name in ("4H5", "5H4")
             is_oxo_hc = conf_name in ("4H3", "3H4")
-            lobes_ref = chair_exo_lobes(conf_name, "default", glycal=is_endo_g, oxocarbenium=is_oxo_hc)
+            lobes_ref = chair_exo_lobes(
+                conf_name,
+                "y_flip" if view_mode == "y_flip" else "default",
+                glycal=is_endo_g,
+                oxocarbenium=is_oxo_hc,
+            )
             roles = ("O5", "C1", "C2", "C3", "C4", "C5")
             rset = set(order)
             for idx_r in range(1, 6):
@@ -927,7 +966,7 @@ def _validate_geometry_page(
                     vx = nodes[ex]["x"] - nodes[cid]["x"]
                     vy = nodes[ex]["y"] - nodes[cid]["y"]
                     nrm = math.hypot(vx, vy) or 1.0
-                    vy_canon = -vy if is_xflip else vy
+                    vy_canon = -vy if view_mode == "x_flip" else vy
                     # Rotate observed exocyclic vector into canonical chair frame
                     cr, sr = math.cos(rot_to_tpl), math.sin(rot_to_tpl)
                     cx_u = (cr * vx - sr * vy_canon) / nrm
@@ -1190,7 +1229,7 @@ def _validate_geometry_page(
                     "code": "wrong_side_group_label",
                     "node": nid,
                     "label": lbl_t,
-                    "expected": flip_left_chem_label(lbl_t),
+                    "expected": resolve_chem_label(lbl_t, bond_dx=dx_l, bond_dy=dy_l).display_text,
                 }
                 if dx_l < -0.58 * len_l:
                     errors.append(ws_entry)

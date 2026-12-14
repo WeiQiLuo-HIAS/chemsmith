@@ -11,23 +11,25 @@ from __future__ import annotations
 import math
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from rdkit import Chem
 
+from ..core.label_truth import (
+    estimate_char_width,
+    label_runs_to_spans,
+    measure_label_runs_box,
+    resolve_node_label,
+    right_aligned_left_ink_buffer,
+    split_formula_segments,
+)
 from ..core.rich_text import (
     _heteroatom_h_on_left,
-    flip_prefix_oxygen_label,
-    parse_atom_label,
+    flip_left_chem_label,
     parse_rich_text,
-    resolve_atom_label_layout,
 )
-try:
-    from ..core.rich_text import flip_left_chem_label as _flip_left_chem_label
-except ImportError:  # pragma: no cover - fallback when rich_text lacks flip_left_chem_label
-    _flip_left_chem_label = None
 from ..layout.models import (
     AssembledMolecule,
     AssembledScene,
@@ -58,6 +60,7 @@ class VRect:
     ry: float = 0.0
     shadow: bool = False
     z: float = 0.0
+    fill_opacity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,7 @@ class VOval:
     dash: Optional[Tuple[float, float]] = None
     gradient_sphere: bool = False
     z: float = 0.0
+    fill_opacity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,7 @@ class VPolygon:
     stroke_width: float = 0.0
     closed: bool = True
     z: float = 0.0
+    fill_opacity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -293,6 +298,213 @@ def _is_non_covalent_bond(b: Dict[str, Any]) -> bool:
     return False
 
 
+_SOFT_HIGHLIGHT_COLORS: Dict[str, str] = {
+    "amber": "#FDE68A",
+    "yellow": "#FDE68A",
+    "gold": "#FDE68A",
+    "sky": "#BAE6FD",
+    "blue": "#BAE6FD",
+    "cyan": "#BAE6FD",
+    "rose": "#FECDD3",
+    "pink": "#FECDD3",
+    "red": "#FECDD3",
+    "mint": "#BBF7D0",
+    "green": "#BBF7D0",
+    "lavender": "#DDD6FE",
+    "purple": "#DDD6FE",
+    "peach": "#FED7AA",
+    "orange": "#FED7AA",
+}
+
+_LONE_PAIR_SIDE_RADIAL_DEG: Dict[str, float] = {
+    "right": 0.0,
+    "east": 0.0,
+    "left": 180.0,
+    "west": 180.0,
+    "top": -90.0,
+    "up": -90.0,
+    "north": -90.0,
+    "bottom": 90.0,
+    "down": 90.0,
+    "south": 90.0,
+    "top_right": -45.0,
+    "up_right": -45.0,
+    "top_left": -135.0,
+    "up_left": -135.0,
+    "bottom_right": 45.0,
+    "down_right": 45.0,
+    "bottom_left": 135.0,
+    "down_left": 135.0,
+}
+
+
+def resolve_highlight_fill_and_opacity(
+    gr: Dict[str, Any],
+    ctable: Dict[int, str],
+) -> Tuple[str, float]:
+    """Resolve soft highlight hex fill and opacity (default soft amber #FDE68A, 0.30)."""
+    fill_hex: Optional[str] = None
+    for key in ("fill", "color_hex", "color"):
+        raw = gr.get(key)
+        if isinstance(raw, str) and raw.strip():
+            s = raw.strip()
+            s_low = s.lower()
+            if s_low in _SOFT_HIGHLIGHT_COLORS:
+                fill_hex = _SOFT_HIGHLIGHT_COLORS[s_low]
+                break
+            if s.startswith("#") and len(s) in (4, 7):
+                fill_hex = s.upper()
+                break
+    if fill_hex is None:
+        cidx = gr.get("color_idx")
+        if isinstance(cidx, int) and cidx != 3:
+            fill_hex = _resolve_color_hex(cidx, ctable, "#FDE68A")
+        else:
+            fill_hex = "#FDE68A"
+    raw_op = gr.get("fill_opacity", gr.get("opacity", 0.30))
+    try:
+        op = max(0.05, min(1.0, float(raw_op)))
+    except (TypeError, ValueError):
+        op = 0.30
+    return fill_hex, op
+
+
+def resolve_lone_pair_geometry(
+    gr: Dict[str, Any],
+    bond_len: float = 25.2,
+) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], float, float]:
+    """Resolve lone-pair midpoint, dot endpoints, tangent unit vector, spacing, and dot radius.
+
+    Returns (center_xy, dot1_xy, dot2_xy, spacing_pt, dot_radius_pt).
+    """
+    side_str = str(gr.get("side") or "").strip().lower().replace("-", "_")
+    if gr.get("angle_deg") is not None:
+        rad_deg = float(gr["angle_deg"])
+    elif gr.get("angle_rad") is not None:
+        rad_deg = math.degrees(float(gr["angle_rad"]))
+    elif side_str in _LONE_PAIR_SIDE_RADIAL_DEG:
+        rad_deg = _LONE_PAIR_SIDE_RADIAL_DEG[side_str]
+    else:
+        rad_deg = 0.0
+
+    rad_ang = math.radians(rad_deg)
+    if gr.get("tangent_deg") is not None:
+        tan_ang = math.radians(float(gr["tangent_deg"]))
+        utx, uty = math.cos(tan_ang), math.sin(tan_ang)
+    else:
+        # Tangent to the atom at radial direction rad_ang
+        utx, uty = -math.sin(rad_ang), math.cos(rad_ang)
+
+    if gr.get("center") is not None:
+        cx, cy = float(gr["center"][0]), float(gr["center"][1])
+    elif gr.get("atom_xy") is not None:
+        ax, ay = float(gr["atom_xy"][0]), float(gr["atom_xy"][1])
+        off = float(gr.get("offset_pt", 0.38 * bond_len))
+        cx = ax + off * math.cos(rad_ang)
+        cy = ay + off * math.sin(rad_ang)
+    else:
+        cx, cy = 0.0, 0.0
+
+    spacing = float(gr.get("spacing", 3.2))
+    raw_r = gr.get("dot_radius")
+    if raw_r is None and gr.get("radius") is not None:
+        r_cand = float(gr["radius"])
+        raw_r = r_cand if r_cand <= 3.0 else 1.1
+    dot_r = float(raw_r if raw_r is not None else 1.1)
+    half_s = 0.5 * spacing
+    p1 = (cx - half_s * utx, cy - half_s * uty)
+    p2 = (cx + half_s * utx, cy + half_s * uty)
+    return (cx, cy), p1, p2, spacing, dot_r
+
+
+def expand_scene_arrow_specs(arr: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Expand high-level arrow styles (unequal_equilibrium / equilibrium_right / equilibrium_left / fishhook)."""
+    a_style_raw = str(arr.get("arrow_style") or arr.get("style") or arr.get("kind") or "").strip().lower().replace("-", "_")
+    ht_raw = str(arr.get("head_type") or "").strip().lower().replace("-", "_")
+
+    if (
+        a_style_raw in ("equilibrium", "unequal_equilibrium", "equilibrium_right", "equilibrium_left")
+        and arr.get("angular_size") is None
+        and "tail" in arr
+        and "head" in arr
+    ):
+        tx, ty = float(arr["tail"][0]), float(arr["tail"][1])
+        hx, hy = float(arr["head"][0]), float(arr["head"][1])
+        dx, dy = hx - tx, hy - ty
+        L = math.hypot(dx, dy)
+        if L > 1e-4:
+            ux, uy = dx / L, dy / L
+            # Screen-left normal (points UP on a rightward arrow)
+            nx, ny = uy, -ux
+            sep = 0.5 * float(arr.get("equilibrium_gap_pt", 3.2))
+            short_frac = max(0.25, min(0.95, float(arr.get("short_ratio", arr.get("ratio", 0.55)))))
+            trim = 0.5 * (1.0 - short_frac) * L
+            base = {
+                k: v for k, v in arr.items()
+                if k not in ("tail", "head", "arrow_style", "style", "kind", "head_type", "tail_type", "slash_lines", "no_go")
+            }
+            if a_style_raw == "equilibrium":
+                top_tail, top_head = (tx + nx * sep, ty + ny * sep), (hx + nx * sep, hy + ny * sep)
+                bot_tail, bot_head = (hx - nx * sep, hy - ny * sep), (tx - nx * sep, ty - ny * sep)
+            elif a_style_raw == "equilibrium_left":
+                top_tail = (tx + ux * trim + nx * sep, ty + uy * trim + ny * sep)
+                top_head = (hx - ux * trim + nx * sep, hy - uy * trim + ny * sep)
+                bot_tail = (hx - nx * sep, hy - ny * sep)
+                bot_head = (tx - nx * sep, ty - ny * sep)
+            else:
+                # unequal_equilibrium / equilibrium_right: 100% forward top, 55% centered reverse bottom
+                top_tail = (tx + nx * sep, ty + ny * sep)
+                top_head = (hx + nx * sep, hy + ny * sep)
+                bot_tail = (hx - ux * trim - nx * sep, hy - uy * trim - ny * sep)
+                bot_head = (tx + ux * trim - nx * sep, ty + uy * trim - ny * sep)
+            top_d = {
+                **base,
+                "tail": top_tail,
+                "head": top_head,
+                "head_type": "HalfLeft",
+                "tail_type": "",
+                "arrow_style": "Solid",
+            }
+            bot_d = {
+                **base,
+                "tail": bot_tail,
+                "head": bot_head,
+                "head_type": "HalfLeft",
+                "tail_type": "",
+                "arrow_style": "Solid",
+            }
+            if arr.get("slash_lines"):
+                top_d["slash_lines"] = arr["slash_lines"]
+            if arr.get("no_go"):
+                top_d["no_go"] = arr["no_go"]
+            return [top_d, bot_d]
+
+    out = dict(arr)
+    if ht_raw in ("fishhook", "fishhook_left", "half_left", "halfleft"):
+        if ht_raw == "fishhook" and arr.get("angular_size") is not None and float(arr["angular_size"]) > 0.0:
+            out["head_type"] = "HalfRight"
+        else:
+            out["head_type"] = "HalfLeft"
+        if a_style_raw in ("fishhook", "fishhook_left", "fishhook_right"):
+            out["arrow_style"] = "Solid"
+    elif ht_raw in ("fishhook_right", "half_right", "halfright"):
+        out["head_type"] = "HalfRight"
+        if a_style_raw in ("fishhook", "fishhook_left", "fishhook_right"):
+            out["arrow_style"] = "Solid"
+    elif a_style_raw in ("fishhook", "fishhook_left", "fishhook_right"):
+        if a_style_raw == "fishhook_right":
+            out["head_type"] = "HalfRight"
+        elif a_style_raw == "fishhook_left":
+            out["head_type"] = "HalfLeft"
+        elif str(out.get("head_type") or "").strip().lower() not in ("halfleft", "halfright"):
+            if arr.get("angular_size") is not None and float(arr["angular_size"]) > 0.0:
+                out["head_type"] = "HalfRight"
+            else:
+                out["head_type"] = "HalfLeft"
+        out["arrow_style"] = "Solid"
+    return [out]
+
+
 def _emit_symbol_items(
     items: List[VItem],
     cx: float,
@@ -301,6 +513,9 @@ def _emit_symbol_items(
     radius: float,
     color_hex: str,
     z: float = 42.0,
+    tangent: Optional[Tuple[float, float]] = None,
+    spacing: float = 3.2,
+    dot_radius: float = 1.1,
 ) -> None:
     st = str(symbol_type or "Electron").strip().lower()
     if "circleplus" in st or "circleminus" in st:
@@ -322,6 +537,18 @@ def _emit_symbol_items(
         if "circleplus" in st:
             items.append(VLine(cx, cy - arm, cx, cy + arm, stroke=color_hex, width=1.05, z=z + 0.5))
         return
+    if "lonepair" in st or "lone_pair" in st:
+        utx, uty = tangent if tangent is not None else (0.0, 1.0)
+        ln_t = math.hypot(utx, uty)
+        if ln_t > 1e-6:
+            utx, uty = utx / ln_t, uty / ln_t
+        else:
+            utx, uty = 0.0, 1.0
+        half_s = 0.5 * float(spacing or 3.2)
+        dr = max(0.7, min(2.4, float(dot_radius or 1.1)))
+        items.append(VDot(cx=cx - half_s * utx, cy=cy - half_s * uty, r=dr, fill=color_hex, z=z))
+        items.append(VDot(cx=cx + half_s * utx, cy=cy + half_s * uty, r=dr, fill=color_hex, z=z))
+        return
     items.append(VDot(cx=cx, cy=cy, r=2.0, fill=color_hex, z=z))
 
 
@@ -338,140 +565,9 @@ def _resolve_color_hex(cidx: int, ctable: Dict[int, str], default: str = "#00000
     return ctable.get(int(cidx), default)
 
 
-_FORMULA_SKIP_WORDS = re.compile(
-    r"^(?:sp[123]|SN[12]|E[12](?:cb)?|pH\d+|pKa\d*|Cat\d+|No\d+|Entry\d*|Fig\d*|Scheme\d*|Neu5Ac)$"
-)
-
-_FORMULA_METAL_CATIONS: Set[str] = {
-    "Li", "Na", "K", "Rb", "Cs", "Be", "Mg", "Ca", "Sr", "Ba",
-    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
-    "Al", "Ga", "In", "Tl", "Sn", "Pb", "Bi", "Y", "Zr", "Nb",
-    "Mo", "Ru", "Rh", "Pd", "Ag", "Cd", "La", "Ce", "Pr", "Nd",
-    "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu",
-    "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
-}
-
-_FORMULA_CHARGE_END_DELIMS = set(" \t\r\n,;/)]}")
-
-
 def _split_formula_segments(text: str) -> List[Tuple[str, str]]:
-    """Split a ChemDraw Formula (face=96) string into (chunk, script) tuples.
-
-    Implements ChemDraw CDXML DTD Formula mode (`(face & 96) == 96`):
-      - Digits immediately following letters or closing brackets (`)`, `]`, `}`) -> `"sub"`
-      - Markush repeat variable (`n`, `m`, `x`, `k`) right after `)`/`]` -> `"sub"`
-      - `f` in `Rf` -> `"sub"`
-      - Trailing `+`/`-` charge tokens (and metal/bracket multivalent charges like `Cu2+`, `[PdCl4]2-`) -> `"super"`
-    """
-    if not text:
-        return []
-    n = len(text)
-    raw_parts: List[Tuple[str, str]] = []
-    i = 0
-
-    def _tok_word_at(idx: int) -> str:
-        s0 = idx
-        while s0 > 0 and text[s0 - 1].isalnum():
-            s0 -= 1
-        e0 = idx
-        while e0 < n and text[e0].isalnum():
-            e0 += 1
-        return text[s0:e0]
-
-    def _is_charge_end(pos_after: int) -> bool:
-        return pos_after >= n or text[pos_after] in _FORMULA_CHARGE_END_DELIMS
-
-    while i < n:
-        ch = text[i]
-        # 1. Digit sequence: check bracket/metal multivalent charge first, else formula subscript
-        if ch.isdigit():
-            j = i
-            while j < n and text[j].isdigit():
-                j += 1
-            prev_ch = text[i - 1] if i > 0 else ""
-            # 1a. Bracket multivalent charge like [PdCl4]2- or [Fe(CN)6]3-
-            if (
-                prev_ch in ")]}"
-                and j < n
-                and text[j] in "+-\u2212"
-                and _is_charge_end(j + 1)
-            ):
-                raw_parts.append((text[i:j + 1], "super"))
-                i = j + 1
-                continue
-            # 1b. Single metal cation multivalent charge like Cu2+, Fe3+, Mg2+, Pd2+
-            if (
-                prev_ch.isalpha()
-                and j < n
-                and text[j] in "+-\u2212"
-                and _is_charge_end(j + 1)
-            ):
-                w_start = i
-                while w_start > 0 and text[w_start - 1].isalpha():
-                    w_start -= 1
-                prefix_word = text[w_start:i]
-                if (
-                    prefix_word in _FORMULA_METAL_CATIONS
-                    and (w_start == 0 or text[w_start - 1] in " \t\r\n,;/(+-\u2212·\u2022[")
-                ):
-                    raw_parts.append((text[i:j + 1], "super"))
-                    i = j + 1
-                    continue
-            # 1c. Formula subscript digit(s) after letter or closing delimiter
-            if prev_ch and (prev_ch.isalpha() or prev_ch in ")]}"):
-                tok_w = _tok_word_at(i)
-                if not _FORMULA_SKIP_WORDS.match(tok_w):
-                    raw_parts.append((text[i:j], "sub"))
-                    i = j
-                    continue
-            raw_parts.append((text[i:j], "normal"))
-            i = j
-            continue
-
-        # 2. Markush repeat variable after closing paren/bracket: (OR)n, (CH2)m
-        if (
-            ch in "nmxk"
-            and i > 0
-            and text[i - 1] in ")]"
-            and (i + 1 >= n or not text[i + 1].isalpha())
-        ):
-            raw_parts.append((ch, "sub"))
-            i += 1
-            continue
-
-        # 3. Perfluoroalkyl Rf -> R + sub f
-        if (
-            ch == "f"
-            and i > 0
-            and text[i - 1] == "R"
-            and (i < 2 or not text[i - 2].isalpha())
-            and (i + 1 >= n or not text[i + 1].islower())
-        ):
-            raw_parts.append((ch, "sub"))
-            i += 1
-            continue
-
-        # 4. Trailing ionic charge '+' / '-' / '−' (e.g. NH3+, BF4-, H+, OH-, O2-)
-        if ch in "+-\u2212" and i > 0 and (text[i - 1].isalnum() or text[i - 1] in ")]}"):
-            j = i
-            while j < n and text[j] == ch:
-                j += 1
-            if _is_charge_end(j):
-                raw_parts.append((text[i:j], "super"))
-                i = j
-                continue
-
-        raw_parts.append((ch, "normal"))
-        i += 1
-
-    # Coalesce adjacent segments with identical script
-    merged: List[Tuple[str, str]] = []
-    for chunk, scr in raw_parts:
-        if merged and merged[-1][1] == scr:
-            merged[-1] = (merged[-1][0] + chunk, scr)
-        else:
-            merged.append((chunk, scr))
-    return merged
+    """Delegate CDXML Formula (face=96) and chemical formula segmentation to Single Canvas Truth."""
+    return split_formula_segments(text)
 
 
 def _expand_formula_run(r: VTextRun) -> List[VTextRun]:
@@ -492,7 +588,7 @@ def _expand_formula_run(r: VTextRun) -> List[VTextRun]:
             size=r.size,
             color=r.color,
             bold=r.bold,
-            italic=r.italic,
+            italic=r.italic or (scr == "sub" and chunk.strip() in ("n", "m", "x", "k")),
             script=scr,
             is_symbol=r.is_symbol,
         )
@@ -573,78 +669,12 @@ def _seg_intersect_param(
     return None
 
 
-_PRESERVE_LTR_FRAGMENTS = {
-    "UDP", "GDP", "CMP", "Dipp", "Mes", "All", "Bpin", "Me", "Et", "Ph", "Bn", "tBu", "Ts", "N3", "N2",
-    "Boc", "Cbz", "Ns", "Ms",
-}
-
-_LEFT_FORMULA_FLIPS = {
-    "NHAc": "AcHN",
-    "NHBoc": "BocHN",
-    "NHFmoc": "FmocHN",
-    "NHTroc": "TrocHN",
-    "NHTs": "TsHN",
-    "NHNs": "NsHN",
-    "NHMs": "MsHN",
-    "NHCbz": "CbzHN",
-    "NPhth": "PhthN",
-    "NMe2": "Me2N",
-    "NEt2": "Et2N",
-    "CO2Me": "MeO2C",
-    "CO2Et": "EtO2C",
-    "CO2Bn": "BnO2C",
-    "CO2tBu": "tBuO2C",
-    "CO2H": "HO2C",
-    "CH2CF3": "F3CCH2",
-    "CF3": "F3C",
-    "CCl3": "Cl3C",
-    "CBr3": "Br3C",
-    "CI3": "I3C",
-    "OCF3": "F3CO",
-    "SCF3": "F3CS",
-    "SF5": "F5S",
-    "PPh3": "Ph3P",
-    "AuPPh3": "Ph3PAu",
-    "OTs": "TsO",
-    "OMs": "MsO",
-    "CN": "NC",
-    "NO2": "O2N",
-    "CHO": "OHC",
-    "SO2Me": "MeO2S",
-    "SO2Ph": "PhO2S",
-    "SO2CF3": "F3CO2S",
-    "CH2OH": "HOH2C",
-}
-
-_ALREADY_REVERSED_LEFT_LABELS: Set[str] = set(_LEFT_FORMULA_FLIPS.values()) | {
-    "OHC", "O2N", "NC", "HO", "HS", "H2N", "H3C",
-    "BnO", "BzO", "AcO", "MeO", "EtO", "PhO", "TsO", "MsO", "TfO", "PivO",
-    "PMBO", "MOMO", "THPO", "AllO", "NapO", "LevO", "TMSO", "TESO", "TBSO", "TIPSO", "TBDPSO",
-    "FmocO", "BocO", "CbzO", "AllocO", "TrocO", "iPrO", "tBuO", "nBuO", "ArO", "RO", "PGO",
-    "TolS", "PhS", "MeS", "EtS", "ArS", "RS", "Ph3P", "Ph3PAu", "PhthN",
-}
-
-
 def _flip_superatom_for_left(label: str, *, skip_if_reversed: bool = False) -> str:
-    """Flip Fragment/GenericNickname substituent labels for left-side display (CF3->F3C, AuPPh3->Ph3PAu, OBn->BnO)."""
+    """Delegate idempotent left-attachment label reversal to Single Canvas Truth."""
     s = str(label or "").strip()
-    if not s or s in _PRESERVE_LTR_FRAGMENTS:
+    if not s:
         return s
-    if skip_if_reversed and s in _ALREADY_REVERSED_LEFT_LABELS:
-        return s
-    if _flip_left_chem_label is not None:
-        return _flip_left_chem_label(s)
-    if s in _LEFT_FORMULA_FLIPS:
-        return _LEFT_FORMULA_FLIPS[s]
-    if s.startswith("Au") and len(s) >= 3 and not s.endswith("Au"):
-        return _flip_superatom_for_left(s[2:]) + "Au"
-    if s.startswith("O") and len(s) >= 2:
-        return flip_prefix_oxygen_label(s)
-    if s.startswith("S") and len(s) >= 2 and not s.startswith(("Si", "Se", "Sn", "Sb")) and not s.endswith("S"):
-        return s[1:] + "S"
-    if s.startswith("NH") and len(s) >= 3:
-        return s[2:] + "HN"
-    return s
+    return flip_left_chem_label(s)
 
 
 def _charge_str(chg: int) -> str:
@@ -776,59 +806,8 @@ def _estimate_vtext_glyph_box(
     ty: float,
     label_size: float,
 ) -> Optional[Tuple[float, float, float, float]]:
-    """Estimate tight screen-space glyph ink bbox (gx0, gy0, gx1, gy1) of an atom/superatom label."""
-    if not lines or not any(lines):
-        return None
-    w_tot = 0.0
-    max_sz = 0.0
-    for ln in lines:
-        w_ln = 0.0
-        for r in ln:
-            sz = float(r.size or label_size)
-            max_sz = max(max_sz, sz)
-            eff_sz = sz * (0.72 if r.script in ("sub", "super") else 1.0)
-            for ch in str(r.text or ""):
-                if ch in "OQGDMW":
-                    w_ln += 0.78 * eff_sz
-                elif ch in "NHCBKRUAX":
-                    w_ln += 0.72 * eff_sz
-                elif ch in "SPEFTVYZ":
-                    w_ln += 0.66 * eff_sz
-                elif ch in "()[]{}":
-                    w_ln += 0.42 * eff_sz
-                elif ch in "Ilij1'.,|:; ":
-                    w_ln += 0.32 * eff_sz
-                elif ch.isupper():
-                    w_ln += 0.68 * eff_sz
-                else:
-                    w_ln += 0.54 * eff_sz
-        if w_ln > w_tot:
-            w_tot = w_ln
-    if w_tot <= 0.1:
-        return None
-    if max_sz <= 0.1:
-        max_sz = label_size
-    al = str(align or "left").strip().lower()
-    if al == "right":
-        gx0, gx1 = tx - w_tot, tx
-    elif al == "center":
-        gx0, gx1 = tx - 0.5 * w_tot, tx + 0.5 * w_tot
-    else:
-        gx0, gx1 = tx, tx + w_tot
-    first_ln = next((ln for ln in lines if ln), ())
-    last_ln = next((ln for ln in reversed(lines) if ln), ())
-    has_asc = any(
-        r.script == "super" or any(ch in "()[]{}" for ch in str(r.text or ""))
-        for r in first_ln
-    )
-    has_desc = any(
-        r.script == "sub" or any(ch in "()[]{}gjpqy," for ch in str(r.text or ""))
-        for r in last_ln
-    )
-    gy0 = ty - (0.78 if has_asc else 0.73) * max_sz
-    last_base = ty + max(0, len(lines) - 1) * 1.24 * max_sz
-    gy1 = last_base + (0.20 if has_desc else 0.04) * max_sz
-    return (gx0, gy0, gx1, gy1)
+    """Delegate screen-space glyph ink bbox calculation to Single Canvas Truth."""
+    return measure_label_runs_box(lines, align, tx, ty, default_size=label_size)
 
 
 def _trim_seg(
@@ -1109,6 +1088,314 @@ def _build_varc_from_spec(
     )
 
 
+def _polish_cramped_curved_arrows(
+    items: List[VItem],
+    label_boxes: Sequence[Tuple[float, float, float, float]],
+    *,
+    start_idx: int = 0,
+) -> None:
+    """Stand cramped curved mechanism/fishhook VArc endpoints cleanly off labeled atom glyphs (~5.5-6 pt).
+
+    Prevents short bond-to-heteroatom fishhooks from landing directly on top of labeled atoms (e.g. 'O')
+    as squished micro-arcs, while leaving well-spaced catalytic cycle and large mechanism arcs untouched.
+    """
+    if not label_boxes:
+        return
+
+    def _hit_box(pt: Tuple[float, float], pad: float = 5.4) -> Optional[Tuple[float, float, float, float]]:
+        best_b: Optional[Tuple[float, float, float, float]] = None
+        best_d = 1e9
+        for bx0, by0, bx1, by1 in label_boxes:
+            if (bx0 - pad) <= pt[0] <= (bx1 + pad) and (by0 - pad) <= pt[1] <= (by1 + pad):
+                bcx, bcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                d = math.hypot(pt[0] - bcx, pt[1] - bcy)
+                if d < best_d:
+                    best_d = d
+                    best_b = (bx0, by0, bx1, by1)
+        return best_b
+
+    def _standoff_from_box(
+        box: Tuple[float, float, float, float],
+        other_pt: Tuple[float, float],
+        n_out: Tuple[float, float],
+        pad: float = 5.8,
+    ) -> Tuple[float, float]:
+        bx0, by0, bx1, by1 = box
+        bcx, bcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+        rx_b = max(4.0, 0.5 * (bx1 - bx0)) + pad
+        ry_b = max(4.0, 0.5 * (by1 - by0)) + pad
+        ox, oy = other_pt[0] - bcx, other_pt[1] - bcy
+        oln = math.hypot(ox, oy)
+        if oln > 1e-4:
+            ux_o, uy_o = ox / oln, oy / oln
+        else:
+            ux_o, uy_o = n_out
+        dx = 0.42 * ux_o + 0.88 * n_out[0]
+        dy = 0.42 * uy_o + 0.88 * n_out[1]
+        dln = math.hypot(dx, dy)
+        if dln < 1e-4:
+            dx, dy = n_out
+        else:
+            dx, dy = dx / dln, dy / dln
+        t_el = 1.0 / max(1e-4, math.hypot(dx / rx_b, dy / ry_b))
+        return (bcx + dx * t_el, bcy + dy * t_el)
+
+    for idx_i in range(start_idx, len(items)):
+        it = items[idx_i]
+        if not isinstance(it, VArc) or not it.head_style:
+            continue
+        if (
+            it.tail_xy is None
+            or it.head_xy is None
+            or it.cx is None
+            or it.cy is None
+            or it.angular_size is None
+        ):
+            continue
+        tx, ty = float(it.tail_xy[0]), float(it.tail_xy[1])
+        hx, hy = float(it.head_xy[0]), float(it.head_xy[1])
+        chord_len = math.hypot(hx - tx, hy - ty)
+        if chord_len > 65.0 or chord_len < 1e-3:
+            continue
+        hit_t = _hit_box((tx, ty), pad=5.4)
+        hit_h = _hit_box((hx, hy), pad=5.4)
+        if hit_t is None and hit_h is None:
+            continue
+        arc_g = compute_circular_arc_draw(it)
+        if arc_g is None:
+            continue
+        poly = arc_g["poly_pts"]
+        if len(poly) < 3:
+            continue
+        mid_pt = poly[len(poly) // 2]
+        cm_x, cm_y = 0.5 * (tx + hx), 0.5 * (ty + hy)
+        nx, ny = mid_pt[0] - cm_x, mid_pt[1] - cm_y
+        nln = math.hypot(nx, ny)
+        if nln < 1e-4:
+            continue
+        n_out = (nx / nln, ny / nln)
+
+        if hit_t is not None:
+            new_tail = _standoff_from_box(hit_t, (hx, hy), n_out, pad=5.8)
+        else:
+            # Stand bond-midpoint tail cleanly off the bond stroke along outward arch normal
+            new_tail = (tx + n_out[0] * 3.0, ty + n_out[1] * 3.0)
+
+        if hit_h is not None:
+            new_head = _standoff_from_box(hit_h, new_tail, n_out, pad=5.8)
+        else:
+            new_head = (hx + n_out[0] * 3.0, hy + n_out[1] * 3.0)
+
+        dx_n = new_head[0] - new_tail[0]
+        dy_n = new_head[1] - new_tail[1]
+        d_new = math.hypot(dx_n, dy_n)
+        if d_new < 11.5:
+            # Extend non-label tail slightly along original chord direction so fishhook never squishes into a micro-arc
+            bu_x = (tx - hx) / chord_len
+            bu_y = (ty - hy) / chord_len
+            extra = (11.5 - d_new)
+            if hit_t is None:
+                cand_tail = (new_tail[0] + bu_x * extra, new_tail[1] + bu_y * extra)
+                if _hit_box(cand_tail, pad=4.0) is None:
+                    new_tail = cand_tail
+            elif hit_h is None:
+                cand_head = (new_head[0] - bu_x * extra, new_head[1] - bu_y * extra)
+                if _hit_box(cand_head, pad=4.0) is None:
+                    new_head = cand_head
+            dx_n = new_head[0] - new_tail[0]
+            dy_n = new_head[1] - new_tail[1]
+            d_new = math.hypot(dx_n, dy_n)
+        if d_new < 4.0:
+            continue
+
+        cu_x, cu_y = dx_n / d_new, dy_n / d_new
+        p_ccw = (-cu_y, cu_x)
+        bn = p_ccw if (p_ccw[0] * n_out[0] + p_ccw[1] * n_out[1]) >= 0.0 else (-p_ccw[0], -p_ccw[1])
+        h_sag = max(7.5, min(0.52 * d_new, 13.0))
+        r_new = (d_new * d_new) / (8.0 * h_sag) + 0.5 * h_sag
+        dist_c = r_new - h_sag
+        cm_nx = 0.5 * (new_tail[0] + new_head[0])
+        cm_ny = 0.5 * (new_tail[1] + new_head[1])
+        cx_new = cm_nx - bn[0] * dist_c
+        cy_new = cm_ny - bn[1] * dist_c
+        apex_x = cm_nx + bn[0] * h_sag
+        apex_y = cm_ny + bn[1] * h_sag
+
+        # Determine exact sweep sign (screen y-down: cross > 0 => increasing atan2 => CW => negative angular_size)
+        v_t0 = (new_tail[0] - cx_new, new_tail[1] - cy_new)
+        v_ap = (apex_x - cx_new, apex_y - cy_new)
+        is_cw = (v_t0[0] * v_ap[1] - v_t0[1] * v_ap[0]) > 0.0
+        sweep_rad = 4.0 * math.atan2(2.0 * h_sag, d_new)
+        sweep_deg = math.degrees(sweep_rad)
+        ang_new = -sweep_deg if is_cw else sweep_deg
+
+        th0 = math.atan2(new_tail[1] - cy_new, new_tail[0] - cx_new)
+        signed_sw = sweep_rad if is_cw else -sweep_rad
+        pts_new = tuple(
+            (
+                cx_new + r_new * math.cos(th0 + signed_sw * (k / 72.0)),
+                cy_new + r_new * math.sin(th0 + signed_sw * (k / 72.0)),
+            )
+            for k in range(73)
+        )
+        items[idx_i] = replace(
+            it,
+            points=pts_new,
+            cx=cx_new,
+            cy=cy_new,
+            radius=r_new,
+            rx=r_new,
+            ry=r_new,
+            angular_size=ang_new,
+            tail_xy=new_tail,
+            head_xy=new_head,
+        )
+
+
+def _shift_vitem(it: VItem, dx: float, dy: float) -> VItem:
+    if isinstance(it, VLine):
+        return replace(it, x1=it.x1 + dx, y1=it.y1 + dy, x2=it.x2 + dx, y2=it.y2 + dy)
+    if isinstance(it, VRect):
+        return replace(it, x1=it.x1 + dx, y1=it.y1 + dy, x2=it.x2 + dx, y2=it.y2 + dy)
+    if isinstance(it, VOval):
+        return replace(it, cx=it.cx + dx, cy=it.cy + dy)
+    if isinstance(it, VDot):
+        return replace(it, cx=it.cx + dx, cy=it.cy + dy)
+    if isinstance(it, VPolygon):
+        return replace(it, points=tuple((px + dx, py + dy) for px, py in it.points))
+    if isinstance(it, VWavy):
+        return replace(it, x1=it.x1 + dx, y1=it.y1 + dy, x2=it.x2 + dx, y2=it.y2 + dy)
+    if isinstance(it, VArrow):
+        return replace(it, x1=it.x1 + dx, y1=it.y1 + dy, x2=it.x2 + dx, y2=it.y2 + dy)
+    if isinstance(it, VArc):
+        return replace(
+            it,
+            points=tuple((px + dx, py + dy) for px, py in it.points),
+            cx=(it.cx + dx) if it.cx is not None else None,
+            cy=(it.cy + dy) if it.cy is not None else None,
+            tail_xy=(it.tail_xy[0] + dx, it.tail_xy[1] + dy) if it.tail_xy is not None else None,
+            head_xy=(it.head_xy[0] + dx, it.head_xy[1] + dy) if it.head_xy is not None else None,
+        )
+    if isinstance(it, VBracket):
+        return replace(it, x1=it.x1 + dx, y1=it.y1 + dy, x2=it.x2 + dx, y2=it.y2 + dy)
+    if isinstance(it, VOrbital):
+        return replace(it, cx=it.cx + dx, cy=it.cy + dy, tip_x=it.tip_x + dx, tip_y=it.tip_y + dy)
+    if isinstance(it, VText):
+        return replace(it, x=it.x + dx, y=it.y + dy)
+    return it
+
+
+def _ensure_items_within_viewbox(
+    items: List[VItem],
+    doc_w: float,
+    doc_h: float,
+    *,
+    start_idx: int = 0,
+    y_offset: float = 0.0,
+    pad: float = 8.0,
+    default_label_size: float = 14.0,
+) -> Tuple[float, float]:
+    """Final safety viewBox guard guaranteeing NO VText (incl. right-justified '(OPG)n') or arc ever clips."""
+    min_x = float("inf")
+    min_y = float("inf")
+    max_x = float("-inf")
+    max_y = float("-inf")
+
+    for it in items[start_idx:]:
+        if isinstance(it, VText):
+            gbox = _estimate_vtext_glyph_box(it.lines, it.align, it.x, it.y, default_label_size)
+            if gbox is not None:
+                gx0, gy0, gx1, gy1 = gbox
+                # Extra real-font width safety factor (12% + right-aligned ink buffer) to guarantee zero clipping
+                w_g = gx1 - gx0
+                max_sz_t = max((r.size for ln in it.lines for r in ln), default=default_label_size)
+                align_l = it.align.lower()
+                if align_l == "right":
+                    buf_l = max(
+                        (right_aligned_left_ink_buffer(ln, max_sz_t) for ln in it.lines),
+                        default=0.0,
+                    )
+                    gx0 -= max(2.5, 0.12 * w_g + buf_l)
+                elif align_l == "center":
+                    gx0 -= 0.06 * w_g
+                    gx1 += 0.06 * w_g
+                else:
+                    gx1 += max(2.0, 0.12 * w_g)
+                min_x = min(min_x, gx0)
+                min_y = min(min_y, gy0 - 1.5)
+                max_x = max(max_x, gx1)
+                max_y = max(max_y, gy1 + 1.5)
+        elif isinstance(it, VArc):
+            m_arc = max(2.0, it.width + (it.head_size if it.head_style else 0.0) * 0.5)
+            for px_a, py_a in it.points:
+                min_x = min(min_x, px_a - m_arc)
+                min_y = min(min_y, py_a - m_arc)
+                max_x = max(max_x, px_a + m_arc)
+                max_y = max(max_y, py_a + m_arc)
+        elif isinstance(it, VLine):
+            hw = 0.5 * it.width + 1.0
+            min_x = min(min_x, it.x1 - hw, it.x2 - hw)
+            min_y = min(min_y, it.y1 - hw, it.y2 - hw)
+            max_x = max(max_x, it.x1 + hw, it.x2 + hw)
+            max_y = max(max_y, it.y1 + hw, it.y2 + hw)
+        elif isinstance(it, VArrow):
+            m_ar = max(4.0, it.head_width + 1.0)
+            min_x = min(min_x, it.x1 - m_ar, it.x2 - m_ar)
+            min_y = min(min_y, it.y1 - m_ar, it.y2 - m_ar)
+            max_x = max(max_x, it.x1 + m_ar, it.x2 + m_ar)
+            max_y = max(max_y, it.y1 + m_ar, it.y2 + m_ar)
+        elif isinstance(it, VRect):
+            min_x = min(min_x, it.x1, it.x2)
+            min_y = min(min_y, it.y1, it.y2)
+            max_x = max(max_x, it.x1, it.x2)
+            max_y = max(max_y, it.y1, it.y2)
+        elif isinstance(it, VOval):
+            min_x = min(min_x, it.cx - it.rx)
+            min_y = min(min_y, it.cy - it.ry)
+            max_x = max(max_x, it.cx + it.rx)
+            max_y = max(max_y, it.cy + it.ry)
+        elif isinstance(it, VDot):
+            min_x = min(min_x, it.cx - it.r)
+            min_y = min(min_y, it.cy - it.r)
+            max_x = max(max_x, it.cx + it.r)
+            max_y = max(max_y, it.cy + it.r)
+        elif isinstance(it, VPolygon):
+            for px_p, py_p in it.points:
+                min_x = min(min_x, px_p)
+                min_y = min(min_y, py_p)
+                max_x = max(max_x, px_p)
+                max_y = max(max_y, py_p)
+        elif isinstance(it, VWavy):
+            m_w = it.amplitude + it.width
+            min_x = min(min_x, it.x1 - m_w, it.x2 - m_w)
+            min_y = min(min_y, it.y1 - m_w, it.y2 - m_w)
+            max_x = max(max_x, it.x1 + m_w, it.x2 + m_w)
+            max_y = max(max_y, it.y1 + m_w, it.y2 + m_w)
+        elif isinstance(it, VBracket):
+            m_b = abs(it.lip) + it.width + 1.0
+            min_x = min(min_x, it.x1 - m_b, it.x2 - m_b)
+            min_y = min(min_y, it.y1 - m_b, it.y2 - m_b)
+            max_x = max(max_x, it.x1 + m_b, it.x2 + m_b)
+            max_y = max(max_y, it.y1 + m_b, it.y2 + m_b)
+        elif isinstance(it, VOrbital):
+            min_x = min(min_x, it.cx, it.tip_x)
+            min_y = min(min_y, it.cy, it.tip_y)
+            max_x = max(max_x, it.cx, it.tip_x)
+            max_y = max(max_y, it.cy, it.tip_y)
+
+    if min_x == float("inf"):
+        return doc_w, doc_h
+
+    dx = max(0.0, pad - min_x)
+    dy = max(0.0, (y_offset + pad) - min_y)
+    if dx > 0.05 or dy > 0.05:
+        for i_s in range(start_idx, len(items)):
+            items[i_s] = _shift_vitem(items[i_s], dx, dy)
+    new_w = max(doc_w + dx, max_x + dx + pad)
+    new_h = max(doc_h + dy, (max_y - y_offset) + dy + pad)
+    return new_w, new_h
+
+
 def _compute_double_side_hint(
     ord_v: float,
     dpos: str,
@@ -1255,7 +1542,8 @@ def _emit_bond_items(
             items.append(VLine(x1 - nx * half, y1 - ny * half, x2 - nx * half, y2 - ny * half, stroke=color, width=line_width, z=z_base))
         else:
             side = 1.0 if double_side_hint >= 0 else -1.0
-            items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, z=z_base))
+            outer_w = (bold_width * 0.82) if disp_l == "bold" else line_width
+            items.append(VLine(x1, y1, x2, y2, stroke=color, width=outer_w, z=z_base))
             trim = min(0.14 * length, 3.6)
             ix1, iy1 = x1 + ux * trim + nx * side * sep, y1 + uy * trim + ny * side * sep
             ix2, iy2 = x2 - ux * trim + nx * side * sep, y2 - uy * trim + ny * side * sep
@@ -1406,6 +1694,55 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         min_y = min(min_y, hb[1] - lbl_margin)
         max_x = max(max_x, hb[2] + lbl_margin)
         max_y = max(max_y, hb[3] + lbl_margin)
+
+    # Extra left-edge safety guard for leftmost right-aligned wide/parenthesized labels (e.g. '(OPG)n')
+    # and graphic primitives (highlight_poly / highlight_circle / lone_pair) on tight viewBoxes.
+    right_lbl_margin = max(4.0, min(eff_pad, 6.0))
+
+    def _scan_mol_right_labels_and_graphics(m_scan: Any) -> None:
+        nonlocal min_x, min_y, max_x, max_y
+        m_nodes = getattr(m_scan, "nodes", None) or {}
+        m_nbrs: Dict[str, List[Tuple[float, float]]] = {}
+        for bd_s in getattr(m_scan, "bonds", ()):
+            u_s, v_s = bd_s["b"], bd_s["e"]
+            if u_s in m_nodes and v_s in m_nodes:
+                m_nbrs.setdefault(u_s, []).append((float(m_nodes[v_s]["x"]), float(m_nodes[v_s]["y"])))
+                m_nbrs.setdefault(v_s, []).append((float(m_nodes[u_s]["x"]), float(m_nodes[u_s]["y"])))
+        for nid_s, nd_s in m_nodes.items():
+            if nd_s.get("suppress_label"):
+                continue
+            res_s = resolve_node_label(
+                nd_s,
+                m_nbrs.get(nid_s, ()),
+                font_size=label_size,
+                bond_len=bond_len,
+                include_inline_charge=not (nd_s.get("node_type") == "Fragment" and bool(nd_s.get("fragment_data"))),
+            )
+            if res_s is not None and res_s.justification == "Right":
+                nx_s, ny_s = float(nd_s["x"]), float(nd_s["y"])
+                min_x = min(min_x, nx_s + res_s.ink_bbox[0] - right_lbl_margin)
+                min_y = min(min_y, ny_s + res_s.ink_bbox[1] - 2.0)
+                max_y = max(max_y, ny_s + res_s.ink_bbox[3] + 2.0)
+        for gr_s in getattr(m_scan, "graphics", ()):
+            for pt_s in gr_s.get("points") or ():
+                if isinstance(pt_s, (list, tuple)) and len(pt_s) >= 2:
+                    min_x = min(min_x, float(pt_s[0]) - 2.0)
+                    max_x = max(max_x, float(pt_s[0]) + 2.0)
+                    min_y = min(min_y, float(pt_s[1]) - 2.0)
+                    max_y = max(max_y, float(pt_s[1]) + 2.0)
+        for ch_s in getattr(m_scan, "affiliated_assemblies", ()):
+            _scan_mol_right_labels_and_graphics(ch_s)
+
+    for m_top in scene.molecules:
+        _scan_mol_right_labels_and_graphics(m_top)
+    for gr_top in getattr(scene, "graphics", ()):
+        for pt_t in gr_top.get("points") or ():
+            if isinstance(pt_t, (list, tuple)) and len(pt_t) >= 2:
+                min_x = min(min_x, float(pt_t[0]) - 2.0)
+                max_x = max(max_x, float(pt_t[0]) + 2.0)
+                min_y = min(min_y, float(pt_t[1]) - 2.0)
+                max_y = max(max_y, float(pt_t[1]) + 2.0)
+
     ox, oy = min_x, min_y
     doc_w = max(80.0, max_x - min_x)
     doc_h = max(60.0, max_y - min_y)
@@ -1552,14 +1889,79 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
             items.append(VArc(points=tuple(pts_arc), stroke=gcol, width=glw, head_style="", z=46.0))
         elif gkind == "symbol":
             cx_s, cy_s = gr["center"]
-            _emit_symbol_items(
-                items,
-                sx(cx_s),
-                sy(cy_s),
-                str(gr.get("symbol_type", "Electron")),
-                float(gr.get("radius", 10.0)),
-                gcol,
-                z=42.0,
+            stype_s = str(gr.get("symbol_type", "Electron"))
+            if "lonepair" in stype_s.lower() or "lone_pair" in stype_s.lower():
+                _, lp1, lp2, _, lp_r = resolve_lone_pair_geometry(gr, bond_len=bond_len)
+                items.append(VDot(cx=sx(lp1[0]), cy=sy(lp1[1]), r=lp_r, fill=gcol, z=42.0))
+                items.append(VDot(cx=sx(lp2[0]), cy=sy(lp2[1]), r=lp_r, fill=gcol, z=42.0))
+            else:
+                _emit_symbol_items(
+                    items,
+                    sx(cx_s),
+                    sy(cy_s),
+                    stype_s,
+                    float(gr.get("radius", 10.0)),
+                    gcol,
+                    z=42.0,
+                )
+        elif gkind == "lone_pair":
+            _, lp1, lp2, _, lp_r = resolve_lone_pair_geometry(gr, bond_len=bond_len)
+            items.append(VDot(cx=sx(lp1[0]), cy=sy(lp1[1]), r=lp_r, fill=gcol, z=42.0))
+            items.append(VDot(cx=sx(lp2[0]), cy=sy(lp2[1]), r=lp_r, fill=gcol, z=42.0))
+        elif gkind in ("highlight_circle", "highlight_oval", "soft_highlight"):
+            cx_h, cy_h = gr["center"]
+            r_h = float(gr.get("radius", 0.48 * bond_len))
+            rx_h = float(gr.get("rx", r_h))
+            ry_h = float(gr.get("ry", r_h))
+            h_fill, h_op = resolve_highlight_fill_and_opacity(gr, ctable)
+            h_stroke = gr.get("stroke_hex") or gr.get("stroke")
+            items.append(
+                VOval(
+                    cx=sx(cx_h),
+                    cy=sy(cy_h),
+                    rx=rx_h,
+                    ry=ry_h,
+                    fill=h_fill,
+                    stroke=str(h_stroke) if h_stroke else None,
+                    stroke_width=float(gr.get("stroke_width", 0.0)) if h_stroke else 0.0,
+                    z=float(gr.get("z", 5.0)),
+                    fill_opacity=h_op,
+                )
+            )
+        elif gkind in ("highlight_poly", "highlight_polygon", "highlight_ring"):
+            pts_raw = gr.get("points") or ()
+            pts_h = tuple((sx(float(p[0])), sy(float(p[1]))) for p in pts_raw if len(p) >= 2)
+            if len(pts_h) >= 3:
+                h_fill, h_op = resolve_highlight_fill_and_opacity(gr, ctable)
+                h_stroke = gr.get("stroke_hex") or gr.get("stroke")
+                items.append(
+                    VPolygon(
+                        points=pts_h,
+                        fill=h_fill,
+                        stroke=str(h_stroke) if h_stroke else None,
+                        stroke_width=float(gr.get("stroke_width", 0.0)) if h_stroke else 0.0,
+                        closed=True,
+                        z=float(gr.get("z", 5.0)),
+                        fill_opacity=h_op,
+                    )
+                )
+        elif gkind == "highlight_rect":
+            h_fill, h_op = resolve_highlight_fill_and_opacity(gr, ctable)
+            rx_r = float(gr.get("rx", gr.get("corner_radius", 6.0)))
+            items.append(
+                VRect(
+                    x1=sx(min(float(gr["x0"]), float(gr["x1"]))),
+                    y1=sy(min(float(gr["y0"]), float(gr["y1"]))),
+                    x2=sx(max(float(gr["x0"]), float(gr["x1"]))),
+                    y2=sy(max(float(gr["y0"]), float(gr["y1"]))),
+                    fill=h_fill,
+                    stroke=None,
+                    stroke_width=0.0,
+                    rx=rx_r,
+                    ry=rx_r,
+                    z=float(gr.get("z", 5.0)),
+                    fill_opacity=h_op,
+                )
             )
 
     # Precompute global bond segments across all molecules so cross-fragment crosses_keys (markush_pg) emit gaps!
@@ -1575,18 +1977,20 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 )
 
     # 4. Molecules
+    all_scene_label_boxes: List[Tuple[float, float, float, float]] = []
     for mol in scene.molecules:
-        # 4a. Highlight halos underneath molecules
+        # 4a. Highlight halos underneath molecules (strictly below bonds z=20 & text z=40)
         for hl in mol.halos:
+            hl_hex = getattr(hl, "color_hex", None) or _resolve_color_hex(hl.color_idx, ctable, "#FFCCB2")
             items.append(
                 VOval(
                     cx=sx(hl.cx),
                     cy=sy(hl.cy),
                     rx=hl.radius,
                     ry=hl.radius,
-                    fill=_resolve_color_hex(hl.color_idx, ctable, "#FFCCB2"),
+                    fill=hl_hex,
                     stroke=None,
-                    z=12.0,
+                    z=5.0,
                 )
             )
 
@@ -1635,109 +2039,43 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         resolved_label_vtexts: Dict[str, VText] = {}
         for aid, nd in mol.nodes.items():
             nbr_xs_chk = [float(mol.nodes[x]["x"]) for x in adj.get(aid, []) if x in mol.nodes]
-            if nd.get("node_type") == "Fragment" and nd.get("fragment_data"):
-                labeled_nodes.add(aid)
-                fd = nd["fragment_data"]
-                tl = fd["text_layout"]
-                just_f = str(tl.get("justification", "Left"))
-                tx_f = float(tl["x"])
-                ty_f = float(tl["y"])
-                nb_ids_f = [x for x in adj.get(aid, []) if x in mol.nodes]
-                left_geom_f = False
-                right_geom_f = False
-                if len(nb_ids_f) == 1:
-                    nb_f = mol.nodes[nb_ids_f[0]]
-                    dx_f = float(nd["x"]) - float(nb_f["x"])
-                    dy_f = float(nd["y"]) - float(nb_f["y"])
-                    len_f = math.hypot(dx_f, dy_f)
-                    if len_f > 1e-4:
-                        left_geom_f = dx_f < -0.35 * len_f
-                        right_geom_f = dx_f > 0.35 * len_f
-                is_rev_f = (not tl.get("preserve_ltr")) and (
-                    left_geom_f or (bool(tl.get("reversed_visual")) and not right_geom_f)
+            nbr_pts_chk = [(float(mol.nodes[x]["x"]), float(mol.nodes[x]["y"])) for x in adj.get(aid, []) if x in mol.nodes]
+            is_frag_node = nd.get("node_type") == "Fragment" and bool(nd.get("fragment_data"))
+            has_explicit_node_lbl = (nd.get("custom_text") or nd.get("explicit_label")) and not nd.get("suppress_label")
+            if is_frag_node or has_explicit_node_lbl:
+                res_nd = resolve_node_label(
+                    nd,
+                    nbr_pts_chk,
+                    font_size=label_size,
+                    bond_len=bond_len,
+                    include_inline_charge=not is_frag_node,
                 )
-                if is_rev_f and just_f != "Right":
-                    just_f = "Right"
-                    tx_f = float(nd["x"]) + 0.39 * label_size
-                frag_disp = _flip_superatom_for_left(fd["label"]) if is_rev_f else fd["label"]
-                spans = parse_atom_label(
-                    frag_disp,
-                    default_color_idx=int(nd.get("color_idx", 3)),
-                    default_size=label_size,
-                    label_font_id=int(style.get("label_font_id", 3)),
-                    symbol_font_id=symbol_font_id,
-                    style=style,
-                )
-                runs_l = _runs_from_spans(spans, ctable, label_font_name, symbol_font_id, symbol_font_name)
-                if runs_l:
-                    vt_f = VText(x=sx(tx_f), y=sy(ty_f), lines=runs_l, align=just_f.lower(), halo_fill=None, z=36.0)
-                    resolved_label_vtexts[aid] = vt_f
-                    gbox = _estimate_vtext_glyph_box(runs_l, vt_f.align, vt_f.x, vt_f.y, label_size)
-                    if gbox is not None:
-                        label_boxes[aid] = gbox
-            elif (nd.get("custom_text") or nd.get("explicit_label")) and not nd.get("suppress_label"):
-                labeled_nodes.add(aid)
-                shown_raw = str(nd.get("custom_text") or nd.get("explicit_label") or "")
-                explicit_just = str(nd.get("label_justification") or "").strip()
-                if explicit_just.lower() == "center":
-                    disp_lbl = shown_raw
-                    just = "Center"
-                    tx = float(nd["x"])
-                    ty = float(nd["y"]) + 0.35 * label_size
-                elif explicit_just.lower() in ("left", "right"):
-                    disp_lbl = shown_raw
-                    just = "Right" if explicit_just.lower() == "right" else "Left"
-                    tx = float(nd["x"]) + (0.36 * label_size if just == "Right" else -0.36 * label_size)
-                    ty = float(nd["y"]) + 0.39 * label_size
-                else:
-                    disp_lbl, just, tx, ty = resolve_atom_label_layout(nd, nbr_xs_chk, bond_len=bond_len, label_size=label_size)
-                    nb_ids_g = [x for x in adj.get(aid, []) if x in mol.nodes]
-                    if len(nb_ids_g) == 1:
-                        nb_g = mol.nodes[nb_ids_g[0]]
-                        dx_g = float(nd["x"]) - float(nb_g["x"])
-                        dy_g = float(nd["y"]) - float(nb_g["y"])
-                        len_g = math.hypot(dx_g, dy_g)
-                        if len_g > 1e-4 and dx_g < -0.35 * len_g:
-                            just = "Right"
-                            tx = float(nd["x"]) + 0.36 * label_size
-                            if disp_lbl == shown_raw:
-                                disp_lbl = _flip_superatom_for_left(shown_raw)
-                        elif (
-                            len_g > 1e-4
-                            and abs(dx_g) <= 0.25 * len_g
-                            and shown_raw.strip().startswith("(")
-                            and shown_raw.strip().endswith(")")
-                        ):
-                            disp_lbl = shown_raw.strip()
-                            just = "Center"
-                            tx = float(nd["x"])
-                            ty = float(nd["y"]) + 0.35 * label_size
-                spans = parse_atom_label(
-                    disp_lbl,
-                    default_color_idx=int(nd.get("color_idx", 3)),
-                    default_size=label_size,
-                    label_font_id=int(style.get("label_font_id", 3)),
-                    symbol_font_id=symbol_font_id,
-                    style=style,
-                )
-                chg = int(nd.get("charge", 0) or 0)
-                if chg and not nd.get("suppress_inline_charge"):
-                    spans.append({
-                        "text": _charge_str(chg),
-                        "font": int(style.get("label_font_id", 3)),
-                        "size": label_size,
-                        "face": 64,
-                        "color_idx": int(nd.get("color_idx", 3)),
-                    })
-                runs_l = _runs_from_spans(spans, ctable, label_font_name, symbol_font_id, symbol_font_name)
-                if runs_l:
-                    vt_g = VText(x=sx(tx), y=sy(ty), lines=runs_l, align=just.lower(), halo_fill=None, z=36.0)
-                    resolved_label_vtexts[aid] = vt_g
-                    gbox = _estimate_vtext_glyph_box(runs_l, vt_g.align, vt_g.x, vt_g.y, label_size)
-                    if gbox is not None:
-                        label_boxes[aid] = gbox
+                if res_nd is not None:
+                    labeled_nodes.add(aid)
+                    tx_n = float(nd["x"]) + res_nd.anchor_offset[0]
+                    ty_n = float(nd["y"]) + res_nd.anchor_offset[1]
+                    spans = label_runs_to_spans(
+                        res_nd.display_runs,
+                        color_idx=int(nd.get("color_idx", 3)),
+                        font_size=label_size,
+                        label_font_id=int(style.get("label_font_id", 3)),
+                        symbol_font_id=symbol_font_id,
+                    )
+                    runs_l = _runs_from_spans(spans, ctable, label_font_name, symbol_font_id, symbol_font_name)
+                    if runs_l:
+                        vt_n = VText(
+                            x=sx(tx_n),
+                            y=sy(ty_n),
+                            lines=runs_l,
+                            align=res_nd.justification.lower(),
+                            halo_fill=None,
+                            z=36.0,
+                        )
+                        resolved_label_vtexts[aid] = vt_n
+                        gbox = _estimate_vtext_glyph_box(runs_l, vt_n.align, vt_n.x, vt_n.y, label_size)
+                        if gbox is not None:
+                            label_boxes[aid] = gbox
             elif not nd.get("suppress_label"):
-                nbr_pts_chk = [(float(mol.nodes[x]["x"]), float(mol.nodes[x]["y"])) for x in adj.get(aid, []) if x in mol.nodes]
                 res_chk = _heteroatom_display(
                     nd, inc_bonds_map.get(aid, []), nbr_xs_chk, ctable, label_font_name, label_size, nbr_pts=nbr_pts_chk
                 )
@@ -1754,6 +2092,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                             h_dir_map[aid] = 1
                         elif align_h == "right":
                             h_dir_map[aid] = -1
+        all_scene_label_boxes.extend(label_boxes.values())
 
         # Sphere link stubs
         for sp in mol.spheres:
@@ -2067,10 +2406,75 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 items.append(VArc(points=pts_am, stroke=gcol, width=glw, head_style="", z=46.0))
             elif gkind == "symbol":
                 cx_sm, cy_sm = gr["center"]
-                _emit_symbol_items(
-                    items, sx(cx_sm), sy(cy_sm),
-                    str(gr.get("symbol_type", "Electron")),
-                    float(gr.get("radius", 10.0)), gcol, z=42.0,
+                stype_sm = str(gr.get("symbol_type", "Electron"))
+                if "lonepair" in stype_sm.lower() or "lone_pair" in stype_sm.lower():
+                    _, lp1, lp2, _, lp_r = resolve_lone_pair_geometry(gr, bond_len=bond_len)
+                    items.append(VDot(cx=sx(lp1[0]), cy=sy(lp1[1]), r=lp_r, fill=gcol, z=42.0))
+                    items.append(VDot(cx=sx(lp2[0]), cy=sy(lp2[1]), r=lp_r, fill=gcol, z=42.0))
+                else:
+                    _emit_symbol_items(
+                        items, sx(cx_sm), sy(cy_sm),
+                        stype_sm,
+                        float(gr.get("radius", 10.0)), gcol, z=42.0,
+                    )
+            elif gkind == "lone_pair":
+                _, lp1, lp2, _, lp_r = resolve_lone_pair_geometry(gr, bond_len=bond_len)
+                items.append(VDot(cx=sx(lp1[0]), cy=sy(lp1[1]), r=lp_r, fill=gcol, z=42.0))
+                items.append(VDot(cx=sx(lp2[0]), cy=sy(lp2[1]), r=lp_r, fill=gcol, z=42.0))
+            elif gkind in ("highlight_circle", "highlight_oval", "soft_highlight"):
+                cx_hm, cy_hm = gr["center"]
+                r_hm = float(gr.get("radius", 0.48 * bond_len))
+                rx_hm = float(gr.get("rx", r_hm))
+                ry_hm = float(gr.get("ry", r_hm))
+                h_fill, h_op = resolve_highlight_fill_and_opacity(gr, ctable)
+                h_stroke = gr.get("stroke_hex") or gr.get("stroke")
+                items.append(
+                    VOval(
+                        cx=sx(cx_hm),
+                        cy=sy(cy_hm),
+                        rx=rx_hm,
+                        ry=ry_hm,
+                        fill=h_fill,
+                        stroke=str(h_stroke) if h_stroke else None,
+                        stroke_width=float(gr.get("stroke_width", 0.0)) if h_stroke else 0.0,
+                        z=float(gr.get("z", 5.0)),
+                        fill_opacity=h_op,
+                    )
+                )
+            elif gkind in ("highlight_poly", "highlight_polygon", "highlight_ring"):
+                pts_raw_m = gr.get("points") or ()
+                pts_hm = tuple((sx(float(p[0])), sy(float(p[1]))) for p in pts_raw_m if len(p) >= 2)
+                if len(pts_hm) >= 3:
+                    h_fill, h_op = resolve_highlight_fill_and_opacity(gr, ctable)
+                    h_stroke = gr.get("stroke_hex") or gr.get("stroke")
+                    items.append(
+                        VPolygon(
+                            points=pts_hm,
+                            fill=h_fill,
+                            stroke=str(h_stroke) if h_stroke else None,
+                            stroke_width=float(gr.get("stroke_width", 0.0)) if h_stroke else 0.0,
+                            closed=True,
+                            z=float(gr.get("z", 5.0)),
+                            fill_opacity=h_op,
+                        )
+                    )
+            elif gkind == "highlight_rect":
+                h_fill, h_op = resolve_highlight_fill_and_opacity(gr, ctable)
+                rx_rm = float(gr.get("rx", gr.get("corner_radius", 6.0)))
+                items.append(
+                    VRect(
+                        x1=sx(min(float(gr["x0"]), float(gr["x1"]))),
+                        y1=sy(min(float(gr["y0"]), float(gr["y1"]))),
+                        x2=sx(max(float(gr["x0"]), float(gr["x1"]))),
+                        y2=sy(max(float(gr["y0"]), float(gr["y1"]))),
+                        fill=h_fill,
+                        stroke=None,
+                        stroke_width=0.0,
+                        rx=rx_rm,
+                        ry=rx_rm,
+                        z=float(gr.get("z", 5.0)),
+                        fill_opacity=h_op,
+                    )
                 )
         for cap in getattr(mol, "captions", []):
             csz_mc = float(cap.get("size", label_size))
@@ -2095,8 +2499,9 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                     )
                 )
 
-    # 5. Scene arrows (straight, equilibrium HalfLeft, retro/hollow, no_go slashes, and curved arcs!)
-    for arr in scene.arrows:
+    # 5. Scene arrows (straight, equilibrium / unequal equilibrium HalfLeft, fishhook, retro/hollow, no_go slashes, and curved arcs!)
+    for raw_arr in scene.arrows:
+      for arr in expand_scene_arrow_specs(raw_arr):
         acol = _resolve_color_hex(int(arr.get("color_idx", 3)), ctable)
         lw_a = float(arr.get("line_width", 1.5))
         lt_a = str(arr.get("line_type", "")).lower()
@@ -2117,6 +2522,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         h_wid = 4.2 * hscale
 
         if arr.get("angular_size") is not None and arr.get("center") is not None:
+            is_fishhook_arc = ht_a.lower() in ("halfleft", "halfright")
             items.append(
                 _build_varc_from_spec(
                     arr,
@@ -2126,8 +2532,8 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                     width=lw_a,
                     dash=dash_a,
                     head_style=ht_a,
-                    head_size=h_size * 0.88,
-                    head_width=h_wid * 0.88,
+                    head_size=h_size * (0.96 if is_fishhook_arc else 0.88),
+                    head_width=h_wid * (1.12 if is_fishhook_arc else 0.88),
                     z=50.0,
                 )
             )
@@ -2183,6 +2589,17 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 )
             )
 
+    _polish_cramped_curved_arrows(items, all_scene_label_boxes, start_idx=0)
+    if not has_slide_frame:
+        doc_w, doc_h = _ensure_items_within_viewbox(
+            items,
+            doc_w,
+            doc_h,
+            start_idx=0,
+            y_offset=0.0,
+            pad=max(6.0, min(eff_pad, 10.0)),
+            default_label_size=label_size,
+        )
     return VectorDoc(width=doc_w, height=doc_h, bg=bg_hex, items=tuple(items))
 
 
@@ -2283,21 +2700,25 @@ def _render_cdxml_page_into(
     raw_xs: List[float] = []
     raw_ys: List[float] = []
 
-    def _iter_visible_bbox_elems(parent: ET.Element, parent_tag: str = ""):
+    def _iter_visible_bbox_elems(parent: ET.Element, parent_tag: str = "", parent_elem: Optional[ET.Element] = None):
         for ch in parent:
-            yield ch, parent_tag
+            yield ch, parent_tag, parent_elem
             if ch.tag == "n" and ch.attrib.get("NodeType") == "Fragment":
                 # Folded superatoms display only their <t> label, not their hidden inner <fragment> atoms
                 for sub_ch in ch:
                     if sub_ch.tag != "fragment":
-                        yield sub_ch, "n"
-                        yield from _iter_visible_bbox_elems(sub_ch, sub_ch.tag)
+                        yield sub_ch, "n", ch
+                        yield from _iter_visible_bbox_elems(sub_ch, sub_ch.tag, sub_ch)
             else:
-                yield from _iter_visible_bbox_elems(ch, ch.tag)
+                yield from _iter_visible_bbox_elems(ch, ch.tag, ch)
 
-    for elem, p_tag in _iter_visible_bbox_elems(page):
-        if "p" in elem.attrib:
-            px, py = _parse_xy_str(elem.attrib["p"])
+    page_item_start = len(items)
+    for elem, p_tag, p_elem in _iter_visible_bbox_elems(page):
+        p_attr_raw = elem.attrib.get("p")
+        if (not p_attr_raw) and elem.tag == "t" and p_elem is not None and "p" in p_elem.attrib:
+            p_attr_raw = p_elem.attrib.get("p")
+        if p_attr_raw:
+            px, py = _parse_xy_str(p_attr_raw)
             raw_xs.append(px)
             raw_ys.append(py)
             if elem.tag == "t":
@@ -2305,31 +2726,47 @@ def _render_cdxml_page_into(
                     elem.attrib.get("Justification")
                     or elem.attrib.get("LabelJustification")
                     or elem.attrib.get("LabelAlignment")
+                    or (p_elem.attrib.get("LabelJustification") if p_elem is not None else None)
+                    or (p_elem.attrib.get("LabelAlignment") if p_elem is not None else None)
                     or ""
                 ).strip().lower()
                 t_just = raw_tj if raw_tj in ("left", "right", "center") else ""
                 line_ws: List[float] = [0.0]
+                line_runs_bb: List[List[VTextRun]] = [[]]
                 max_sz_t = 0.0
                 for s_el in elem.findall(".//s"):
                     stxt = s_el.text or ""
                     ssz = float(s_el.attrib.get("size", label_size))
                     sfc = int(s_el.attrib.get("face", "0"))
                     max_sz_t = max(max_sz_t, ssz)
-                    eff_sz = ssz * (0.72 if ((sfc & 96) in (32, 64)) else 1.0)
+                    scr_bb = "normal" if ((sfc & 96) == 96) else ("super" if (sfc & 64) else ("sub" if (sfc & 32) else "normal"))
+                    eff_sz = ssz * (0.72 if scr_bb in ("sub", "super") else 1.0)
+                    bold_bb = bool(sfc & 1)
+                    bold_mul = 1.06 if bold_bb else 1.0
                     parts_t = stxt.split("\n")
                     for idx_pt, part_t in enumerate(parts_t):
                         if idx_pt > 0:
                             line_ws.append(0.0)
-                        line_ws[-1] += len(part_t) * 0.58 * eff_sz
+                            line_runs_bb.append([])
+                        if part_t:
+                            line_ws[-1] += sum(estimate_char_width(ch, eff_sz) * bold_mul for ch in part_t)
+                            line_runs_bb[-1].append(VTextRun(text=part_t, size=ssz, bold=bold_bb, script=scr_bb))
                 tw_t = max(line_ws) if line_ws else 0.0
+                right_ext_t = max(
+                    (
+                        w_ln + right_aligned_left_ink_buffer(lr_ln, max_sz_t or label_size)
+                        for w_ln, lr_ln in zip(line_ws, line_runs_bb)
+                    ),
+                    default=tw_t,
+                )
                 if tw_t > 0.5:
                     if t_just == "right":
-                        raw_xs.append(px - tw_t)
+                        raw_xs.append(px - max(tw_t, right_ext_t) - 2.0)
                     elif t_just == "center":
                         raw_xs.extend([px - 0.5 * tw_t, px + 0.5 * tw_t])
                     elif not t_just and p_tag == "n":
                         # Node <t> without explicit justification may infer Right or Left from incident bond
-                        raw_xs.extend([px - tw_t, px + tw_t])
+                        raw_xs.extend([px - max(tw_t, right_ext_t) - 2.0, px + tw_t])
                     else:
                         raw_xs.append(px + tw_t)
                 if max_sz_t > 0.0:
@@ -2338,6 +2775,11 @@ def _render_cdxml_page_into(
                         raw_ys.append(py + 0.50 * max_sz_t)
                     if len(line_ws) > 1:
                         raw_ys.append(py + (len(line_ws) - 1) * 1.24 * max_sz_t + 0.25 * max_sz_t)
+        if "CurvePoints" in elem.attrib:
+            c_vals = [float(v) for v in elem.attrib["CurvePoints"].strip().split()]
+            for ci in range(0, len(c_vals) - 1, 2):
+                raw_xs.append(c_vals[ci])
+                raw_ys.append(c_vals[ci + 1])
         if "BoundingBox" in elem.attrib:
             bx0, by0, bx1, by1 = _parse_bbox_str(elem.attrib["BoundingBox"])
             raw_xs.extend([bx0, bx1])
@@ -2387,37 +2829,9 @@ def _render_cdxml_page_into(
         return y - oy
 
     def _expand_chem_run(r: VTextRun) -> List[VTextRun]:
-        if r.is_symbol or r.script != "normal":
+        if r.is_symbol or r.script != "normal" or not r.text:
             return [r]
-        if not any(ch.isdigit() for ch in r.text) and "Rf" not in r.text:
-            return [r]
-        base_face = (1 if r.bold else 0) | (2 if r.italic else 0)
-        spans_sub = parse_atom_label(
-            r.text,
-            default_color_idx=3,
-            default_size=r.size,
-            style={"label_font_id": 3, "symbol_font_id": 7, "color_indices": {}},
-        )
-        if not spans_sub:
-            return [r]
-        out_r: List[VTextRun] = []
-        for sp in spans_sub:
-            fc_s = int(sp.get("face", 0)) | base_face
-            is_sym_s = int(sp.get("font", 3)) == 7
-            scr_s = "super" if (fc_s & 64) else ("sub" if (fc_s & 32) else "normal")
-            out_r.append(
-                VTextRun(
-                    text=str(sp.get("text", "")),
-                    font_family="Symbol" if is_sym_s else r.font_family,
-                    size=r.size,
-                    color=r.color,
-                    bold=bool(fc_s & 1),
-                    italic=bool(fc_s & 2),
-                    script=scr_s,
-                    is_symbol=is_sym_s,
-                )
-            )
-        return out_r or [r]
+        return _expand_formula_run(r)
 
     def _norm_just(val: Optional[str]) -> str:
         s = str(val or "").strip().lower()
@@ -2589,6 +3003,7 @@ def _render_cdxml_page_into(
 
     explicit_electron_pts: List[Tuple[float, float]] = []
     explicit_circle_charge_pts: List[Tuple[float, float]] = []
+    all_page_label_boxes: List[Tuple[float, float, float, float]] = []
     for pc in page_children:
         if pc.tag == "graphic" and pc.attrib.get("GraphicType") == "Symbol":
             st_pc = pc.attrib.get("SymbolType", "Electron").lower()
@@ -2642,15 +3057,26 @@ def _render_cdxml_page_into(
                 else:
                     items.append(VLine(sx(x0), sy(y0), sx(x1), sy(y1), stroke=col_c, width=lw_g, dash=dash_g, z=20.0 + z_el * 1e-4))
             elif gtype == "Oval":
-                cx, cy = _parse_xy_str(child.attrib.get("Center3D"))
-                mx, my = _parse_xy_str(child.attrib.get("MajorAxisEnd3D"))
-                nx_o, ny_o = _parse_xy_str(child.attrib.get("MinorAxisEnd3D"))
-                rx_o = math.hypot(mx - cx, my - cy)
-                ry_o = math.hypot(nx_o - cx, ny_o - cy) or rx_o
+                if "Center3D" in child.attrib and "MajorAxisEnd3D" in child.attrib:
+                    cx, cy = _parse_xy_str(child.attrib.get("Center3D"))
+                    mx, my = _parse_xy_str(child.attrib.get("MajorAxisEnd3D"))
+                    rx_o = math.hypot(mx - cx, my - cy)
+                    if "MinorAxisEnd3D" in child.attrib:
+                        nx_o, ny_o = _parse_xy_str(child.attrib.get("MinorAxisEnd3D"))
+                        ry_o = math.hypot(nx_o - cx, ny_o - cy) or rx_o
+                    else:
+                        ry_o = rx_o
+                else:
+                    bx0, by0, bx1, by1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
+                    cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                    rx_o = 0.5 * abs(bx1 - bx0)
+                    ry_o = 0.5 * abs(by1 - by0) or rx_o
                 ot = child.attrib.get("OvalType", "").lower()
                 ft = child.attrib.get("FillType", "").lower()
                 is_sh = ("shaded" in ot) or ("shaded" in ft)
-                is_fl = ("filled" in ot) or is_sh
+                is_fl = ("filled" in ot) or ("solid" in ft) or is_sh
+                is_soft_hl = is_fl and (not is_sh) and ("solid" in ft) and (col_c.upper() in ("#FDE68A", "#BAE6FD", "#FECDD3", "#BBF7D0", "#DDD6FE", "#FED7AA") or "fillopacity" in {k.lower() for k in child.attrib})
+                hl_op = float(child.attrib.get("FillOpacity", "0.30")) if is_soft_hl else 1.0
                 items.append(
                     VOval(
                         sx(cx), sy(cy), rx_o, ry_o,
@@ -2658,9 +3084,34 @@ def _render_cdxml_page_into(
                         stroke=None if is_fl else col_c,
                         stroke_width=0.0 if is_fl else lw_g,
                         gradient_sphere=is_sh,
-                        z=(32.0 + min(3.5, z_el * 1e-4)) if is_sh else (12.0 if is_fl else 22.0),
+                        z=(32.0 + min(3.5, z_el * 1e-4)) if is_sh else (5.0 if is_soft_hl else (12.0 if is_fl else 22.0)),
+                        fill_opacity=hl_op,
                     )
                 )
+            elif gtype == "Polygon":
+                pts_poly: List[Tuple[float, float]] = []
+                if "CurvePoints" in child.attrib:
+                    cv = [float(v) for v in child.attrib["CurvePoints"].strip().split()]
+                    for ci in range(0, len(cv) - 1, 2):
+                        pts_poly.append((sx(cv[ci]), sy(cv[ci + 1])))
+                elif "BoundingBox" in child.attrib:
+                    px0, py0, px1, py1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
+                    pts_poly = [(sx(px0), sy(py0)), (sx(px1), sy(py0)), (sx(px1), sy(py1)), (sx(px0), sy(py1))]
+                if len(pts_poly) >= 3:
+                    ft_p = child.attrib.get("FillType", "").lower()
+                    is_fl_p = ("solid" in ft_p) or ("filled" in ft_p) or not ft_p
+                    op_p = float(child.attrib.get("FillOpacity", "0.30")) if is_fl_p else 1.0
+                    items.append(
+                        VPolygon(
+                            points=tuple(pts_poly),
+                            fill=col_c if is_fl_p else None,
+                            stroke=None if is_fl_p else col_c,
+                            stroke_width=0.0 if is_fl_p else lw_g,
+                            closed=True,
+                            z=5.0 if is_fl_p else 22.0,
+                            fill_opacity=op_p,
+                        )
+                    )
             elif gtype == "Orbital":
                 cx, cy = _parse_xy_str(child.attrib.get("Center3D"))
                 tx_o, ty_o = _parse_xy_str(child.attrib.get("MajorAxisEnd3D"))
@@ -2704,11 +3155,39 @@ def _render_cdxml_page_into(
                 )
                 items.append(VArc(points=pts, stroke=col_c, width=lw_g, head_style="", z=46.0))
             elif gtype == "Symbol":
-                x0, y0, x1, _ = _parse_bbox_str(child.attrib.get("BoundingBox"))
+                x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
                 stype_c = child.attrib.get("SymbolType", "Electron")
                 if "electron" in stype_c.lower():
                     explicit_electron_pts.append((sx(x0), sy(y0)))
-                _emit_symbol_items(items, sx(x0), sy(y0), stype_c, abs(x1 - x0) or 10.0, col_c, z=42.0)
+                if "lonepair" in stype_c.lower() or "lone_pair" in stype_c.lower():
+                    tdx_lp, tdy_lp = x1 - x0, y1 - y0
+                    tlen_lp = math.hypot(tdx_lp, tdy_lp)
+                    tan_lp = (tdx_lp / tlen_lp, tdy_lp / tlen_lp) if tlen_lp > 1e-4 else (0.0, 1.0)
+                    sp_lp = tlen_lp if 1.5 <= tlen_lp <= 8.0 else 3.2
+                    _emit_symbol_items(items, sx(x0), sy(y0), stype_c, 10.0, col_c, z=42.0, tangent=tan_lp, spacing=sp_lp, dot_radius=1.1)
+                else:
+                    _emit_symbol_items(items, sx(x0), sy(y0), stype_c, abs(x1 - x0) or 10.0, col_c, z=42.0)
+
+        elif child.tag == "curve":
+            if "CurvePoints" in child.attrib:
+                cv = [float(v) for v in child.attrib["CurvePoints"].strip().split()]
+                pts_cv = tuple((sx(cv[ci]), sy(cv[ci + 1])) for ci in range(0, len(cv) - 1, 2))
+                if len(pts_cv) >= 3:
+                    ft_c = child.attrib.get("FillType", "").lower()
+                    is_fl_c = ("solid" in ft_c) or ("filled" in ft_c)
+                    is_closed_c = "closed" in child.attrib.get("CurveType", "").lower() or is_fl_c
+                    lw_c = float(child.attrib.get("LineWidth", line_width))
+                    items.append(
+                        VPolygon(
+                            points=pts_cv,
+                            fill=col_c if is_fl_c else None,
+                            stroke=None if is_fl_c else col_c,
+                            stroke_width=0.0 if is_fl_c else lw_c,
+                            closed=is_closed_c,
+                            z=5.0 if is_fl_c else 22.0,
+                            fill_opacity=0.30 if is_fl_c else 1.0,
+                        )
+                    )
 
         elif child.tag == "orbital":
             cx, cy = _parse_xy_str(child.attrib.get("Center3D"))
@@ -2773,6 +3252,7 @@ def _render_cdxml_page_into(
                     "minor_end": _parse_xy_str(child.attrib["MinorAxisEnd3D"]) if "MinorAxisEnd3D" in child.attrib else (c_pt[0], c_pt[1] + r_arc),
                     "angular_size": float(child.attrib["AngularSize"]),
                 }
+                is_fishhook_c = ht.lower() in ("halfleft", "halfright")
                 items.append(
                     _build_varc_from_spec(
                         arr_spec,
@@ -2782,8 +3262,8 @@ def _render_cdxml_page_into(
                         width=lw_a,
                         dash=dash_a,
                         head_style=ht,
-                        head_size=7.5 * 0.88 * hscale,
-                        head_width=4.2 * 0.88 * hscale,
+                        head_size=7.5 * (0.96 if is_fishhook_c else 0.88) * hscale,
+                        head_width=4.2 * (1.12 if is_fishhook_c else 0.88) * hscale,
                         z=50.0,
                     )
                 )
@@ -2803,7 +3283,7 @@ def _render_cdxml_page_into(
                     )
 
         elif child.tag == "t":
-            lines_t, just_t, tx, ty = _parse_t(child)
+            lines_t, just_t, tx, ty = _parse_t(child, fallback_col=int(child.attrib.get("color", "3")))
             if lines_t:
                 items.append(VText(x=tx, y=ty, lines=lines_t, align=just_t, z=66.0 + z_el * 1e-4))
 
@@ -2919,7 +3399,7 @@ def _render_cdxml_page_into(
                                 inferred_just_n = "center"
                     lines_n, just_n, ntx, nty = _parse_t(
                         t_el_n,
-                        fallback_col=nd["color_idx"],
+                        fallback_col=int(t_el_n.attrib.get("color", nd["color_idx"])),
                         expand_formula_flag=has_explicit_script_n,
                         fallback_xy=(float(nd["x"]), float(nd["y"])),
                         fallback_just=str(nd.get("label_just") or inferred_just_n or ""),
@@ -3085,6 +3565,7 @@ def _render_cdxml_page_into(
                     wide_end_meets_bold=wide_end_bold_f,
                 )
 
+            all_page_label_boxes.extend(label_boxes_f.values())
             for nid, nd in fnodes.items():
                 vt_fn = resolved_f_vtexts.get(nid)
                 if vt_fn is not None:
@@ -3189,4 +3670,14 @@ def _render_cdxml_page_into(
             )
         )
 
+    _polish_cramped_curved_arrows(items, all_page_label_boxes, start_idx=page_item_start)
+    doc_w, doc_h = _ensure_items_within_viewbox(
+        items,
+        doc_w,
+        doc_h,
+        start_idx=page_item_start,
+        y_offset=y_offset,
+        pad=max(6.0, min(pad, 10.0)),
+        default_label_size=label_size,
+    )
     return doc_w, doc_h

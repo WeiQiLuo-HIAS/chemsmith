@@ -362,7 +362,7 @@ def estimate_spans_width_height(spans: List[Dict[str, Any]], default_size: float
     for sp in spans:
         sz = float(sp.get("size", default_size))
         fc = int(sp.get("face", 0))
-        scale = 0.68 if (fc & 96) else 1.0
+        scale = 0.68 if ((fc & 96) in (32, 64)) else 1.0
         parts = str(sp.get("text", "")).split("\n")
         for idx_p, part in enumerate(parts):
             if idx_p > 0:
@@ -481,6 +481,7 @@ _LEFT_CHEM_LABEL_FLIPS: Dict[str, str] = {
     "OR": "RO",
     "OR'": "R'O",
     "OPG": "PGO",
+    "OPg": "PgO",
     "OCF3": "F3CO",
     "OCCl3": "Cl3CO",
     # Sulfur / sulfonyl
@@ -599,12 +600,19 @@ def _looks_like_sub_tail(rest: str) -> bool:
     return len(rest) >= 2 and rest[0] in ("t", "i", "n", "s", "o", "m", "p") and rest[1].isupper()
 
 
+_ALREADY_REVERSED_CHEM_LABELS = frozenset(_LEFT_CHEM_LABEL_FLIPS.values()) | frozenset({
+    "PGO", "PgO", "THPO", "FmocO", "BocO", "CbzO", "AllocO", "TrocO", "nBuO",
+    "OHC", "ON", "O2N", "NC", "HO", "HS", "H2N", "H3C", "F3C", "Cl3C", "BnO",
+    "Ph3P", "Ph3PAu", "PhthN", "ArO", "RO", "R'O", "TolS", "PhS", "MeS", "EtS", "ArS", "RS",
+})
+
+
 def flip_left_chem_label(label: str) -> str:
-    """Flip chemical substituent / organometallic formula for left-attached display (CF3->F3C, AuPPh3->Ph3PAu, OBn->BnO)."""
+    """Flip chemical substituent / organometallic formula for left-attached display (idempotent: CF3->F3C, OPG->PGO, OBn->BnO)."""
     s = str(label or "").strip()
     if not s or len(s) < 2:
         return label
-    if s in _PRESERVE_LTR_CHEM_LABELS or s in _TWO_LETTER_ELEMENTS:
+    if s in _PRESERVE_LTR_CHEM_LABELS or s in _TWO_LETTER_ELEMENTS or s in _ALREADY_REVERSED_CHEM_LABELS:
         return s
     if s in _LEFT_CHEM_LABEL_FLIPS:
         return _LEFT_CHEM_LABEL_FLIPS[s]

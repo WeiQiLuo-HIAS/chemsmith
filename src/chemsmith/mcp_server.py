@@ -1,16 +1,18 @@
-"""Converged 6-tool stdio MCP server & synchronous dispatcher for ChemSmith."""
+"""Converged 7-tool stdio MCP server & synchronous dispatcher for ChemSmith."""
 
 from __future__ import annotations
 
 import asyncio
 import difflib
 import importlib.util
+import inspect
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -62,6 +64,13 @@ _CHEM_DRAW_KEYS = frozenset({
     "style_overrides",
     "scaffolds",
     "alkyne_dir",
+    "conformer",
+    "transform",
+    "fold_hint",
+    "face_toward",
+    "highlight_atoms",
+    "highlight_rings",
+    "hero_bond",
 })
 
 _CHEM_VERIFY_KEYS = frozenset({
@@ -106,6 +115,22 @@ _NORMALIZE_CDXML_KEYS = frozenset({
     "write_png",
 })
 
+_DRAW_WORKBENCH_KEYS = frozenset({
+    "ops",
+    "spec",
+    "out_cdxml",
+    "preset",
+    "canvas",
+    "frame_width_pt",
+    "white_frame",
+    "emit_cdx",
+    "emit_png",
+    "emit_svg",
+    "width_px",
+    "margin_pt",
+    "margin_px",
+})
+
 _CHEM_CATALOG_SECTIONS = frozenset({
     "all",
     "styles",
@@ -114,6 +139,7 @@ _CHEM_CATALOG_SECTIONS = frozenset({
     "scenes",
     "packs",
     "playbooks",
+    "starters",
 })
 
 _SCENE_KIND_ENUM = list(SCENE_KINDS)
@@ -121,6 +147,372 @@ _SCENE_KIND_ENUM = list(SCENE_KINDS)
 _STYLE_PACK_ENUM = list(STYLE_PACK_ENUM)
 
 _SCENE_CATALOG = [dict(entry) for entry in SCENE_CATALOG]
+
+_STYLE_PACK_PRIORITY = (
+    "thesis_minimal",
+    "thesis_clean",
+    "presentation",
+    "standard_acs",
+    "rsc",
+    "angew",
+)
+_MCP_STYLE_PACK_ENUM: List[str] = [
+    "auto",
+    "custom",
+    *[s for s in _STYLE_PACK_PRIORITY if s in _STYLE_PACK_ENUM],
+    *[s for s in _STYLE_PACK_ENUM if s not in _STYLE_PACK_PRIORITY and s not in ("auto", "custom")],
+]
+
+_SCENE_KIND_PRIORITY = (
+    "canvas",
+    "single",
+    "reaction",
+    "catalytic_cycle",
+    "scope_grid",
+    "condition_optimization",
+    "composite",
+    "row",
+    "grid",
+)
+_MCP_SCENE_KIND_ENUM: List[str] = [
+    "auto",
+    "custom",
+    *[k for k in _SCENE_KIND_PRIORITY if k in _SCENE_KIND_ENUM],
+    *[k for k in _SCENE_KIND_ENUM if k not in _SCENE_KIND_PRIORITY and k not in ("auto", "custom")],
+]
+
+_MCP_SUGAR_ENUM: List[str] = [
+    "custom",
+    "D-Glc",
+    "D-Man",
+    "D-Gal",
+    "L-Rha",
+    "L-Fuc",
+    "D-Rib",
+    "D-Xyl",
+    "D-Ara",
+    "D-Manf",
+    "alpha-D-Glcp",
+    "beta-D-Glcp",
+    "alpha-D-Manp",
+    "beta-D-Manp",
+    "alpha-D-Galp",
+    "beta-D-Galp",
+    "alpha-L-Rhap",
+    "alpha-L-Fucp",
+    "beta-D-Ribf",
+    "alpha-D-Araf",
+]
+_MCP_ANOMER_ENUM: List[str] = ["auto", "alpha", "beta", "wavy"]
+_MCP_PG_ENUM: List[str] = [
+    "auto",
+    "custom",
+    "Bn",
+    "Ac",
+    "Bz",
+    "PG",
+    "Me",
+    "TBS",
+    "TMS",
+    "TES",
+    "PMB",
+    "Piv",
+    "OH",
+]
+_MCP_CONFORMER_ENUM: List[str] = [
+    "auto",
+    "none",
+    "chair_4C1",
+    "chair_1C4",
+    "4H3_sideon",
+    "3H4_sideon",
+    "B25",
+    "4E",
+    "furanose_haworth",
+    "furanose_oxo_E3",
+    "furanose_oxo_3E",
+    "furanose_oxo_bicyclic_330",
+    "norbornane",
+    "bicyclo_222",
+    "ferrocene",
+]
+_MCP_TRANSFORM_ENUM: List[str] = [
+    "auto",
+    "none",
+    "rotate_180_h",
+    "rotate_180_v",
+    "mirror_h",
+    "mirror_v",
+    "rotate_30",
+    "rotate_60",
+    "rotate_90",
+    "rotate_120",
+    "rotate_150",
+    "rotate_180",
+]
+_MCP_FOLD_HINT_ENUM: List[str] = [
+    "auto",
+    "none",
+    "pseudo_ring_6",
+    "alkyne_up",
+    "alkyne_down",
+    "extended",
+]
+_MCP_FACE_TOWARD_ENUM: List[str] = ["auto", "right", "left", "up", "down", "arrow"]
+_MCP_ARROW_TYPE_ENUM: List[str] = [
+    "auto",
+    "forward",
+    "equilibrium",
+    "unequal_equilibrium",
+    "resonance",
+    "retrosynthesis",
+    "failed",
+    "dashed",
+]
+_MCP_ALIGN_MODE_ENUM: List[str] = [
+    "left",
+    "right",
+    "center_x",
+    "top",
+    "bottom",
+    "center_y",
+    "ring_center_y",
+    "ring_center_x",
+    "arrow_y",
+    "title_baseline",
+]
+_MCP_DISTRIBUTE_AXIS_ENUM: List[str] = ["horizontal", "vertical"]
+
+_MCP_WORKBENCH_PRESET_ENUM: List[str] = [
+    "auto",
+    "paper",
+    "thesis_a4",
+    "slide_16_9",
+    "custom",
+]
+
+_MCP_WORKBENCH_OP_ENUM: List[str] = [
+    "stamp",
+    "clone",
+    "markush",
+    "clear_site",
+    "clear_charge",
+    "attach",
+    "set_label",
+    "recolor",
+    "dim",
+    "show_terminal_me",
+    "decorate",
+    "flip_h",
+    "flip_v",
+    "rotate",
+    "place",
+    "move",
+    "step",
+    "bracket",
+    "arrow",
+    "curved_arrow",
+    "text",
+    "divider",
+    "align",
+    "distribute",
+    "group",
+]
+
+
+STARTER_CARDS: Dict[str, Dict[str, Any]] = {
+    "organic_reaction": {
+        "title": "General Organic Catalysis Reaction (thesis_minimal + hero_bond)",
+        "when_to_use": "Standard organic coupling, halogenation, or migration reaction with a highlighted newly formed bond.",
+        "recipe": {
+            "output": "organic_reaction.cdxml",
+            "style_pack": "thesis_minimal",
+            "items": [
+                {"smiles": "Brc1ccc(OC)cc1", "title": "1a"},
+                {"smiles": "Nc1ccccc1", "title": "2a"},
+                {
+                    "smiles": "COc1ccc(Nc2ccccc2)cc1",
+                    "title": "3a",
+                    "yield_note": "92% yield",
+                    "hero_bond": {"bond": ["a5", "a6"], "color": "optimal_red"},
+                },
+            ],
+            "scene": {
+                "kind": "reaction",
+                "connectors": [
+                    {"kind": "plus"},
+                    {
+                        "kind": "arrow",
+                        "reagent": "Pd_{2}(dba)_{3} (2 mol%), BINAP",
+                        "condition": "NaO^{t}Bu, toluene, 90 °C",
+                    },
+                ],
+            },
+        },
+    },
+    "radical_mechanism": {
+        "title": "Radical Mechanism (fishhook curved arrow + lone_pair + bracketed intermediate)",
+        "when_to_use": "Homolytic cleavage, radical addition/migration, or single-electron elementary steps.",
+        "recipe": {
+            "output": "radical_mechanism.cdxml",
+            "style_pack": "thesis_minimal",
+            "items": [
+                {"smiles": "BrC(C)(C)C(=O)OC", "title": "Init."},
+                {
+                    "smiles": "C[C](C)C(=O)OC",
+                    "title": "Int. A",
+                    "bracketed": True,
+                    "bracket_charge": "•",
+                },
+            ],
+            "annotations": [
+                {
+                    "kind": "fishhook",
+                    "mol": 0,
+                    "from_bond": [0, 1],
+                    "to_atom": 0,
+                    "curvature": 0.45,
+                },
+                {
+                    "kind": "lone_pair",
+                    "mol": 0,
+                    "atom": 0,
+                    "pairs": 1,
+                },
+            ],
+            "scene": {
+                "kind": "reaction",
+                "arrows": [
+                    {
+                        "reagent": "hν (450 nm)",
+                        "condition": "SET / C–Br homolysis",
+                    }
+                ],
+            },
+        },
+    },
+    "catalytic_cycle_minimal": {
+        "title": "Minimalist Catalytic Cycle (unboxed top catalyst + open center)",
+        "when_to_use": "Thesis or JACS catalytic cycles with an unboxed catalyst at 12 o'clock and clean open center.",
+        "recipe": {
+            "output": "catalytic_cycle_minimal.cdxml",
+            "style_pack": "thesis_minimal",
+            "items": [
+                {"smiles": "C=Cc1ccccc1"},
+                {"smiles": "CC(Br)c1ccccc1"},
+                {"smiles": "CC(OC)c1ccccc1"},
+            ],
+            "scene": {
+                "kind": "catalytic_cycle",
+                "align_common_core": True,
+                "cycle_nodes": [
+                    {"text": "**[Cat.]**", "subtitle": "active species", "box": False},
+                    1,
+                    2,
+                ],
+                "angles_deg": [-90.0, 30.0, 150.0],
+                "steps": [
+                    {"label": "Activation", "in_mol": 0, "in_label": "Alkene"},
+                    {"label": "Substitution"},
+                    {"label": "Turnover", "out_label": "Product"},
+                ],
+            },
+        },
+    },
+    "literature_review_rows": {
+        "title": "Multi-Row Literature Review Stack (align_columns + right citation + yield_note)",
+        "when_to_use": "Comparing prior literature methods in vertically aligned columns with flush-right citations.",
+        "recipe": {
+            "output": "literature_review_rows.cdxml",
+            "style_pack": "thesis_minimal",
+            "items": [
+                {"smiles": "c1ccc(Br)cc1"},
+                {"smiles": "c1ccc(-c2ccccc2)cc1", "yield_note": "88%"},
+                {"smiles": "COc1ccc(Br)cc1"},
+                {"smiles": "COc1ccc(-c2ccccc2)cc1", "yield_note": "94%"},
+            ],
+            "scene": {
+                "kind": "composite",
+                "layout": "col",
+                "align_columns": True,
+                "blocks": [
+                    {
+                        "mol_indices": [0, 1],
+                        "citation": "Org. Lett. 2021, 23, 4120",
+                        "scene": {
+                            "kind": "reaction",
+                            "arrows": [{"reagent": "PhB(OH)_{2}, Pd(PPh_{3})_{4}", "condition": "K_{2}CO_{3}, 80 °C"}],
+                        },
+                    },
+                    {
+                        "mol_indices": [2, 3],
+                        "citation": "J. Am. Chem. Soc. 2023, 145, 9812",
+                        "scene": {
+                            "kind": "reaction",
+                            "arrows": [{"reagent": "PhB(OH)_{2}, NiCl_{2}(dppf)", "condition": "K_{3}PO_{4}, 60 °C"}],
+                        },
+                    },
+                ],
+            },
+        },
+    },
+    "clone_scope_matrix": {
+        "title": "Clone + Edits Substrate Scope Matrix (sugar_spec + pose inheritance)",
+        "when_to_use": "Substrate scope tables where derivatives inherit the exact ring pose of a base scaffold.",
+        "recipe": {
+            "output": "clone_scope_matrix.cdxml",
+            "style_pack": "thesis_minimal",
+            "items": [
+                {
+                    "id": "base",
+                    "sugar_spec": {
+                        "sugar": "D-Glc",
+                        "anomer": "beta",
+                        "subs": {"C1": "OMe", "C2": "OBn", "C3": "OBn", "C4": "OBn", "C6": "OBn"},
+                    },
+                    "title": "3a (91%)",
+                },
+                {
+                    "clone": "base",
+                    "edits": [{"replace_site": "C1", "group": "OEt", "stereo": "beta", "hero_bond": "#6A6199"}],
+                    "title": "3b (87%)",
+                },
+                {
+                    "clone": "base",
+                    "edits": [{"replace_site": "C1", "group": "SPh", "stereo": "alpha", "hero_bond": "#6A6199"}],
+                    "title": "3c (84%)",
+                },
+            ],
+            "scene": {"kind": "scope_grid", "cols": 3},
+        },
+    },
+    "custom_canvas_align": {
+        "title": "Custom Canvas + Clone + ChemDraw Align & Distribute",
+        "when_to_use": "Arbitrary 2D topologies requiring exact ChemDraw Align (left/center_y/ring_center_y) and equal-gap Distribute.",
+        "recipe": {
+            "output": "custom_canvas_align.cdxml",
+            "style_pack": "thesis_minimal",
+            "scene": {
+                "kind": "canvas",
+                "blocks": [
+                    {"id": "start", "smiles": "C1=CCCCC1", "x_bl": 0.0, "y_bl": 0.0, "title": "1"},
+                    {"id": "mid", "smiles": "C1CCC2OC2C1", "x_bl": 6.0, "y_bl": 0.8, "title": "2"},
+                    {"id": "prod", "smiles": "O[C@@H]1CCCC[C@H]1O", "x_bl": 13.0, "y_bl": -0.6, "title": "3"},
+                ],
+                "align_rules": [
+                    {"targets": ["start", "mid", "prod"], "mode": "center_y"},
+                ],
+                "distribute_rules": [
+                    {"targets": ["start", "mid", "prod"], "axis": "horizontal"},
+                ],
+                "arrows": [
+                    {"from": "start", "to": "mid", "reagent": "mCPBA"},
+                    {"from": "mid", "to": "prod", "arrow_type": "unequal_equilibrium", "reagent": "H_{3}O^{+}"},
+                ],
+            },
+        },
+    },
+}
 
 
 def _json_safe(obj: Any) -> Any:
@@ -141,13 +533,19 @@ def _check_unknown_mcp_params(
     allowed_sorted = sorted(allowed)
     for k in args:
         if k not in allowed:
-            close = difflib.get_close_matches(str(k), allowed_sorted, n=1, cutoff=0.55)
-            hint = f" Did you mean '{close[0]}'?" if close else ""
+            close = difflib.get_close_matches(str(k), allowed_sorted, n=2, cutoff=0.55)
+            if len(close) == 1:
+                hint = f" Did you mean '{close[0]}'?"
+            elif len(close) >= 2:
+                hint = f" Did you mean '{close[0]}'? (or '{close[1]}')"
+            else:
+                hint = ""
             return {
                 "ok": False,
                 "error": (
                     f"Unknown parameter '{k}' for {tool_name}.{hint} "
-                    f"Allowed parameters: {', '.join(allowed_sorted)}"
+                    f"Allowed parameters: {', '.join(allowed_sorted)}. "
+                    f"Tip: call chem_catalog(section='starters') for copy-paste templates."
                 ),
             }
     return None
@@ -204,11 +602,24 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
         intent_dict = dict(args.get("intent") or {})
         scene = dict(intent_dict.get("scene") or {})
         if args.get("kind") is not None:
-            scene["kind"] = str(args["kind"])
+            raw_kind_s = str(args["kind"]).strip()
+            if raw_kind_s.lower() != "auto":
+                scene["kind"] = raw_kind_s
         sp_raw = args.get("style_pack") if args.get("style_pack") is not None else args.get("style")
         if sp_raw is not None:
             intent_dict["style_pack"] = normalize_style_pack_value(str(sp_raw), scene=scene)
-        for top_ik in ("style_overrides", "scaffolds", "alkyne_dir"):
+        for top_ik in (
+            "style_overrides",
+            "scaffolds",
+            "alkyne_dir",
+            "conformer",
+            "transform",
+            "fold_hint",
+            "face_toward",
+            "highlight_atoms",
+            "highlight_rings",
+            "hero_bond",
+        ):
             if args.get(top_ik) is not None and top_ik not in intent_dict:
                 intent_dict[top_ik] = args[top_ik]
 
@@ -346,6 +757,12 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                 return {"ok": True, "playbooks": get_playbooks(str(args.get("genre", "all")))}
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
+        if sec == "starters":
+            return {
+                "ok": True,
+                "starter_names": list(STARTER_CARDS.keys()),
+                "starters": deepcopy(STARTER_CARDS),
+            }
 
         bundle = load_packs(include_user_packs=bool(args.get("include_user_packs", True)))
         out: Dict[str, Any] = {"ok": True}
@@ -382,6 +799,7 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
             out["scenes"] = _SCENE_CATALOG
         if sec == "all":
             out["playbook_genres"] = list(PLAYBOOK_GENRES)
+            out["starter_names"] = list(STARTER_CARDS.keys())
         return out
 
     if name == "chem_stoich":
@@ -429,6 +847,137 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
             return {k: v for k, v in res_norm.items() if k != "cdxml_text"}
         return res_norm
 
+    if name == "draw_workbench":
+        if not args:
+            return {
+                "ok": False,
+                "error": (
+                    "draw_workbench requires 'ops' + 'out_cdxml' (or 'spec' containing an 'ops' list and 'output')."
+                ),
+            }
+        err = _check_unknown_mcp_params(args, _DRAW_WORKBENCH_KEYS, "draw_workbench")
+        if err is not None:
+            return err
+
+        from .workbench.ops import run_workbench_ops
+
+        raw_spec = args.get("spec")
+        if raw_spec is not None:
+            if isinstance(raw_spec, dict):
+                spec_dict: Dict[str, Any] = deepcopy(raw_spec)
+            elif isinstance(raw_spec, str):
+                sp_path = Path(raw_spec).expanduser()
+                if sp_path.is_file():
+                    spec_dict = json.loads(sp_path.read_text(encoding="utf-8"))
+                else:
+                    spec_dict = json.loads(raw_spec)
+                if not isinstance(spec_dict, dict):
+                    return {"ok": False, "error": "draw_workbench 'spec' must decode to a JSON object."}
+            else:
+                return {"ok": False, "error": "draw_workbench 'spec' must be a dict, JSON string, or file path."}
+        else:
+            spec_dict = {}
+
+        if args.get("ops") is not None:
+            spec_dict["ops"] = deepcopy(args["ops"])
+
+        if args.get("canvas") is not None:
+            if not isinstance(args["canvas"], dict):
+                return {"ok": False, "error": "draw_workbench 'canvas' must be an object."}
+            merged_cv = dict(spec_dict.get("canvas") or {})
+            merged_cv.update(args["canvas"])
+            spec_dict["canvas"] = merged_cv
+
+        raw_preset = args.get("preset") if args.get("preset") is not None else spec_dict.get("preset")
+        resolved_preset: Optional[str] = None
+        if raw_preset is not None:
+            preset_str = str(raw_preset).strip().lower()
+            if preset_str not in _MCP_WORKBENCH_PRESET_ENUM:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Unknown preset '{raw_preset}' for draw_workbench. "
+                        f"Allowed presets: {', '.join(_MCP_WORKBENCH_PRESET_ENUM)}."
+                    ),
+                }
+            if preset_str == "auto":
+                resolved_preset = "paper"
+            elif preset_str == "custom":
+                resolved_preset = None
+            else:
+                resolved_preset = preset_str
+        else:
+            resolved_preset = "paper"
+
+        if resolved_preset is not None:
+            spec_dict["preset"] = resolved_preset
+            cv_cfg = dict(spec_dict.get("canvas") or {})
+            cv_cfg.setdefault("preset", resolved_preset)
+            spec_dict["canvas"] = cv_cfg
+        else:
+            spec_dict.pop("preset", None)
+
+        frame_w_raw = (
+            args["frame_width_pt"]
+            if args.get("frame_width_pt") is not None
+            else spec_dict.get("frame_width_pt")
+        )
+        frame_w_val = float(frame_w_raw) if frame_w_raw is not None else None
+        if frame_w_val is not None:
+            spec_dict["frame_width_pt"] = frame_w_val
+
+        white_frame_val = (
+            bool(args["white_frame"])
+            if args.get("white_frame") is not None
+            else bool(spec_dict.get("white_frame", True))
+        )
+        spec_dict["white_frame"] = white_frame_val
+
+        emit_cdx_val = (
+            bool(args["emit_cdx"])
+            if args.get("emit_cdx") is not None
+            else bool(spec_dict.get("emit_cdx", True))
+        )
+        emit_png_val = (
+            bool(args["emit_png"])
+            if args.get("emit_png") is not None
+            else bool(spec_dict.get("emit_png", True))
+        )
+        emit_svg_val = (
+            bool(args["emit_svg"])
+            if args.get("emit_svg") is not None
+            else bool(spec_dict.get("emit_svg", False))
+        )
+
+        wb_kwargs: Dict[str, Any] = {
+            "emit_cdx": emit_cdx_val,
+            "emit_png": emit_png_val,
+            "emit_svg": emit_svg_val,
+        }
+        if args.get("width_px") is not None:
+            wb_kwargs["width_px"] = int(args["width_px"])
+        if args.get("margin_pt") is not None:
+            wb_kwargs["margin_pt"] = float(args["margin_pt"])
+        if args.get("margin_px") is not None:
+            wb_kwargs["margin_px"] = int(args["margin_px"])
+
+        sig_params = inspect.signature(run_workbench_ops).parameters
+        if "preset" in sig_params and resolved_preset is not None:
+            wb_kwargs["preset"] = resolved_preset
+        if "frame_width_pt" in sig_params and frame_w_val is not None:
+            wb_kwargs["frame_width_pt"] = frame_w_val
+        if "white_frame" in sig_params:
+            wb_kwargs["white_frame"] = white_frame_val
+
+        try:
+            return run_workbench_ops(
+                spec_dict,
+                out_cdxml=args.get("out_cdxml"),
+                **wb_kwargs,
+            )
+        except (ValueError, TypeError, KeyError, FileNotFoundError) as exc:
+            return {"ok": False, "error": str(exc)}
+
     raise ValueError(f"Unknown ChemSmith MCP tool: {name!r}")
 
 
@@ -457,6 +1006,7 @@ def run_mcp_stdio_handshake(timeout_sec: float = 15.0) -> Dict[str, Any]:
     """Run an interactive stdio JSON-RPC initialize + tools/list handshake."""
     expected_tools = {
         "chem_draw",
+        "draw_workbench",
         "chem_verify",
         "chem_read",
         "chem_catalog",
@@ -582,11 +1132,13 @@ def _selftest_mcp_stdio() -> Dict[str, Any]:
 
 
 def selftest() -> Dict[str, Any]:
-    """Verify all 6 converged MCP tools and live stdio MCP handshake end-to-end."""
+    """Verify all 7 converged MCP tools and live stdio MCP handshake end-to-end."""
     with tempfile.TemporaryDirectory(prefix="chemsmith_mcp_test_") as tmp:
         cdxml_p = Path(tmp) / "selftest_glc.cdxml"
+        wb_cdxml_p = Path(tmp) / "selftest_wb.cdxml"
         cat_res = dispatch_tool("chem_catalog", {"section": "all"})
         pb_res = dispatch_tool("chem_catalog", {"section": "playbooks", "genre": "all"})
+        starters_res = dispatch_tool("chem_catalog", {"section": "starters"})
         stoich_res = dispatch_tool(
             "chem_stoich",
             {
@@ -647,18 +1199,49 @@ def selftest() -> Dict[str, Any]:
                 "write_cdx": True,
             },
         )
+        wb_res = dispatch_tool(
+            "draw_workbench",
+            {
+                "preset": "auto",
+                "out_cdxml": str(wb_cdxml_p),
+                "emit_cdx": True,
+                "emit_png": True,
+                "ops": [
+                    {"op": "stamp", "as": "ph", "smiles": "c1ccccc1"},
+                    {"op": "place", "mol": "ph", "as": "h_ph", "x": 0.0, "y": 0.0},
+                ],
+            },
+        )
 
         pb_ok = bool(
             pb_res.get("ok")
             and all(g in (pb_res.get("playbooks") or {}) for g in PLAYBOOK_GENRES)
         )
-        stoich_ok = bool(stoich_res.get("ok"))
+        starters_ok = bool(
+            starters_res.get("ok")
+            and len(starters_res.get("starters") or {}) == len(STARTER_CARDS)
+        )
+        stoich_ok = bool(
+            stoich_res.get("ok")
+            and all(
+                isinstance(e.get("hrms"), dict) and "[M+Na]+" in e["hrms"]
+                for e in (stoich_res.get("entries") or [])
+            )
+        )
         norm_ok = bool(norm_res.get("ok") and norm_p.is_file() and norm_p.with_suffix(".cdx").is_file())
+        wb_ok = bool(
+            wb_res.get("ok")
+            and wb_cdxml_p.is_file()
+            and wb_cdxml_p.with_suffix(".cdx").is_file()
+            and wb_cdxml_p.with_suffix(".png").is_file()
+        )
         tools_ok = bool(
             cat_res.get("ok")
             and pb_ok
+            and starters_ok
             and stoich_ok
             and draw_res.get("ok")
+            and wb_ok
             and ver_res.get("ok")
             and read_res.get("ok")
             and norm_ok
@@ -667,9 +1250,12 @@ def selftest() -> Dict[str, Any]:
             "ok": tools_ok,
             "catalog_styles": sorted((cat_res.get("styles") or {}).keys()),
             "playbook_genres": list(cat_res.get("playbook_genres") or []),
+            "starter_names": list(starters_res.get("starter_names") or []),
             "playbooks_ok": pb_ok,
+            "starters_ok": starters_ok,
             "stoich_ok": stoich_ok,
             "draw_ok": draw_res.get("ok"),
+            "workbench_ok": wb_ok,
             "verify_ok": ver_res.get("ok"),
             "read_mol_count": len(read_res.get("molecules", [])),
             "normalize_ok": norm_ok,
@@ -693,8 +1279,15 @@ def create_server():
         Tool(
             name="chem_draw",
             description=(
-                "Draw SMILES, sugar_spec, ChemIR(s), reactants/products, or a declarative YAML/JSON recipe into strict "
-                "CDXML, SVG, and PNG, running chemical identity (Gate 1) and geometry/hygiene (Gate 2) checks."
+                "Quick declarative chemistry drawing tool for single molecules, textbook starter cards "
+                "(via chem_catalog(section='starters')), and standard one-step reactions/scope tables. "
+                "NEVER hand-write raw CDXML/SVG/matplotlib/RDKit-Draw scripts. "
+                "Tool selection: use `chem_draw` for quick single molecules or textbook starter cards; "
+                "use **`draw_workbench`** for custom multi-step schemes, forked mechanisms, parallel dual paths, "
+                "multi-panel reviews, group-meeting slides, or whenever you want exact ChemDraw site editing & "
+                "object alignment. Renders SMILES, sugar_spec, ChemIR(s), reactants/products, or a declarative "
+                "YAML/JSON recipe into verified CDXML/CDX/SVG/PNG with chemical identity (Gate 1) and "
+                "geometry/hygiene (Gate 2) checks."
             ),
             inputSchema={
                 "type": "object",
@@ -702,10 +1295,34 @@ def create_server():
                     "recipe": {"type": ["object", "string"], "description": "Recipe dict, YAML/JSON string, or file path"},
                     "out_cdxml": {"type": "string", "description": "Output .cdxml path"},
                     "smiles": {"type": "string", "description": "Input SMILES string for single molecule"},
-                    "sugar_spec": {"type": "object", "description": "Carbohydrate SugarSpec dict"},
+                    "sugar_spec": {
+                        "type": "object",
+                        "description": "Carbohydrate SugarSpec dict (use 'custom' or any monosaccharide code)",
+                        "properties": {
+                            "sugar": {
+                                "type": "string",
+                                "enum": _MCP_SUGAR_ENUM,
+                                "description": "Monosaccharide scaffold ('custom' first for custom/disaccharide specs)",
+                            },
+                            "anomer": {
+                                "type": "string",
+                                "enum": _MCP_ANOMER_ENUM,
+                                "description": "Anomeric configuration ('auto' | 'alpha' | 'beta' | 'wavy')",
+                            },
+                            "pg": {
+                                "type": "string",
+                                "enum": _MCP_PG_ENUM,
+                                "description": "Default protecting group ('auto' | 'custom' | Bn/Ac/Bz/TBS/...)",
+                            },
+                            "subs": {
+                                "type": "object",
+                                "description": "Position-to-substituent map, e.g. {'C1': 'OMe', 'C2': 'OBn', 'C6': 'OTBS'}",
+                            },
+                        },
+                    },
                     "ir": {"type": "object", "description": "Pre-built ChemIR dict"},
                     "generic_haworth": {"type": "object", "description": "Truncated generic 5/6-ring Haworth primitive spec"},
-                    "items": {"type": "array", "items": {"type": "object"}, "description": "List of molecule items"},
+                    "items": {"type": "array", "items": {"type": "object"}, "description": "List of molecule items (supports id/clone/edits/transform/fold_hint/highlight_atoms/highlight_rings/hero_bond)"},
                     "reactants": {
                         "type": "array",
                         "items": {"type": ["object", "string"]},
@@ -723,18 +1340,18 @@ def create_server():
                     "subtitle": {"type": "string", "description": "Subtitle shown below the title"},
                     "kind": {
                         "type": "string",
-                        "enum": _SCENE_KIND_ENUM,
-                        "description": "Scene layout kind",
+                        "enum": _MCP_SCENE_KIND_ENUM,
+                        "description": "Scene layout kind ('auto' infers single/reaction; 'custom' maps to canvas/single)",
                     },
                     "style_pack": {
                         "type": "string",
-                        "enum": _STYLE_PACK_ENUM,
-                        "description": "Visual style preset",
+                        "enum": _MCP_STYLE_PACK_ENUM,
+                        "description": "Visual style preset ('auto' | 'custom' | thesis_minimal | thesis_clean | presentation | standard_acs | rsc | angew)",
                     },
                     "style": {
                         "type": "string",
-                        "enum": _STYLE_PACK_ENUM,
-                        "description": "Alias for style_pack",
+                        "enum": _MCP_STYLE_PACK_ENUM,
+                        "description": "Alias for style_pack ('auto' | 'custom' first)",
                     },
                     "style_overrides": {
                         "type": "object",
@@ -744,12 +1361,89 @@ def create_server():
                         "type": ["boolean", "string"],
                         "description": "Enable/disable automatic scaffold templates (true/false/'none'/'coordgen_only')",
                     },
+                    "conformer": {
+                        "type": "string",
+                        "enum": _MCP_CONFORMER_ENUM,
+                        "description": "3D/2D ring or scaffold conformer ('auto' | 'none' | chair_4C1 | 4H3_sideon | norbornane | ferrocene | ...)",
+                    },
+                    "transform": {
+                        "type": "string",
+                        "enum": _MCP_TRANSFORM_ENUM,
+                        "description": "Whole-molecule orientation transform ('auto' | 'none' | rotate_180_h | mirror_h | rotate_30..180)",
+                    },
+                    "fold_hint": {
+                        "type": "string",
+                        "enum": _MCP_FOLD_HINT_ENUM,
+                        "description": "Flexible chain folding preference ('auto' | 'none' | pseudo_ring_6 | alkyne_up | alkyne_down | extended)",
+                    },
+                    "face_toward": {
+                        "anyOf": [
+                            {"type": "string", "enum": _MCP_FACE_TOWARD_ENUM},
+                            {"type": "object"},
+                            {"type": "array"},
+                        ],
+                        "description": "Directional facing hint ('auto' | 'right' | 'left' | 'up' | 'down' | 'arrow') or anchor dict/list",
+                    },
                     "alkyne_dir": {
                         "type": "string",
                         "enum": ["auto", "up", "down"],
                         "description": "Preferred internal alkyne orientation ('auto' | 'up' | 'down')",
                     },
-                    "intent": {"type": "object", "description": "Advanced DisplayIntent dict (scene, orientations, highlights, annotations, balls, style_overrides)"},
+                    "highlight_atoms": {
+                        "type": ["array", "object"],
+                        "description": "Soft translucent highlight circles behind specific atoms (list of atom refs or {atoms, color, opacity})",
+                    },
+                    "highlight_rings": {
+                        "type": ["array", "object"],
+                        "description": "Soft translucent highlight fills behind specific rings (list of ring indices/atoms or {rings, color, opacity})",
+                    },
+                    "hero_bond": {
+                        "type": ["boolean", "string", "object", "array"],
+                        "description": "Highlight a newly formed or key reacting bond (e.g. {'bond': ['a5', 'a6'], 'color': 'optimal_red'})",
+                    },
+                    "intent": {
+                        "type": "object",
+                        "description": "Advanced DisplayIntent dict (scene, orientations, highlights, annotations, balls, style_overrides)",
+                        "properties": {
+                            "style_pack": {"type": "string", "enum": _MCP_STYLE_PACK_ENUM},
+                            "conformer": {"type": "string", "enum": _MCP_CONFORMER_ENUM},
+                            "transform": {"type": "string", "enum": _MCP_TRANSFORM_ENUM},
+                            "fold_hint": {"type": "string", "enum": _MCP_FOLD_HINT_ENUM},
+                            "scene": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": {"type": "string", "enum": _MCP_SCENE_KIND_ENUM},
+                                    "arrows": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "arrow_type": {"type": "string", "enum": _MCP_ARROW_TYPE_ENUM},
+                                            },
+                                        },
+                                    },
+                                    "align_rules": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "mode": {"type": "string", "enum": _MCP_ALIGN_MODE_ENUM},
+                                            },
+                                        },
+                                    },
+                                    "distribute_rules": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "axis": {"type": "string", "enum": _MCP_DISTRIBUTE_AXIS_ENUM},
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
                     "emit_svg": {"type": "boolean", "default": True},
                     "emit_png": {"type": "boolean", "default": True},
                     "emit_cdx": {"type": "boolean", "default": False},
@@ -765,6 +1459,103 @@ def create_server():
                     {"required": ["out_cdxml", "reactants", "products"]},
                     {"required": ["out_cdxml", "intent"]},
                     {"required": ["out_cdxml", "kind"]},
+                ],
+            },
+        ),
+        Tool(
+            name="draw_workbench",
+            description=(
+                "Agent-Native ChemDraw Workbench — build ANY publication-grade chemistry figure "
+                "(mechanisms, multi-panel reviews, forked pathways, parallel dual paths, group-meeting slides) "
+                "by composing ~10 atomic ChemDraw operations (`stamp`, `clone`, `markush`, `clear_site`, "
+                "`attach`, `set_label`, `recolor`, `dim`, `show_terminal_me`, `decorate`, `flip_h`, `flip_v`, "
+                "`rotate`, `place`, `step`, `bracket`, `arrow`, `curved_arrow`, `text`, `divider`, `align`, "
+                "`distribute`) on a live canvas with exact `ring_cy` alignment, optional fixed-width invisible "
+                "white locking frame (`frame_width_pt`), and native `.cdxml` + `.cdx` + `.png` export. "
+                "Zero XML hacking. Tool selection: use `draw_workbench` for custom multi-step schemes, forked "
+                "mechanisms, multi-panel reviews, or whenever you want exact ChemDraw site editing & object "
+                "alignment; use `chem_draw` for quick single molecules or textbook starter cards."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "ops": {
+                        "type": "array",
+                        "description": (
+                            "Ordered list of atomic Workbench operations executed on Mol objects and the live Canvas. "
+                            "Each item requires an 'op' field from the Workbench operation enum."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {
+                                    "type": "string",
+                                    "enum": _MCP_WORKBENCH_OP_ENUM,
+                                    "description": "Atomic Workbench operation name",
+                                },
+                            },
+                            "required": ["op"],
+                            "additionalProperties": True,
+                        },
+                    },
+                    "spec": {
+                        "type": ["object", "string"],
+                        "description": "Optional full Workbench spec dict, JSON string, or path to a JSON ops file (alternative to top-level 'ops')",
+                    },
+                    "out_cdxml": {
+                        "type": "string",
+                        "description": "Output .cdxml path (sibling .cdx / .png / .svg are written alongside it)",
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": _MCP_WORKBENCH_PRESET_ENUM,
+                        "default": "auto",
+                        "description": "Canvas scale & width preset ('auto' -> 'paper'; 'custom' keeps explicit canvas/frame overrides)",
+                    },
+                    "canvas": {
+                        "type": "object",
+                        "description": "Optional custom canvas metric overrides (bond_length, label_size, caption_size, line_width, bold_width)",
+                    },
+                    "frame_width_pt": {
+                        "type": "number",
+                        "description": "Optional fixed-width invisible white locking frame width in pt",
+                    },
+                    "white_frame": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Emit invisible white locking frame rectangle when frame_width_pt is set",
+                    },
+                    "emit_cdx": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Emit native binary ChemDraw .cdx alongside .cdxml",
+                    },
+                    "emit_png": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Emit tight-cropped high-DPI .png preview alongside .cdxml",
+                    },
+                    "emit_svg": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Emit vector .svg preview alongside .cdxml",
+                    },
+                    "width_px": {
+                        "type": "integer",
+                        "description": "Target PNG width in pixels (default 2400)",
+                    },
+                    "margin_pt": {
+                        "type": "number",
+                        "description": "CDXML page margin in pt (default 24.0)",
+                    },
+                    "margin_px": {
+                        "type": "integer",
+                        "description": "Uniform PNG auto-crop border in px (default 42)",
+                    },
+                },
+                "anyOf": [
+                    {"required": ["ops", "out_cdxml"]},
+                    {"required": ["spec"]},
                 ],
             },
         ),
@@ -807,14 +1598,14 @@ def create_server():
             name="chem_catalog",
             description=(
                 "List available ChemSmith styles, ring templates, superatom abbreviations, "
-                "scene layouts, packs, and literature figure design playbooks."
+                "scene layouts, packs, literature figure design playbooks, and copy-paste starter recipes (section='starters')."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "section": {
                         "type": "string",
-                        "enum": ["all", "styles", "abbreviations", "templates", "scenes", "packs", "playbooks"],
+                        "enum": ["all", "starters", "styles", "abbreviations", "templates", "scenes", "packs", "playbooks"],
                         "default": "all",
                     },
                     "genre": {
@@ -837,8 +1628,9 @@ def create_server():
         Tool(
             name="chem_stoich",
             description=(
-                "Compute deterministic RDKit molecular formulas, exact masses, molecular weights, "
-                "stoichiometry (mmol, mass_mg, volume_ml/volume_ul), and product theoretical/isolated yields."
+                "Compute deterministic RDKit molecular formulas, exact monoisotopic masses, HRMS calculated adduct ions "
+                "([M+H]+, [M+Na]+, [M+NH4]+, [M-H]-, [M+Cl]-), molecular weights, stoichiometry (mmol, mass_mg, "
+                "volume_ml/volume_ul), and product theoretical/isolated yields."
             ),
             inputSchema={
                 "type": "object",

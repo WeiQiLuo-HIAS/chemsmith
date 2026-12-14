@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -22,7 +23,8 @@ from ..core.ir import (
     validate_generic_haworth_spec,
     verify_ir,
 )
-from ..core.rich_text import estimate_spans_width_height, parse_rich_text
+from ..core.label_truth import compute_visual_frame
+from ..core.rich_text import estimate_spans_bbox, estimate_spans_width_height, parse_rich_text
 from ..core.sugar_truth import compile_sugar_spec
 from ..packs import PackBundle, load_packs
 from ..scaffolds import default_scaffold_registry
@@ -45,6 +47,10 @@ from .scene_primitives import (
     _preattach_markush_pg,
     _resolve_suppress_decorations,
     apply_annotations as _apply_annotations,
+    apply_flip_label_overrides as _apply_flip_label_overrides,
+    apply_hero_bond_highlights as _apply_hero_bond_highlights,
+    apply_molecule_bracket as _apply_molecule_bracket,
+    apply_molecule_highlights as _apply_molecule_highlights,
     apply_slide_frame as _apply_slide_frame,
     apply_slide_header as _apply_slide_header,
     apply_substituent_spheres as _apply_substituent_spheres,
@@ -52,11 +58,13 @@ from .scene_primitives import (
     build_curved_arrow_spec as _build_curved_arrow_spec,
     build_generic_haworth_molecule as _build_generic_haworth_molecule,
     build_optimization_table as _build_optimization_table,
+    build_reaction_arrow_dicts as _build_reaction_arrow_dicts,
     build_substituent_legend_box as _build_substituent_legend_box,
     build_text_card as _build_text_card,
     layout_catalytic_cycle as _layout_catalytic_cycle,
     layout_three_line_scope as _layout_three_line_scope,
     markush_protect_to_annotation as _markush_protect_to_annotation,
+    resolve_bracket_spec as _resolve_bracket_spec,
     scene_bbox as _scene_bbox,
     scene_heteroatom_label_bounds as _scene_heteroatom_label_bounds,
     translate_scene as _translate_scene,
@@ -125,6 +133,454 @@ def _is_generic_haworth_ir(ir: Optional[ChemIR]) -> bool:
     return bool(ir is not None and isinstance(getattr(ir, "provenance", None), dict) and ir.provenance.get("source") == "generic_haworth")
 
 
+_ASSEMBLE_MOL_ACCEPTS_POSE_SEED: Optional[bool] = None
+
+
+def _assemble_molecule_accepts_pose_seed() -> bool:
+    global _ASSEMBLE_MOL_ACCEPTS_POSE_SEED
+    if _ASSEMBLE_MOL_ACCEPTS_POSE_SEED is None:
+        try:
+            params = inspect.signature(assemble_molecule).parameters
+            _ASSEMBLE_MOL_ACCEPTS_POSE_SEED = "pose_seed" in params
+        except Exception:
+            _ASSEMBLE_MOL_ACCEPTS_POSE_SEED = False
+    return bool(_ASSEMBLE_MOL_ACCEPTS_POSE_SEED)
+
+
+def _load_pose_seed_api() -> Optional[Tuple[Any, Any, Any]]:
+    """Defensively import M2-A PoseSeed helpers so scene_layout stays resilient across parallel builds."""
+    try:
+        from .pose_seed import (
+            apply_pose_seed_to_intent,
+            extract_pose_seed,
+            seeds_match_core,
+        )
+        return (extract_pose_seed, seeds_match_core, apply_pose_seed_to_intent)
+    except ImportError:
+        return None
+
+
+_RING_FLIP_CONFORMERS = frozenset({
+    "1c4",
+    "chair_1c4",
+    "b25",
+    "b2,5",
+    "2,5b",
+    "25b",
+    "3h4",
+    "3h4_generic",
+    "3h4_sideon",
+    "4h3_sideon",
+    "2c5",
+    "5c2",
+    "5h4",
+    "2t3",
+    "3t2",
+    "1s3",
+    "3s1",
+    "os2",
+    "2so",
+    "boat",
+    "haworth",
+})
+
+
+def _collect_explicit_conformers(mol_intent: Optional[DisplayIntent]) -> List[str]:
+    """Collect explicit non-auto conformer strings declared on mol_intent or its orientations."""
+    if mol_intent is None:
+        return []
+    found: List[str] = []
+    for raw_c in (
+        getattr(mol_intent, "conformer", None),
+        getattr(mol_intent, "oxocarbenium_conformer", None),
+    ):
+        if isinstance(raw_c, str) and raw_c.strip():
+            s = raw_c.strip().lower()
+            if s != "auto":
+                found.append(s)
+    for ov in (getattr(mol_intent, "orientations", None) or {}).values():
+        if isinstance(ov, dict):
+            for ck in ("conformer", "oxocarbenium_conformer"):
+                raw_c = ov.get(ck)
+                if isinstance(raw_c, str) and raw_c.strip():
+                    s = raw_c.strip().lower()
+                    if s != "auto":
+                        found.append(s)
+    return found
+
+
+def _has_ring_flip_conformer(mol_intent: Optional[DisplayIntent]) -> bool:
+    """Return True when target explicitly specifies a ring-flipping conformer (e.g. B25, 3H4_sideon, 1C4)."""
+    return any(c in _RING_FLIP_CONFORMERS for c in _collect_explicit_conformers(mol_intent))
+
+
+def _seed_conflicts_with_explicit_conformer(seed: Any, mol_intent: Optional[DisplayIntent]) -> bool:
+    """Return True when target explicitly selects a conformer incompatible with an upstream ring-flip seed."""
+    explicit_cs = _collect_explicit_conformers(mol_intent)
+    if not explicit_cs or seed is None:
+        return False
+    if any(c in _RING_FLIP_CONFORMERS for c in explicit_cs):
+        return True
+    seed_confs: List[str] = []
+    for attr in ("scaffold_template", "conformer", "oxocarbenium_conformer", "scaffold_conformer"):
+        sv = getattr(seed, attr, None)
+        if isinstance(sv, str) and sv.strip():
+            seed_confs.append(sv.strip().lower())
+    for map_attr in ("scaffold_conformers", "orientations", "scaffolds"):
+        mv = getattr(seed, map_attr, None)
+        if isinstance(mv, dict):
+            for entry in mv.values():
+                if isinstance(entry, str) and entry.strip():
+                    seed_confs.append(entry.strip().lower())
+                elif isinstance(entry, dict):
+                    for ck in ("conformer", "oxocarbenium_conformer"):
+                        ev = entry.get(ck)
+                        if isinstance(ev, str) and ev.strip():
+                            seed_confs.append(ev.strip().lower())
+    if any(sc in _RING_FLIP_CONFORMERS for sc in seed_confs) and any(
+        ec in ("4c1", "chair_4c1", "chair") for ec in explicit_cs
+    ):
+        return True
+    return False
+
+
+def _mol_explicit_id(
+    item_ir: Optional[ChemIR],
+    item_spec: Optional[Any] = None,
+    pmi: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    if isinstance(item_spec, dict) and item_spec.get("id"):
+        return str(item_spec["id"]).strip() or None
+    if isinstance(pmi, dict) and pmi.get("id"):
+        return str(pmi["id"]).strip() or None
+    if item_ir is not None:
+        for src in (getattr(item_ir, "identity", None), getattr(item_ir, "provenance", None)):
+            if isinstance(src, dict) and src.get("id"):
+                return str(src["id"]).strip() or None
+    return None
+
+
+def _mol_explicit_clone_source(
+    mol_intent: Optional[DisplayIntent],
+    item_ir: Optional[ChemIR],
+    item_ov: Optional[Dict[str, Any]] = None,
+    pmi: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    for src in (item_ov, pmi):
+        if isinstance(src, dict):
+            for ck in ("_cloned_from_id", "cloned_from_id", "cloned_from", "clone"):
+                val = src.get(ck)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    if mol_intent is not None:
+        for ck in ("_cloned_from_id", "cloned_from_id", "cloned_from", "clone"):
+            val = getattr(mol_intent, ck, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if item_ir is not None and isinstance(getattr(item_ir, "provenance", None), dict):
+        for ck in ("_cloned_from_id", "cloned_from_id", "cloned_from", "clone"):
+            val = item_ir.provenance.get(ck)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _mol_explicit_pose_seed(
+    mol_intent: Optional[DisplayIntent],
+    item_ir: Optional[ChemIR],
+    item_ov: Optional[Dict[str, Any]] = None,
+    pmi: Optional[Dict[str, Any]] = None,
+) -> Optional[Any]:
+    for src in (item_ov, pmi):
+        if isinstance(src, dict):
+            for pk in ("_pose_seed", "pose_seed"):
+                if src.get(pk) is not None:
+                    return src[pk]
+    if mol_intent is not None:
+        for pk in ("_pose_seed", "pose_seed"):
+            val = getattr(mol_intent, pk, None)
+            if val is not None:
+                return val
+    if item_ir is not None and isinstance(getattr(item_ir, "provenance", None), dict):
+        for pk in ("_pose_seed", "pose_seed"):
+            if item_ir.provenance.get(pk) is not None:
+                return item_ir.provenance[pk]
+    return None
+
+
+def _resolve_inherit_pose(
+    scene_spec: Optional[Dict[str, Any]],
+    parent_intent: Optional[DisplayIntent],
+    mol_intent: Optional[DisplayIntent],
+    item_ir: Optional[ChemIR],
+    item_ov: Optional[Dict[str, Any]] = None,
+    pmi: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, bool]:
+    """Return (inherit_enabled, explicitly_forced_true) honoring target > scene > default=True."""
+    target_val: Optional[bool] = None
+    for cand in (
+        item_ov.get("inherit_pose") if isinstance(item_ov, dict) else None,
+        pmi.get("inherit_pose") if isinstance(pmi, dict) else None,
+        getattr(mol_intent, "inherit_pose", None) if mol_intent is not None else None,
+        item_ir.provenance.get("inherit_pose") if (item_ir is not None and isinstance(item_ir.provenance, dict)) else None,
+    ):
+        if isinstance(cand, bool):
+            target_val = cand
+            break
+    if target_val is not None:
+        if target_val is False:
+            return (False, False)
+        return (True, True)
+
+    scene_val: Optional[bool] = None
+    for cand in (
+        scene_spec.get("inherit_pose") if isinstance(scene_spec, dict) else None,
+        getattr(parent_intent, "inherit_pose", None) if parent_intent is not None else None,
+    ):
+        if isinstance(cand, bool):
+            scene_val = cand
+            break
+    if scene_val is False:
+        return (False, False)
+    if _has_ring_flip_conformer(mol_intent):
+        exp_s = _mol_explicit_pose_seed(mol_intent, item_ir, item_ov, pmi)
+        exp_tpl = str(getattr(exp_s, "scaffold_template", "") or "").strip().lower() if exp_s is not None else ""
+        mol_cs = _collect_explicit_conformers(mol_intent)
+        if not (exp_s is not None and bool(getattr(exp_s, "from_clone", False)) and exp_tpl and all(c == exp_tpl for c in mol_cs)):
+            return (False, False)
+    return (True, False)
+
+
+def _reaction_step_mol_groups(n_mols: int, scene_spec: Dict[str, Any]) -> List[List[int]]:
+    """Partition reaction molecules into ordered step blocks separated by arrows (co-reactants share a block)."""
+    raw_items = list(scene_spec.get("items") or [])
+    if not raw_items:
+        raw_items = [{"mol": i} for i in range(n_mols)]
+    if not raw_items:
+        return []
+    connectors = list(scene_spec.get("connectors") or [])
+    blocks_slots: List[List[Tuple[int, Any]]] = [[(0, raw_items[0])]]
+    for idx in range(len(raw_items) - 1):
+        conn = connectors[idx] if (connectors and idx < len(connectors)) else {"kind": "arrow"}
+        if isinstance(conn, dict) and conn.get("kind") == "plus":
+            blocks_slots[-1].append((idx + 1, raw_items[idx + 1]))
+        else:
+            blocks_slots.append([(idx + 1, raw_items[idx + 1])])
+
+    mol_groups: List[List[int]] = []
+    for blk in blocks_slots:
+        grp: List[int] = []
+        for slot_i, it_sp in blk:
+            if isinstance(it_sp, dict) and "text" in it_sp:
+                continue
+            mi = int(it_sp.get("mol", slot_i)) if isinstance(it_sp, dict) else int(it_sp)
+            if 0 <= mi < n_mols and mi not in grp:
+                grp.append(mi)
+        if grp:
+            mol_groups.append(grp)
+    return mol_groups
+
+
+def _catalytic_cycle_assembly_plan(
+    n_mols: int,
+    scene_spec: Dict[str, Any],
+) -> Tuple[List[int], Dict[int, List[int]]]:
+    """Compute directional (assembly_order, upstream_mol_indices_by_target) for a catalytic cycle.
+
+    Entering substrates (in_mol) are assembled first without cross-inheriting sideways; cycle nodes
+    propagate forward node[i] -> node[i+1] (receiving in_mol from the incoming step arc); leaving
+    out_mols and side_branches inherit strictly from their producing upstream node(s).
+    """
+    raw_nodes = list(scene_spec.get("cycle_nodes", scene_spec.get("cycle_mols", list(range(n_mols)))))
+    n_cyc = len(raw_nodes)
+    node_mol_by_pos: List[Optional[int]] = []
+    for item in raw_nodes:
+        mi: Optional[int] = None
+        if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < n_mols:
+            mi = item
+        elif isinstance(item, dict) and item.get("mol") is not None and "text" not in item:
+            cand = int(item["mol"])
+            if 0 <= cand < n_mols:
+                mi = cand
+        node_mol_by_pos.append(mi)
+
+    steps = list(scene_spec.get("steps") or [])
+    in_mols_by_step: Dict[int, List[int]] = {}
+    out_mols_by_step: Dict[int, List[int]] = {}
+    for sk, st_sp in enumerate(steps):
+        if not isinstance(st_sp, dict):
+            continue
+        if st_sp.get("in_mol") is not None:
+            mi = int(st_sp["in_mol"])
+            if 0 <= mi < n_mols and mi not in in_mols_by_step.get(sk, []):
+                in_mols_by_step.setdefault(sk, []).append(mi)
+        if st_sp.get("out_mol") is not None:
+            mi = int(st_sp["out_mol"])
+            if 0 <= mi < n_mols and mi not in out_mols_by_step.get(sk, []):
+                out_mols_by_step.setdefault(sk, []).append(mi)
+    for tio in scene_spec.get("tangential_io") or ():
+        if not isinstance(tio, dict) or tio.get("mol") is None:
+            continue
+        sk = int(tio.get("step", 0))
+        mi = int(tio["mol"])
+        if not (0 <= mi < n_mols):
+            continue
+        if str(tio.get("kind", "in")).lower() == "in":
+            if mi not in in_mols_by_step.get(sk, []):
+                in_mols_by_step.setdefault(sk, []).append(mi)
+        else:
+            if mi not in out_mols_by_step.get(sk, []):
+                out_mols_by_step.setdefault(sk, []).append(mi)
+
+    assembly_order: List[int] = []
+    seen: set = set()
+    upstream_by_target: Dict[int, List[int]] = {}
+
+    def _add(mi: int, ups: List[int]) -> None:
+        if mi in seen or not (0 <= mi < n_mols):
+            return
+        seen.add(mi)
+        assembly_order.append(mi)
+        upstream_by_target[mi] = [u for u in dict.fromkeys(ups) if u != mi]
+
+    # Phase 1: entering substrates (feedstocks never inherit sideways from each other)
+    all_in_mols: List[int] = []
+    for sk in sorted(in_mols_by_step):
+        for mi in in_mols_by_step[sk]:
+            _add(mi, [])
+            if mi not in all_in_mols:
+                all_in_mols.append(mi)
+
+    # Phase 2: cycle intermediates forward around the ring (node[i] -> node[i+1])
+    placed_cycle_mols: List[int] = []
+    for pos_i, mi in enumerate(node_mol_by_pos):
+        if mi is None:
+            continue
+        incoming_step = (pos_i - 1) % n_cyc if n_cyc > 0 else 0
+        ups: List[int] = []
+        if placed_cycle_mols:
+            ups.append(placed_cycle_mols[-1])
+        ups.extend(in_mols_by_step.get(incoming_step, []))
+        ups.extend(reversed(placed_cycle_mols[:-1]))
+        ups.extend(all_in_mols)
+        _add(mi, ups)
+        placed_cycle_mols.append(mi)
+
+    # Phase 3: leaving products (inherit from producing cycle node + entering step substrates, never sideways)
+    for sk in sorted(out_mols_by_step):
+        src_node = node_mol_by_pos[sk] if (0 <= sk < n_cyc) else None
+        ups_out: List[int] = []
+        if src_node is not None:
+            ups_out.append(src_node)
+        ups_out.extend(in_mols_by_step.get(sk, []))
+        ups_out.extend(reversed(placed_cycle_mols))
+        ups_out.extend(all_in_mols)
+        for mi in out_mols_by_step[sk]:
+            _add(mi, ups_out)
+
+    # Phase 4: side_branches (from_mol -> to_mol)
+    for sb in scene_spec.get("side_branches") or ():
+        if not isinstance(sb, dict):
+            continue
+        to_i = int(sb.get("to_mol", -1))
+        from_i = int(sb.get("from_mol", -1))
+        if 0 <= to_i < n_mols:
+            ups_sb: List[int] = []
+            if 0 <= from_i < n_mols:
+                ups_sb.append(from_i)
+            ups_sb.extend(reversed(placed_cycle_mols))
+            _add(to_i, ups_sb)
+
+    # Phase 5: any remaining molecules in index order
+    for mi in range(n_mols):
+        _add(mi, [])
+
+    return assembly_order, upstream_by_target
+
+
+def _order_with_clone_deps(
+    base_order: Sequence[int],
+    clone_src_by_idx: Dict[int, str],
+    id_to_idx: Dict[str, int],
+) -> List[int]:
+    """Ensure explicit clone source molecules are assembled before any molecule cloning them."""
+    out: List[int] = []
+    visited: set = set()
+    in_stack: set = set()
+
+    def _visit(mi: int) -> None:
+        if mi in visited or mi in in_stack:
+            return
+        in_stack.add(mi)
+        src_id = clone_src_by_idx.get(mi)
+        if src_id and src_id in id_to_idx:
+            src_idx = id_to_idx[src_id]
+            if src_idx != mi:
+                _visit(src_idx)
+        in_stack.discard(mi)
+        if mi not in visited:
+            visited.add(mi)
+            out.append(mi)
+
+    for mi in base_order:
+        _visit(mi)
+    return out
+
+
+def _find_best_matching_seed(
+    candidate_seeds: Sequence[Any],
+    target_ir: ChemIR,
+    seeds_match_core_fn: Any,
+) -> Optional[Any]:
+    """Pick the best matching upstream PoseSeed (most recent first) where seeds_match_core returns True."""
+    for cand_seed in candidate_seeds:
+        if cand_seed is None:
+            continue
+        try:
+            if seeds_match_core_fn(cand_seed, target_ir):
+                return cand_seed
+        except Exception:
+            continue
+    return None
+
+
+def _clone_face_toward(val: Any) -> Any:
+    """Safely copy face_toward whether it is a list, dict, directional str, or None."""
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return list(val)
+    if isinstance(val, tuple):
+        return list(val)
+    if isinstance(val, dict):
+        return dict(val)
+    return val
+
+
+def _preserve_extra_intent_attrs(dst: DisplayIntent, src: DisplayIntent) -> DisplayIntent:
+    """Keep dynamic M2/M3 attributes intact if apply_pose_seed_to_intent constructs a fresh DisplayIntent."""
+    for attr in (
+        "hero_bond",
+        "inherit_pose",
+        "flip_label",
+        "edits",
+        "transform",
+        "fold_hint",
+        "highlight_atoms",
+        "highlight_rings",
+        "_pose_seed",
+        "pose_seed",
+        "_cloned_from_id",
+        "cloned_from_id",
+    ):
+        if getattr(dst, attr, None) is None and getattr(src, attr, None) is not None:
+            try:
+                setattr(dst, attr, getattr(src, attr))
+            except Exception:
+                pass
+    return dst
+
+
 def _assemble_ir_or_generic_haworth(
     item_ir: ChemIR,
     *,
@@ -132,12 +588,15 @@ def _assemble_ir_or_generic_haworth(
     style: Dict[str, Any],
     bundle: PackBundle,
     tag: str,
+    pose_seed: Optional[Any] = None,
 ) -> AssembledMolecule:
     if _is_generic_haworth_ir(item_ir):
         gh_spec = dict(item_ir.provenance.get("generic_haworth") or {})
         eff_col = getattr(intent, "color", None)
         cidx = _resolve_color_idx(eff_col, style, default=3) if eff_col is not None else None
         return _build_generic_haworth_molecule(gh_spec, style=style, color_idx=cidx, tag=tag)
+    if pose_seed is not None and _assemble_molecule_accepts_pose_seed():
+        return assemble_molecule(item_ir, intent=intent, style_override=style, bundle=bundle, pose_seed=pose_seed)
     return assemble_molecule(item_ir, intent=intent, style_override=style, bundle=bundle)
 
 
@@ -481,12 +940,33 @@ def _extract_item_style_overrides(item: Any, *, allow_direct_color: bool = True)
         out["substituent_spheres"] = [raw_ss] if isinstance(raw_ss, dict) else list(raw_ss)
     if item.get("markush_protect") is not None and "markush_protect" not in out:
         out["markush_protect"] = item["markush_protect"]
+    for bk in ("bracketed", "bracket", "bracket_charge", "bracket_style"):
+        if item.get(bk) is not None and bk not in out:
+            out[bk] = item[bk]
     if item.get("oxocarbenium_conformer") is not None and "oxocarbenium_conformer" not in out:
         out["oxocarbenium_conformer"] = item["oxocarbenium_conformer"]
     if item.get("conformer") is not None and "conformer" not in out:
         out["conformer"] = item["conformer"]
     if out.get("conformer") is None and out.get("oxocarbenium_conformer") is not None:
         out["conformer"] = out["oxocarbenium_conformer"]
+    for extra_k in (
+        "hero_bond",
+        "inherit_pose",
+        "flip_label",
+        "edits",
+        "transform",
+        "fold_hint",
+        "face_toward",
+        "highlight_atoms",
+        "highlight_rings",
+        "_pose_seed",
+        "pose_seed",
+        "_cloned_from_id",
+        "cloned_from_id",
+        "clone",
+    ):
+        if item.get(extra_k) is not None and extra_k not in out:
+            out[extra_k] = item[extra_k]
     return out
 
 
@@ -499,7 +979,7 @@ def _build_display_intent(
     layout_policy: Optional[str],
     highlights: List[Dict[str, Any]],
     annotations: List[Dict[str, Any]],
-    face_toward: List[Dict[str, Any]],
+    face_toward: Any,
     align_core: Optional[bool],
     scene: Dict[str, Any],
     style_overrides: Optional[Dict[str, Any]] = None,
@@ -507,33 +987,78 @@ def _build_display_intent(
     color: Optional[Any] = None,
     substituent_spheres: Optional[List[Dict[str, Any]]] = None,
     markush_protect: Optional[Any] = None,
+    bracketed: Optional[bool] = None,
+    bracket: Optional[Any] = None,
+    bracket_charge: Optional[str] = None,
+    bracket_style: Optional[str] = None,
     oxocarbenium_conformer: Optional[str] = None,
     conformer: Optional[str] = None,
     scaffolds: Optional[Any] = None,
     alkyne_dir: Optional[str] = None,
+    transform: Optional[str] = None,
+    fold_hint: Optional[str] = None,
+    highlight_atoms: Optional[Any] = None,
+    highlight_rings: Optional[Any] = None,
+    hero_bond: Optional[Any] = None,
+    inherit_pose: Optional[bool] = None,
+    flip_label: Optional[Any] = None,
+    edits: Optional[Any] = None,
+    pose_seed: Optional[Any] = None,
+    cloned_from_id: Optional[str] = None,
 ) -> DisplayIntent:
     eff_conf = conformer if conformer is not None else oxocarbenium_conformer
-    return DisplayIntent(
-        style_pack=style_pack,
-        style_overrides=dict(style_overrides) if isinstance(style_overrides, dict) else None,
-        style_role=style_role,
-        color=color,
-        abbreviate=abbreviate,
-        balls=balls,
-        substituent_spheres=list(substituent_spheres or []),
-        markush_protect=markush_protect,
-        orientations=orientations,
-        oxocarbenium_conformer=oxocarbenium_conformer,
-        conformer=eff_conf,
-        scaffolds=scaffolds,
-        alkyne_dir=alkyne_dir,
-        layout_policy=layout_policy,
-        highlights=highlights,
-        annotations=annotations,
-        face_toward=face_toward,
-        align_core=align_core,
-        scene=scene,
-    )
+    di_fields = getattr(DisplayIntent, "__dataclass_fields__", {})
+    kwargs: Dict[str, Any] = {
+        "style_pack": style_pack,
+        "style_overrides": dict(style_overrides) if isinstance(style_overrides, dict) else None,
+        "style_role": style_role,
+        "color": color,
+        "abbreviate": abbreviate,
+        "balls": balls,
+        "substituent_spheres": list(substituent_spheres or []),
+        "markush_protect": markush_protect,
+        "bracketed": bracketed,
+        "bracket": bracket,
+        "bracket_charge": bracket_charge,
+        "bracket_style": bracket_style,
+        "orientations": orientations,
+        "oxocarbenium_conformer": oxocarbenium_conformer,
+        "conformer": eff_conf,
+        "scaffolds": scaffolds,
+        "alkyne_dir": alkyne_dir,
+        "layout_policy": layout_policy,
+        "highlights": highlights,
+        "annotations": annotations,
+        "face_toward": _clone_face_toward(face_toward),
+        "align_core": align_core,
+        "scene": scene,
+    }
+    optional_extras: Dict[str, Any] = {
+        "transform": transform,
+        "fold_hint": fold_hint,
+        "highlight_atoms": highlight_atoms,
+        "highlight_rings": highlight_rings,
+        "hero_bond": hero_bond,
+        "inherit_pose": inherit_pose,
+        "flip_label": flip_label,
+        "edits": edits,
+        "pose_seed": pose_seed,
+        "_pose_seed": pose_seed,
+        "cloned_from_id": cloned_from_id,
+        "_cloned_from_id": cloned_from_id,
+    }
+    post_attach: Dict[str, Any] = {}
+    for k_ex, v_ex in optional_extras.items():
+        if v_ex is None:
+            continue
+        if k_ex in di_fields:
+            kwargs[k_ex] = v_ex
+        else:
+            post_attach[k_ex] = v_ex
+    di = DisplayIntent(**kwargs)
+    for k_ex, v_ex in post_attach.items():
+        setattr(di, k_ex, v_ex)
+    return di
 
 
 def _sub_intent(
@@ -552,7 +1077,35 @@ def _sub_intent(
         eff_conf = eff_oxo_conf
     eff_scaffolds = override.get("scaffolds", getattr(parent, "scaffolds", None))
     eff_alkyne_dir = override.get("alkyne_dir", getattr(parent, "alkyne_dir", None))
+    eff_transform = override.get("transform", getattr(parent, "transform", None))
+    eff_fold_hint = override.get("fold_hint", getattr(parent, "fold_hint", None))
+    eff_hl_atoms = override.get("highlight_atoms", getattr(parent, "highlight_atoms", None))
+    eff_hl_rings = override.get("highlight_rings", getattr(parent, "highlight_rings", None))
     eff_markush = override.get("markush_protect", getattr(parent, "markush_protect", None))
+    eff_bracketed = override.get("bracketed", getattr(parent, "bracketed", None))
+    eff_bracket = override.get("bracket", getattr(parent, "bracket", None))
+    eff_bracket_charge = override.get("bracket_charge", getattr(parent, "bracket_charge", None))
+    eff_bracket_style = override.get("bracket_style", getattr(parent, "bracket_style", None))
+    eff_hero_bond = override.get("hero_bond", getattr(parent, "hero_bond", None))
+    eff_inherit_pose = override.get("inherit_pose", getattr(parent, "inherit_pose", None))
+    eff_flip_label = override.get("flip_label", getattr(parent, "flip_label", None))
+    eff_edits = override.get("edits", getattr(parent, "edits", None))
+    eff_pose_seed = (
+        override.get("_pose_seed")
+        if override.get("_pose_seed") is not None
+        else override.get("pose_seed", getattr(parent, "_pose_seed", getattr(parent, "pose_seed", None)))
+    )
+    eff_cloned_from = (
+        override.get("_cloned_from_id")
+        if override.get("_cloned_from_id") is not None
+        else override.get(
+            "cloned_from_id",
+            override.get(
+                "clone",
+                getattr(parent, "_cloned_from_id", getattr(parent, "cloned_from_id", None)),
+            ),
+        )
+    )
     raw_sp = override.get("substituent_spheres")
     if raw_sp is not None:
         eff_spheres = [raw_sp] if isinstance(raw_sp, dict) else list(raw_sp)
@@ -567,17 +1120,31 @@ def _sub_intent(
         layout_policy=override.get("layout_policy", parent.layout_policy),
         highlights=list(parent.highlights) + list(override.get("highlights", [])),
         annotations=list(override.get("annotations", [])),
-        face_toward=list(override.get("face_toward", parent.face_toward)),
+        face_toward=_clone_face_toward(override.get("face_toward", parent.face_toward)),
         align_core=override.get("align_core", parent.align_core),
         scene=scene_dict,
         style_role=eff_style_role,
         color=eff_color,
         substituent_spheres=eff_spheres,
         markush_protect=eff_markush,
+        bracketed=eff_bracketed,
+        bracket=eff_bracket,
+        bracket_charge=eff_bracket_charge,
+        bracket_style=eff_bracket_style,
         oxocarbenium_conformer=eff_oxo_conf,
         conformer=eff_conf,
         scaffolds=eff_scaffolds,
         alkyne_dir=eff_alkyne_dir,
+        transform=eff_transform,
+        fold_hint=eff_fold_hint,
+        highlight_atoms=eff_hl_atoms,
+        highlight_rings=eff_hl_rings,
+        hero_bond=eff_hero_bond,
+        inherit_pose=eff_inherit_pose,
+        flip_label=eff_flip_label,
+        edits=eff_edits,
+        pose_seed=eff_pose_seed,
+        cloned_from_id=eff_cloned_from,
     )
 
 
@@ -647,8 +1214,8 @@ def _measure_card_nat_dims(
 
 
 def _is_no_go_conn(conn: Dict[str, Any]) -> bool:
-    a_style = str(conn.get("style", conn.get("arrow_style", "solid"))).lower()
-    return a_style in ("no_go", "no_go_cross") or bool(conn.get("failed")) or bool(conn.get("cross"))
+    a_style = str(conn.get("style", conn.get("arrow_style", conn.get("arrow_type", "solid")))).lower()
+    return a_style in ("no_go", "no_go_cross", "failed") or bool(conn.get("failed")) or bool(conn.get("cross"))
 
 
 def _layout_reaction_row(
@@ -769,7 +1336,10 @@ def _layout_reaction_row(
             mol_cc_anns.setdefault(mi_c, []).append(ann)
 
     def _mol_full_vis_bbox(mi_r: int, mol_asm: AssembledMolecule) -> Tuple[float, float, float, float]:
-        vx0, vy0, vx1, vy1 = _mol_visual_bbox(mol_asm, 0.0, label_size, bond_len=bond_len)
+        vf = compute_visual_frame(mol_asm, style, include_implicit_h=True)
+        ax, ay = vf.core_anchor
+        el_v, er_v, et_v, eb_v = vf.ink_extents
+        vx0, vy0, vx1, vy1 = (ax - el_v, ay - et_v, ax + er_v, ay + eb_v)
         for cc_ann in mol_cc_anns.get(mi_r, ()):
             from .scene_primitives import _find_atom_id as _find_aid_sp
             aid_c = _find_aid_sp(mol_asm, str(cc_ann.get("atom", "O5")))
@@ -791,15 +1361,16 @@ def _layout_reaction_row(
         return (vx0, vy0, vx1, vy1)
 
     def _mol_layout_hbounds(mi_r: int, mol_asm: AssembledMolecule) -> Tuple[float, float, Tuple[float, float, float, float]]:
-        """Return (lay_x0, lay_x1, full_vis_bbox) guaranteeing >= min_ink_gap true ink clearance without bloating normal molecules."""
-        sb = mol_asm.bbox(pad=0.35 * bond_len)
+        """Return (lay_x0, lay_x1, full_vis_bbox) via VisualFrame guaranteeing >= min_ink_gap true ink clearance."""
+        vf = compute_visual_frame(mol_asm, style, include_implicit_h=True)
+        core_pad = 0.35 * bond_len
         vb = _mol_full_vis_bbox(mi_r, mol_asm)
-        lay_x0 = min(sb[0], vb[0] + gap - min_ink_gap)
-        lay_x1 = max(sb[2], vb[2] - gap + min_ink_gap)
+        lay_x0 = min(vf.core_bbox[0] - core_pad, vb[0] + gap - min_ink_gap)
+        lay_x1 = max(vf.core_bbox[2] + core_pad, vb[2] - gap + min_ink_gap)
         return (lay_x0, lay_x1, vb)
 
     # Detect shared sugar scaffold across reactant/product blocks so sugar chairs stay level on arrow_y
-    # while non-sugar co-reactants (e.g. 1-Adamantanol, Ph2P(O)H) align by their visual bbox center.
+    # while non-sugar co-reactants (e.g. 1-Adamantanol, Ph2P(O)H) align by their VisualFrame core_anchor.
     scaffold_registry = default_scaffold_registry()
     sugar_rings_by_mol: Dict[int, List[Tuple[str, List[str]]]] = {
         i: _mol_sugar_rings(m, scaffold_registry=scaffold_registry) for i, m in enumerate(asms)
@@ -847,23 +1418,18 @@ def _layout_reaction_row(
         align_mode = "bbox_center"
 
     def _item_align_cy(mi_r: int, mol_asm: AssembledMolecule) -> float:
+        vf_a = compute_visual_frame(mol_asm, style, include_implicit_h=True)
         rings_i = sugar_rings_by_mol.get(mi_r) or []
         sr_atoms = sugar_atoms_by_mol.get(mi_r)
         if align_mode in ("sugar_center", "ring_center"):
             if len(rings_i) >= 2:
-                cys_i = [
-                    sum(float(mol_asm.nodes[a]["y"]) for a in rids) / float(len(rids))
-                    for _, rids in rings_i
-                ]
-                return sum(cys_i) / float(len(cys_i))
+                return vf_a.core_anchor[1]
             if sr_atoms:
                 return sum(float(mol_asm.nodes[a]["y"]) for a in sr_atoms) / float(len(sr_atoms))
             if align_mode == "sugar_center" or has_shared_sugar:
-                vb_c = _mol_visual_bbox(mol_asm, 0.0, label_size, bond_len=bond_len)
-                return 0.5 * (vb_c[1] + vb_c[3])
+                return vf_a.core_anchor[1]
             return _mol_ring_center_y(mol_asm, scaffold_registry=scaffold_registry)
-        vb_raw = _mol_visual_bbox(mol_asm, 0.0, label_size, bond_len=bond_len)
-        return 0.5 * (vb_raw[1] + vb_raw[3])
+        return vf_a.core_anchor[1]
 
     plus_gap = 1.35 * bond_len
 
@@ -925,12 +1491,13 @@ def _layout_reaction_row(
         else:
             mi_r = int(it_spec.get("mol", idx)) if isinstance(it_spec, dict) else int(it_spec)
             mol_asm = asms[mi_r]
+            vf_m = compute_visual_frame(mol_asm, style, include_implicit_h=True)
             lx0, lx1, vb = _mol_layout_hbounds(mi_r, mol_asm)
-            b_v = mol_asm.bbox(pad=0.35 * bond_len)
+            core_pad = 0.35 * bond_len
             cy_ref = _item_align_cy(mi_r, mol_asm)
             w = lx1 - lx0
-            rel_min_y = min(b_v[1], vb[1]) - cy_ref
-            rel_max_y = max(b_v[3], vb[3]) - cy_ref
+            rel_min_y = min(vf_m.core_bbox[1] - core_pad, vb[1]) - cy_ref
+            rel_max_y = max(vf_m.core_bbox[3] + core_pad, vb[3]) - cy_ref
         title_txt = titles[idx] if (idx < len(titles) and titles[idx]) else ""
         sub_txt = subtitles[idx] if (idx < len(subtitles) and subtitles[idx]) else ""
         yn_txt = yield_notes[idx] if (idx < len(yield_notes) and yield_notes[idx]) else ""
@@ -984,10 +1551,12 @@ def _layout_reaction_row(
     def _measure_arrow(step_k: int, conn: Dict[str, Any]) -> Dict[str, Any]:
         reag = conn.get("reagent", "")
         cond = conn.get("condition", "")
+        if conn.get("flip_label"):
+            reag, cond = cond, reag
         rw = estimate_spans_width_height(parse_rich_text(reag, default_size=label_size, style=style), label_size)[0] if reag else 0.0
         cw = estimate_spans_width_height(parse_rich_text(cond, default_size=label_size, style=style), label_size)[0] if cond else 0.0
-        a_style = str(conn.get("style", conn.get("arrow_style", "solid"))).lower()
-        if a_style == "retro":
+        a_style = str(conn.get("style", conn.get("arrow_style", conn.get("arrow_type", "solid")))).lower()
+        if a_style in ("retro", "retrosynthesis"):
             a_style = "retrosynthetic"
         is_no_go = _is_no_go_conn(conn)
         default_arr_bl = 2.6 if (no_auto_wrap and num_steps >= 2) else 3.2
@@ -1336,8 +1905,14 @@ def _layout_reaction_row(
                         cy = _item_align_cy(mi_r, mol_asm)
                         mol_asm.translate(place_x - lx0, row_cy - cy)
                         nlx0, nlx1, nvb = _mol_layout_hbounds(mi_r, mol_asm)
-                        nb_s = mol_asm.bbox(pad=0.35 * bond_len)
-                        nb = (nlx0, min(nb_s[1], nvb[1]), nlx1, max(nb_s[3], nvb[3]))
+                        vf_n = compute_visual_frame(mol_asm, style, include_implicit_h=True)
+                        core_pad = 0.35 * bond_len
+                        nb = (
+                            nlx0,
+                            min(vf_n.core_bbox[1] - core_pad, nvb[1]),
+                            nlx1,
+                            max(vf_n.core_bbox[3] + core_pad, nvb[3]),
+                        )
                         item_top_y = nb[1]
                         item_bot_y = nb[3]
 
@@ -1391,7 +1966,7 @@ def _layout_reaction_row(
                     x_head = x_tail + am["arrow_len"]
                 min_row_x = x_tail if min_row_x is None else min(min_row_x, x_tail)
                 content_x0 = x_tail if content_x0 is None else min(content_x0, x_tail)
-                arrs_d = build_arrow_dicts(arr_conn, (x_tail, row_cy), (x_head, row_cy), style)
+                arrs_d = _build_reaction_arrow_dicts(arr_conn, (x_tail, row_cy), (x_head, row_cy), style)
                 arrows.extend(arrs_d)
 
                 plan_br = row_branch_plans.get(op_i)
@@ -1474,16 +2049,31 @@ def _layout_reaction_row(
                         ceil_y = y_stem_top + 0.25 * bond_len
                         y_center_st = 0.5 * (ceil_y + floor_y)
                         y_st_base = y_center_st - 0.5 * br["stem_lbl_h"] + 0.72 * label_size
-                        st_x = stem_x_act + 0.40 * bond_len
-                        captions.append({
-                            "text": br["stem_txt"],
-                            "x": st_x,
-                            "y": y_st_base,
-                            "justification": "Left",
-                            "color_idx": stem_col,
-                        })
-                        max_row_x = max(max_row_x, st_x + br["stem_lbl_w"])
-                        content_x1 = max(content_x1, st_x + br["stem_lbl_w"])
+                        stem_side_req = str(cb.get("stem_label_side") or "").strip().lower()
+                        stem_on_left = (stem_side_req == "left") ^ bool(cb.get("flip_label"))
+                        if stem_on_left:
+                            st_x = stem_x_act - 0.40 * bond_len
+                            captions.append({
+                                "text": br["stem_txt"],
+                                "x": st_x,
+                                "y": y_st_base,
+                                "justification": "Right",
+                                "color_idx": stem_col,
+                            })
+                            st_l = st_x - br["stem_lbl_w"]
+                            min_row_x = min(min_row_x, st_l) if min_row_x is not None else st_l
+                            content_x0 = min(content_x0, st_l) if content_x0 is not None else st_l
+                        else:
+                            st_x = stem_x_act + 0.40 * bond_len
+                            captions.append({
+                                "text": br["stem_txt"],
+                                "x": st_x,
+                                "y": y_st_base,
+                                "justification": "Left",
+                                "color_idx": stem_col,
+                            })
+                            max_row_x = max(max_row_x, st_x + br["stem_lbl_w"])
+                            content_x1 = max(content_x1, st_x + br["stem_lbl_w"])
 
                     br_tx0 = bx0 + dx_br
                     br_ty0 = by0 + dy_br
@@ -1666,12 +2256,22 @@ def _assemble_nested_mol_list(
     bundle: PackBundle,
     prefix: str,
     per_mol_intents: Optional[List[Any]] = None,
+    reaction_scene_spec: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[ChemIR], List[AssembledMolecule]]:
-    irs_out: List[ChemIR] = []
-    asms_out: List[AssembledMolecule] = []
+    n_raw = len(raw_specs)
+    irs_out: List[ChemIR] = [
+        _resolve_scope_item_ir(sp, prefix=f"{prefix}{idx + 1}_")
+        for idx, sp in enumerate(raw_specs)
+    ]
     pmis = list(per_mol_intents or [])
-    for idx, sp in enumerate(raw_specs):
-        ir_i = _resolve_scope_item_ir(sp, prefix=f"{prefix}{idx + 1}_")
+    pose_api = _load_pose_seed_api()
+
+    base_intents: List[DisplayIntent] = []
+    item_ovs: List[Dict[str, Any]] = []
+    pmi_by_idx: List[Optional[Dict[str, Any]]] = []
+    clone_src_by_idx: Dict[int, str] = {}
+    id_to_idx: Dict[str, int] = {}
+    for idx, (sp, ir_i) in enumerate(zip(raw_specs, irs_out)):
         mi = _build_display_intent(
             style_pack=intent.style_pack,
             style_overrides=getattr(intent, "style_overrides", None),
@@ -1687,21 +2287,120 @@ def _assemble_nested_mol_list(
             style_role=getattr(intent, "style_role", None),
             color=getattr(intent, "color", None),
             markush_protect=getattr(intent, "markush_protect", None),
+            bracketed=getattr(intent, "bracketed", None),
+            bracket=getattr(intent, "bracket", None),
+            bracket_charge=getattr(intent, "bracket_charge", None),
+            bracket_style=getattr(intent, "bracket_style", None),
             conformer=getattr(intent, "conformer", None),
             oxocarbenium_conformer=getattr(intent, "oxocarbenium_conformer", None),
             scaffolds=getattr(intent, "scaffolds", None),
             alkyne_dir=getattr(intent, "alkyne_dir", None),
+            transform=getattr(intent, "transform", None),
+            fold_hint=getattr(intent, "fold_hint", None),
+            highlight_atoms=getattr(intent, "highlight_atoms", None),
+            highlight_rings=getattr(intent, "highlight_rings", None),
+            hero_bond=getattr(intent, "hero_bond", None),
+            inherit_pose=getattr(intent, "inherit_pose", None),
+            flip_label=getattr(intent, "flip_label", None),
+            edits=getattr(intent, "edits", None),
         )
         item_ov = _extract_item_style_overrides(sp)
         if item_ov:
             mi = _sub_intent(mi, item_ov, intent.scene)
-        if idx < len(pmis) and isinstance(pmis[idx], dict) and pmis[idx]:
-            mi = _sub_intent(mi, pmis[idx], intent.scene)
+        pmi_i = pmis[idx] if (idx < len(pmis) and isinstance(pmis[idx], dict) and pmis[idx]) else None
+        if pmi_i:
+            mi = _sub_intent(mi, pmi_i, intent.scene)
+        base_intents.append(mi)
+        item_ovs.append(item_ov)
+        pmi_by_idx.append(pmi_i)
+        mid = _mol_explicit_id(ir_i, sp, pmi_i)
+        if mid:
+            id_to_idx[mid] = idx
+        csrc = _mol_explicit_clone_source(mi, ir_i, item_ov, pmi_i)
+        if csrc:
+            clone_src_by_idx[idx] = csrc
+
+    upstream_by_idx: Dict[int, List[int]] = {i: [] for i in range(n_raw)}
+    base_order: List[int] = list(range(n_raw))
+    if isinstance(reaction_scene_spec, dict) and n_raw >= 2:
+        step_groups = _reaction_step_mol_groups(n_raw, reaction_scene_spec)
+        if step_groups:
+            base_order = []
+            seen_b: set = set()
+            prior_groups: List[List[int]] = []
+            for grp in step_groups:
+                # Strictly upstream steps only (never sideways between co-reactants in grp!)
+                ups_grp = [u for pgrp in reversed(prior_groups) for u in pgrp]
+                for mi_g in grp:
+                    if mi_g not in seen_b:
+                        seen_b.add(mi_g)
+                        base_order.append(mi_g)
+                        upstream_by_idx[mi_g] = list(ups_grp)
+                prior_groups.append(grp)
+            for mi_r in range(n_raw):
+                if mi_r not in seen_b:
+                    seen_b.add(mi_r)
+                    base_order.append(mi_r)
+
+    assembly_order = _order_with_clone_deps(base_order, clone_src_by_idx, id_to_idx)
+    asms_slots: List[Optional[AssembledMolecule]] = [None] * n_raw
+    seeds_by_idx: Dict[int, Any] = {}
+    seeds_by_id: Dict[str, Any] = {}
+
+    for idx in assembly_order:
+        ir_i = irs_out[idx]
+        mi = base_intents[idx]
+        item_ov = item_ovs[idx]
+        pmi_i = pmi_by_idx[idx]
+        eff_hero = getattr(mi, "hero_bond", None)
+        eff_flip = getattr(mi, "flip_label", None)
+        eff_edits = getattr(mi, "edits", None)
+
+        chosen_seed: Optional[Any] = None
+        if pose_api is not None and not _is_generic_haworth_ir(ir_i):
+            extract_seed_fn, match_core_fn, apply_seed_fn = pose_api
+            inh_ok, inh_forced = _resolve_inherit_pose(
+                reaction_scene_spec, intent, mi, ir_i, item_ov=item_ov, pmi=pmi_i
+            )
+            exp_seed = _mol_explicit_pose_seed(mi, ir_i, item_ov, pmi_i)
+            if not inh_ok:
+                try:
+                    mi.inherit_pose = False
+                except Exception:
+                    pass
+            elif exp_seed is not None:
+                chosen_seed = exp_seed
+            elif idx in clone_src_by_idx and clone_src_by_idx[idx] in seeds_by_id:
+                chosen_seed = seeds_by_id[clone_src_by_idx[idx]]
+            elif upstream_by_idx.get(idx):
+                cand_seeds = [seeds_by_idx[u] for u in upstream_by_idx[idx] if u in seeds_by_idx]
+                chosen_seed = _find_best_matching_seed(cand_seeds, ir_i, match_core_fn)
+            if chosen_seed is not None and inh_ok:
+                if inh_forced or not _seed_conflicts_with_explicit_conformer(chosen_seed, mi):
+                    mi = _preserve_extra_intent_attrs(apply_seed_fn(chosen_seed, ir_i, mi), mi)
+                else:
+                    chosen_seed = None
+
         eff_col = getattr(mi, "color", None)
         if eff_col is not None and "color" not in mi.orientations.get("__molecule__", {}):
             mi.orientations = _merge_orientations(mi.orientations, {"__molecule__": {"color": eff_col}})
-        irs_out.append(ir_i)
-        mol_i = _assemble_ir_or_generic_haworth(ir_i, intent=mi, style=style, bundle=bundle, tag=f"{prefix}{idx}")
+        mol_i = _assemble_ir_or_generic_haworth(
+            ir_i, intent=mi, style=style, bundle=bundle, tag=f"{prefix}{idx}", pose_seed=chosen_seed
+        )
+        if eff_hero is not None and (
+            _is_generic_haworth_ir(ir_i) or "hero_bond" not in getattr(DisplayIntent, "__dataclass_fields__", {})
+        ):
+            _apply_hero_bond_highlights(mol_i, eff_hero, style)
+        if eff_flip is not None or eff_edits is not None:
+            _apply_flip_label_overrides(mol_i, eff_flip, style, edits=eff_edits)
+        if getattr(mi, "highlight_atoms", None) is not None or getattr(mi, "highlight_rings", None) is not None:
+            _apply_molecule_highlights(
+                mol_i,
+                getattr(mi, "highlight_atoms", None),
+                getattr(mi, "highlight_rings", None),
+                style,
+                float(style.get("bond_length", 25.2)),
+            )
         sp_list_i = [
             s for s in (getattr(mi, "substituent_spheres", None) or [])
             if isinstance(s, dict) and (s.get("mol") is None or int(s["mol"]) == idx)
@@ -1717,7 +2416,21 @@ def _assemble_nested_mol_list(
         mp_ann = _markush_protect_to_annotation(getattr(mi, "markush_protect", None), mol_idx=0)
         if mp_ann is not None:
             _preattach_markush_pg([mol_i], [mp_ann], style)
-        asms_out.append(mol_i)
+        b_spec_i = _resolve_bracket_spec(mi)
+        if b_spec_i is not None:
+            _apply_molecule_bracket(mol_i, b_spec_i, style)
+        asms_slots[idx] = mol_i
+        if pose_api is not None and not _is_generic_haworth_ir(ir_i):
+            try:
+                seed_i = pose_api[0](mol_i, ir_i)
+                seeds_by_idx[idx] = seed_i
+                mid = _mol_explicit_id(ir_i, raw_specs[idx], pmi_i)
+                if mid:
+                    seeds_by_id[mid] = seed_i
+            except Exception:
+                pass
+
+    asms_out: List[AssembledMolecule] = [m for m in asms_slots if m is not None]
     return irs_out, asms_out
 
 
@@ -1823,16 +2536,6 @@ def _preassemble_convergent_branch(
     cb_eff["titles"] = br_titles
     cb_eff["subtitles"] = br_subs
 
-    mol_item_specs = [it for it in raw_br_items if not (isinstance(it, dict) and "text" in it)]
-    _, br_asms = _assemble_nested_mol_list(
-        mol_item_specs,
-        intent=intent,
-        style=style,
-        bundle=bundle,
-        prefix=f"cb{step_k}_",
-        per_mol_intents=cb_eff.get("per_molecule_intents"),
-    )
-
     mol_seq = 0
     remapped_items: List[Any] = []
     for it in raw_br_items:
@@ -1843,6 +2546,17 @@ def _preassemble_convergent_branch(
             mol_seq += 1
     cb_eff["items"] = remapped_items
     cb_eff["max_width_pt"] = 1e9
+
+    mol_item_specs = [it for it in raw_br_items if not (isinstance(it, dict) and "text" in it)]
+    _, br_asms = _assemble_nested_mol_list(
+        mol_item_specs,
+        intent=intent,
+        style=style,
+        bundle=bundle,
+        prefix=f"cb{step_k}_",
+        per_mol_intents=cb_eff.get("per_molecule_intents"),
+        reaction_scene_spec=cb_eff,
+    )
 
     br_res = _layout_reaction_row(br_asms, cb_eff, style, bond_len, label_size)
     br_arrows = list(br_res["arrows"])
@@ -2178,22 +2892,6 @@ def _layout_minimal_scope_grid(
                     conns.extend({"kind": "plus"} for _ in range(max(0, len(prod_l) - 1)))
                     top_eff["connectors"] = conns
 
-        mol_item_specs = [it for it in raw_top_items if not (isinstance(it, dict) and "text" in it)]
-        _, top_asms = _assemble_nested_mol_list(
-            mol_item_specs,
-            intent=intent,
-            style=style,
-            bundle=bundle,
-            prefix="top_",
-            per_mol_intents=top_eff.get("per_molecule_intents"),
-        )
-        t_titles, t_subs = _extract_nested_captions(
-            raw_top_items,
-            list(top_eff.get("titles", [])),
-            list(top_eff.get("subtitles", [])),
-        )
-        top_eff["titles"] = t_titles
-        top_eff["subtitles"] = t_subs
         # Remap item indices if text slots were mixed in
         mol_seq = 0
         remapped_items: List[Any] = []
@@ -2204,6 +2902,24 @@ def _layout_minimal_scope_grid(
                 remapped_items.append({"mol": mol_seq})
                 mol_seq += 1
         top_eff["items"] = remapped_items
+
+        mol_item_specs = [it for it in raw_top_items if not (isinstance(it, dict) and "text" in it)]
+        _, top_asms = _assemble_nested_mol_list(
+            mol_item_specs,
+            intent=intent,
+            style=style,
+            bundle=bundle,
+            prefix="top_",
+            per_mol_intents=top_eff.get("per_molecule_intents"),
+            reaction_scene_spec=top_eff,
+        )
+        t_titles, t_subs = _extract_nested_captions(
+            raw_top_items,
+            list(top_eff.get("titles", [])),
+            list(top_eff.get("subtitles", [])),
+        )
+        top_eff["titles"] = t_titles
+        top_eff["subtitles"] = t_subs
         if top_asms or remapped_items:
             row_res = _layout_reaction_row(top_asms, top_eff, style, bond_len, label_size)
             top_arrows = row_res["arrows"]
@@ -2721,17 +3437,333 @@ def _box_primary_arrow_y(bx: Box) -> Optional[float]:
     cands = rxn_arrs if rxn_arrs else horiz
     first = cands[0]
     y0 = 0.5 * (float(first["tail"][1]) + float(first["head"][1]))
-    # If first two arrows form a parallel opposing equilibrium pair, return their exact midline
+    # If first two arrows form a parallel opposing equilibrium pair (equal or unequal), return their exact midline
     if (
         len(cands) >= 2
         and str(first.get("head_type", "")) == "HalfLeft"
         and str(cands[1].get("head_type", "")) == "HalfLeft"
-        and abs(float(first["tail"][0]) - float(cands[1]["head"][0])) < 2.0
-        and abs(float(first["head"][0]) - float(cands[1]["tail"][0])) < 2.0
     ):
+        dx0 = float(first["head"][0]) - float(first["tail"][0])
+        dx1 = float(cands[1]["head"][0]) - float(cands[1]["tail"][0])
         y1 = 0.5 * (float(cands[1]["tail"][1]) + float(cands[1]["head"][1]))
-        return 0.5 * (y0 + y1)
+        mid_x0 = 0.5 * (float(first["tail"][0]) + float(first["head"][0]))
+        mid_x1 = 0.5 * (float(cands[1]["tail"][0]) + float(cands[1]["head"][0]))
+        if dx0 * dx1 < 0.0 and abs(mid_x0 - mid_x1) <= 2.5 and abs(y1 - y0) <= 10.0:
+            return 0.5 * (y0 + y1)
     return y0
+
+
+def _box_ink_bbox(bx: Box, style: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Compute exact visual ink bounding box of a Box using VisualFrame.ink_bbox for molecules."""
+    sc = bx.scene
+    label_size = float(style.get("label_size", 14.0))
+    xs: List[float] = []
+    ys: List[float] = []
+    for m in sc.molecules:
+        vf = compute_visual_frame(m, style, include_implicit_h=True)
+        ib = vf.ink_bbox
+        xs.extend([float(ib[0]), float(ib[2])])
+        ys.extend([float(ib[1]), float(ib[3])])
+    for arr in sc.arrows:
+        xs.extend([float(arr["tail"][0]), float(arr["head"][0])])
+        ys.extend([float(arr["tail"][1]), float(arr["head"][1])])
+        if arr.get("center") is not None and arr.get("major_end") is not None and arr.get("angular_size") is not None:
+            cx, cy = arr["center"]
+            mx, my = arr["major_end"]
+            nx_a, ny_a = arr["minor_end"]
+            ax, ay = mx - cx, my - cy
+            bx_v, by_v = nx_a - cx, ny_a - cy
+            det = ax * by_v - ay * bx_v
+            if abs(det) > 1e-6:
+                t0 = math.atan2(
+                    (-(arr["tail"][0] - cx) * ay + (arr["tail"][1] - cy) * ax) / det,
+                    ((arr["tail"][0] - cx) * by_v - (arr["tail"][1] - cy) * bx_v) / det,
+                )
+                t1 = math.atan2(
+                    (-(arr["head"][0] - cx) * ay + (arr["head"][1] - cy) * ax) / det,
+                    ((arr["head"][0] - cx) * by_v - (arr["head"][1] - cy) * bx_v) / det,
+                )
+                ang_val = float(arr["angular_size"])
+                want_signed = math.radians(-ang_val if det > 0 else ang_val)
+                d_pos = (t1 - t0) % (2.0 * math.pi)
+                d_neg = d_pos - 2.0 * math.pi
+                dt = d_pos if abs(d_pos - want_signed) <= abs(d_neg - want_signed) else d_neg
+                for k_s in range(1, 8):
+                    t_s = t0 + dt * (k_s / 8.0)
+                    xs.append(cx + ax * math.cos(t_s) + bx_v * math.sin(t_s))
+                    ys.append(cy + ay * math.cos(t_s) + by_v * math.sin(t_s))
+        for p1, p2 in arr.get("slash_lines", []):
+            xs.extend([float(p1[0]), float(p2[0])])
+            ys.extend([float(p1[1]), float(p2[1])])
+    for fr in sc.frames:
+        xs.extend([float(fr["x0"]), float(fr["x1"])])
+        ys.extend([float(fr["y0"]), float(fr["y1"])])
+    for dv in sc.dividers:
+        xs.extend([float(dv["p1"][0]), float(dv["p2"][0])])
+        ys.extend([float(dv["p1"][1]), float(dv["p2"][1])])
+    for gr in getattr(sc, "graphics", []):
+        if "center" in gr:
+            r_g = float(gr.get("radius", 0.0) or 0.0)
+            xs.extend([float(gr["center"][0]) - r_g, float(gr["center"][0]) + r_g])
+            ys.extend([float(gr["center"][1]) - r_g, float(gr["center"][1]) + r_g])
+        if "tip" in gr:
+            xs.append(float(gr["tip"][0]))
+            ys.append(float(gr["tip"][1]))
+        if "p1" in gr and "p2" in gr:
+            xs.extend([float(gr["p1"][0]), float(gr["p2"][0])])
+            ys.extend([float(gr["p1"][1]), float(gr["p2"][1])])
+    for cap in sc.captions:
+        sz = float(cap.get("size", label_size))
+        fc = int(cap.get("face", 0))
+        cidx = int(cap.get("color_idx", 3))
+        spans = parse_rich_text(
+            cap["text"],
+            default_color_idx=cidx,
+            default_size=sz,
+            default_face=fc,
+            style=style,
+        )
+        cb = estimate_spans_bbox(spans, cap["x"], cap["y"], cap.get("justification", "Center"), sz)
+        xs.extend([float(cb[0]), float(cb[2])])
+        ys.extend([float(cb[1]), float(cb[3])])
+    if not xs:
+        return bx.full_bbox(pad=0.0)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _box_core_anchor(bx: Box, style: Dict[str, Any]) -> Tuple[float, float]:
+    """Return VisualFrame core_anchor averaged over molecules in a Box (fallback: ink_bbox center)."""
+    if bx.scene.molecules:
+        anchors = [compute_visual_frame(m, style, include_implicit_h=True).core_anchor for m in bx.scene.molecules]
+        cx = sum(float(a[0]) for a in anchors) / float(len(anchors))
+        cy = sum(float(a[1]) for a in anchors) / float(len(anchors))
+        return (cx, cy)
+    ib = _box_ink_bbox(bx, style)
+    return (0.5 * (ib[0] + ib[2]), 0.5 * (ib[1] + ib[3]))
+
+
+def _box_title_baseline_y(bx: Box, style: Dict[str, Any]) -> float:
+    """Return the primary bottom title baseline y of a Box (fallback: ink_bbox bottom)."""
+    caps = bx.scene.captions
+    for cap in caps:
+        if cap.get("_caption_role") == "mol_title":
+            return float(cap["y"])
+    if caps:
+        if bx.scene.molecules:
+            m_ys = [compute_visual_frame(m, style, include_implicit_h=True).core_anchor[1] for m in bx.scene.molecules]
+            mol_cy = sum(m_ys) / float(len(m_ys))
+            bot_caps = [c for c in caps if float(c["y"]) >= mol_cy]
+            if bot_caps:
+                return min(float(c["y"]) for c in bot_caps)
+        return float(caps[0]["y"])
+    return _box_ink_bbox(bx, style)[3]
+
+
+def _build_block_id_map(placed_boxes: Sequence[Box]) -> Dict[str, int]:
+    """Map block id / label / panel_label / title strings to their index in placed_boxes."""
+    id_map: Dict[str, int] = {}
+    for idx, bx in enumerate(placed_boxes):
+        meta = bx.meta if isinstance(bx.meta, dict) else {}
+        sc_m = meta.get("scene") if isinstance(meta.get("scene"), dict) else {}
+        for key in ("id", "panel_label", "label", "title"):
+            raw = meta.get(key)
+            if raw is None and key in sc_m:
+                raw = sc_m.get(key)
+            if raw is not None and not isinstance(raw, (dict, list)):
+                s = str(raw).strip()
+                if s and s not in id_map:
+                    id_map[s] = idx
+    return id_map
+
+
+def _resolve_single_block_ref(ref: Any, placed_boxes: Sequence[Box], id_map: Optional[Dict[str, int]] = None) -> Optional[int]:
+    n = len(placed_boxes)
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        return ref if 0 <= ref < n else None
+    if isinstance(ref, str):
+        s = ref.strip()
+        if not s:
+            return None
+        lookup = id_map if id_map is not None else _build_block_id_map(placed_boxes)
+        if s in lookup:
+            return lookup[s]
+        if s.isdigit():
+            iv = int(s)
+            return iv if 0 <= iv < n else None
+    return None
+
+
+def _resolve_block_target_indices(targets: Any, placed_boxes: Sequence[Box], id_map: Dict[str, int]) -> List[int]:
+    n = len(placed_boxes)
+    if targets is None or targets == "all" or targets == ["all"]:
+        return list(range(n))
+    if not isinstance(targets, (list, tuple)):
+        idx_one = _resolve_single_block_ref(targets, placed_boxes, id_map)
+        return [idx_one] if idx_one is not None else []
+    out: List[int] = []
+    seen: set = set()
+    for t in targets:
+        iv = _resolve_single_block_ref(t, placed_boxes, id_map)
+        if iv is not None and iv not in seen:
+            seen.add(iv)
+            out.append(iv)
+    return out
+
+
+def _apply_canvas_align_and_distribute(
+    placed_boxes: List[Box],
+    align_rules: Sequence[Dict[str, Any]],
+    distribute_rules: Sequence[Dict[str, Any]],
+    style: Dict[str, Any],
+) -> None:
+    """Apply ChemDraw 6-mode Align (+ chemistry anchors) and 2-mode Distribute using VisualFrame ink_bbox."""
+    if not placed_boxes:
+        return
+    id_map = _build_block_id_map(placed_boxes)
+    bond_len = float(style.get("bond_length", 25.2))
+
+    _ALIGN_MODE_ALIASES = {
+        "l_r_centers": "center_x",
+        "lr_centers": "center_x",
+        "h_center": "center_x",
+        "x_center": "center_x",
+        "t_b_centers": "center_y",
+        "tb_centers": "center_y",
+        "v_center": "center_y",
+        "y_center": "center_y",
+        "ring_center": "ring_center_y",
+        "baseline": "title_baseline",
+    }
+
+    def _align_metric(bx: Box, mode_n: str) -> Tuple[str, float]:
+        if mode_n == "left":
+            return ("x", _box_ink_bbox(bx, style)[0])
+        if mode_n == "right":
+            return ("x", _box_ink_bbox(bx, style)[2])
+        if mode_n == "center_x":
+            ib = _box_ink_bbox(bx, style)
+            return ("x", 0.5 * (ib[0] + ib[2]))
+        if mode_n == "top":
+            return ("y", _box_ink_bbox(bx, style)[1])
+        if mode_n == "bottom":
+            return ("y", _box_ink_bbox(bx, style)[3])
+        if mode_n == "center_y":
+            ib = _box_ink_bbox(bx, style)
+            return ("y", 0.5 * (ib[1] + ib[3]))
+        if mode_n == "ring_center_x":
+            return ("x", _box_core_anchor(bx, style)[0])
+        if mode_n == "ring_center_y":
+            return ("y", _box_core_anchor(bx, style)[1])
+        if mode_n == "arrow_y":
+            ay = _box_primary_arrow_y(bx)
+            return ("y", float(ay) if ay is not None else _box_core_anchor(bx, style)[1])
+        if mode_n == "title_baseline":
+            return ("y", _box_title_baseline_y(bx, style))
+        ib = _box_ink_bbox(bx, style)
+        return ("y", 0.5 * (ib[1] + ib[3]))
+
+    for rule in align_rules or ():
+        if not isinstance(rule, dict):
+            continue
+        idxs = _resolve_block_target_indices(rule.get("targets"), placed_boxes, id_map)
+        raw_anc = rule.get("anchor_id", rule.get("anchor"))
+        anchor_idx = _resolve_single_block_ref(raw_anc, placed_boxes, id_map) if raw_anc is not None else None
+        if anchor_idx is None:
+            if len(idxs) < 2:
+                continue
+            anchor_idx = idxs[0]
+        elif not idxs:
+            continue
+        raw_mode = str(rule.get("mode", "center_y") or "center_y").strip().lower().replace("-", "_").replace(" ", "_")
+        mode_n = _ALIGN_MODE_ALIASES.get(raw_mode, raw_mode)
+        axis_a, anchor_val = _align_metric(placed_boxes[anchor_idx], mode_n)
+        for ti in idxs:
+            if ti == anchor_idx:
+                continue
+            _, cur_val = _align_metric(placed_boxes[ti], mode_n)
+            delta = anchor_val - cur_val
+            if abs(delta) > 1e-9:
+                if axis_a == "x":
+                    placed_boxes[ti].translate(delta, 0.0)
+                else:
+                    placed_boxes[ti].translate(0.0, delta)
+
+    for rule in distribute_rules or ():
+        if not isinstance(rule, dict):
+            continue
+        idxs = _resolve_block_target_indices(rule.get("targets"), placed_boxes, id_map)
+        raw_axis = str(rule.get("axis", "horizontal") or "horizontal").strip().lower()
+        axis_d = "vertical" if raw_axis in ("vertical", "v", "vert", "y") else "horizontal"
+        gap_pt_raw = rule.get("gap_pt")
+        gap_bl_raw = rule.get("gap_bl")
+        explicit_gap: Optional[float] = None
+        if gap_pt_raw is not None:
+            explicit_gap = float(gap_pt_raw)
+        elif gap_bl_raw is not None:
+            explicit_gap = float(gap_bl_raw) * bond_len
+
+        if explicit_gap is not None:
+            if len(idxs) < 2:
+                continue
+            for k in range(1, len(idxs)):
+                prev_bb = _box_ink_bbox(placed_boxes[idxs[k - 1]], style)
+                cur_bb = _box_ink_bbox(placed_boxes[idxs[k]], style)
+                if axis_d == "horizontal":
+                    dx = (prev_bb[2] + explicit_gap) - cur_bb[0]
+                    if abs(dx) > 1e-9:
+                        placed_boxes[idxs[k]].translate(dx, 0.0)
+                else:
+                    dy = (prev_bb[3] + explicit_gap) - cur_bb[1]
+                    if abs(dy) > 1e-9:
+                        placed_boxes[idxs[k]].translate(0.0, dy)
+            continue
+
+        if len(idxs) < 3:
+            continue
+        bbs = [_box_ink_bbox(placed_boxes[i], style) for i in idxs]
+        k_gaps = len(idxs) - 1
+        if axis_d == "horizontal":
+            first_end = bbs[0][2]
+            last_start = bbs[-1][0]
+            mid_spans = sum(bb[2] - bb[0] for bb in bbs[1:-1])
+            avail = last_start - first_end - mid_spans
+            if avail >= -1e-6:
+                eq_gap = max(0.0, avail / float(k_gaps))
+                cursor = first_end + eq_gap
+                for j in range(1, len(idxs) - 1):
+                    dx = cursor - bbs[j][0]
+                    if abs(dx) > 1e-9:
+                        placed_boxes[idxs[j]].translate(dx, 0.0)
+                    cursor += (bbs[j][2] - bbs[j][0]) + eq_gap
+            else:
+                fallback_gap = max(1.2 * bond_len, 24.0)
+                cursor = first_end + fallback_gap
+                for j in range(1, len(idxs)):
+                    dx = cursor - bbs[j][0]
+                    if abs(dx) > 1e-9:
+                        placed_boxes[idxs[j]].translate(dx, 0.0)
+                    cursor += (bbs[j][2] - bbs[j][0]) + fallback_gap
+        else:
+            first_end = bbs[0][3]
+            last_start = bbs[-1][1]
+            mid_spans = sum(bb[3] - bb[1] for bb in bbs[1:-1])
+            avail = last_start - first_end - mid_spans
+            if avail >= -1e-6:
+                eq_gap = max(0.0, avail / float(k_gaps))
+                cursor = first_end + eq_gap
+                for j in range(1, len(idxs) - 1):
+                    dy = cursor - bbs[j][1]
+                    if abs(dy) > 1e-9:
+                        placed_boxes[idxs[j]].translate(0.0, dy)
+                    cursor += (bbs[j][3] - bbs[j][1]) + eq_gap
+            else:
+                fallback_gap = max(1.2 * bond_len, 24.0)
+                cursor = first_end + fallback_gap
+                for j in range(1, len(idxs)):
+                    dy = cursor - bbs[j][1]
+                    if abs(dy) > 1e-9:
+                        placed_boxes[idxs[j]].translate(0.0, dy)
+                    cursor += (bbs[j][3] - bbs[j][1]) + fallback_gap
 
 
 def _attach_panel_label_caption(
@@ -2776,10 +3808,10 @@ def _box_body_bbox(
     xs: List[float] = []
     ys: List[float] = []
     for m in sc.molecules:
-        b = m.bbox(pad=0.35 * bond_len)
-        vb = _mol_visual_bbox(m, 0.35 * bond_len, label_size)
-        xs.extend([min(b[0], vb[0]), max(b[2], vb[2])])
-        ys.extend([min(b[1], vb[1]), max(b[3], vb[3])])
+        vf_b = compute_visual_frame(m, style, include_implicit_h=True)
+        core_pad_b = 0.35 * bond_len
+        xs.extend([min(vf_b.core_bbox[0] - core_pad_b, vf_b.ink_bbox[0]), max(vf_b.core_bbox[2] + core_pad_b, vf_b.ink_bbox[2])])
+        ys.extend([min(vf_b.core_bbox[1] - core_pad_b, vf_b.ink_bbox[1]), max(vf_b.core_bbox[3] + core_pad_b, vf_b.ink_bbox[3])])
     for arr in sc.arrows:
         xs.extend([arr["tail"][0], arr["head"][0]])
         ys.extend([arr["tail"][1], arr["head"][1]])
@@ -3211,6 +4243,7 @@ def _assemble_scene_impl(
     flatten_affiliated: bool = True,
     target_row_w: Optional[float] = None,
     _align_ctx: Optional[Dict[str, Any]] = None,
+    _pose_ctx: Optional[Dict[str, Any]] = None,
 ) -> AssembledScene:
     if intent is None:
         intent = DisplayIntent()
@@ -3238,6 +4271,17 @@ def _assemble_scene_impl(
     all_annotations: List[Dict[str, Any]] = list(intent.annotations or []) + list(scene_spec.get("annotations") or [])
 
     scaffold_registry = default_scaffold_registry()
+    pose_api = _load_pose_seed_api()
+    shared_seeds_by_id: Dict[str, Any] = (
+        _pose_ctx["seeds_by_id"]
+        if isinstance(_pose_ctx, dict) and isinstance(_pose_ctx.get("seeds_by_id"), dict)
+        else {}
+    )
+    inherited_upstream_seeds: List[Any] = (
+        list(_pose_ctx.get("upstream_seeds") or [])
+        if isinstance(_pose_ctx, dict)
+        else []
+    )
 
     def _resolve_legend_donor(leg_sp: Dict[str, Any]) -> AssembledMolecule:
         donor_ir: Optional[ChemIR] = None
@@ -3337,6 +4381,7 @@ def _assemble_scene_impl(
         fur_offset: int = 0,
         pyr_offset: int = 0,
         align_ctx: Optional[Dict[str, Any]] = None,
+        upstream_seeds: Optional[List[Any]] = None,
     ) -> Tuple[AssembledScene, int, int]:
         if "children" in bdict and "scene" not in bdict:
             s_sc = dict(bdict)
@@ -3348,6 +4393,7 @@ def _assemble_scene_impl(
             "boxed_nodes",
             "cycle_box_nodes",
             "show_center_title",
+            "inherit_pose",
         ):
             if bdict.get(inherit_k) is not None and inherit_k not in s_sc:
                 s_sc[inherit_k] = bdict[inherit_k]
@@ -3420,18 +4466,46 @@ def _assemble_scene_impl(
             layout_policy=blk_ov.get("layout_policy", intent.layout_policy),
             highlights=list(intent.highlights) + list(bdict.get("highlights", [])) + list(blk_ov.get("highlights", [])),
             annotations=sub_anns,
-            face_toward=list(bdict.get("face_toward", blk_ov.get("face_toward", intent.face_toward))),
+            face_toward=_clone_face_toward(bdict.get("face_toward", blk_ov.get("face_toward", intent.face_toward))),
             align_core=blk_ov.get("align_core", intent.align_core),
             scene=s_sc,
             style_role=blk_ov.get("style_role", getattr(intent, "style_role", None)),
             color=blk_ov.get("color", getattr(intent, "color", None)),
             substituent_spheres=blk_spheres,
             markush_protect=blk_ov.get("markush_protect", getattr(intent, "markush_protect", None)),
+            bracketed=blk_ov.get("bracketed", getattr(intent, "bracketed", None)),
+            bracket=blk_ov.get("bracket", getattr(intent, "bracket", None)),
+            bracket_charge=blk_ov.get("bracket_charge", getattr(intent, "bracket_charge", None)),
+            bracket_style=blk_ov.get("bracket_style", getattr(intent, "bracket_style", None)),
             oxocarbenium_conformer=blk_ov.get("oxocarbenium_conformer", getattr(intent, "oxocarbenium_conformer", None)),
             conformer=blk_ov.get("conformer", getattr(intent, "conformer", None)),
             scaffolds=blk_ov.get("scaffolds", getattr(intent, "scaffolds", None)),
             alkyne_dir=blk_ov.get("alkyne_dir", getattr(intent, "alkyne_dir", None)),
+            transform=blk_ov.get("transform", getattr(intent, "transform", None)),
+            fold_hint=blk_ov.get("fold_hint", getattr(intent, "fold_hint", None)),
+            highlight_atoms=blk_ov.get("highlight_atoms", getattr(intent, "highlight_atoms", None)),
+            highlight_rings=blk_ov.get("highlight_rings", getattr(intent, "highlight_rings", None)),
+            hero_bond=blk_ov.get("hero_bond", getattr(intent, "hero_bond", None)),
+            inherit_pose=blk_ov.get("inherit_pose", getattr(intent, "inherit_pose", None)),
+            flip_label=blk_ov.get("flip_label", getattr(intent, "flip_label", None)),
+            edits=blk_ov.get("edits", getattr(intent, "edits", None)),
+            pose_seed=(
+                blk_ov.get("_pose_seed")
+                if blk_ov.get("_pose_seed") is not None
+                else blk_ov.get("pose_seed", getattr(intent, "_pose_seed", getattr(intent, "pose_seed", None)))
+            ),
+            cloned_from_id=(
+                blk_ov.get("_cloned_from_id")
+                if blk_ov.get("_cloned_from_id") is not None
+                else blk_ov.get(
+                    "cloned_from_id",
+                    blk_ov.get("clone", getattr(intent, "_cloned_from_id", getattr(intent, "cloned_from_id", None))),
+                )
+            ),
         )
+        sub_pose_ctx: Dict[str, Any] = {"seeds_by_id": shared_seeds_by_id}
+        if upstream_seeds:
+            sub_pose_ctx["upstream_seeds"] = list(upstream_seeds)
         sc_res = _assemble_scene_impl(
             s_irs,
             intent=b_in,
@@ -3439,6 +4513,7 @@ def _assemble_scene_impl(
             flatten_affiliated=False,
             target_row_w=row_target_w,
             _align_ctx=align_ctx,
+            _pose_ctx=sub_pose_ctx,
         )
         return sc_res, next_fur, next_pyr
 
@@ -3465,6 +4540,7 @@ def _assemble_scene_impl(
         canvas_blocks = list(scene_spec.get("blocks", []))
         canvas_boxes: List[Box] = []
         canvas_bboxes: List[Tuple[float, float, float, float]] = []
+        canvas_item_registry: Dict[str, Tuple[ChemIR, Dict[str, Any]]] = {}
         cur_fur_c, cur_pyr_c = 0, 0
         for idx_cb, blk in enumerate(canvas_blocks):
             blk_title = blk.get("title")
@@ -3479,10 +4555,26 @@ def _assemble_scene_impl(
                 sub_txt = str(blk_yld)
 
             has_inline_mol = any(
-                blk.get(k) is not None for k in ("smiles", "sugar_spec", "ir", "generic_haworth")
+                blk.get(k) is not None for k in ("smiles", "sugar_spec", "ir", "generic_haworth", "clone")
             )
             if has_inline_mol:
-                ir_cb = _resolve_scope_item_ir(blk, prefix=f"cv{idx_cb}_")
+                if blk.get("clone") is not None and not any(blk.get(k) is not None for k in ("smiles", "sugar_spec", "ir", "generic_haworth")):
+                    src_cid = str(blk["clone"]).strip()
+                    if src_cid not in canvas_item_registry:
+                        raise ValueError(
+                            f"Unknown canvas clone source id {src_cid!r}; must match an earlier canvas block's 'id'."
+                        )
+                    from .pose_seed import apply_clone_edits as _apply_clone_edits
+                    src_ir_c, src_spec_c = canvas_item_registry[src_cid]
+                    src_seed_c = shared_seeds_by_id.get(src_cid) if blk.get("inherit_pose") is not False else None
+                    ir_cb, _ = _apply_clone_edits(src_ir_c, src_spec_c, blk.get("edits") or [], source_seed=src_seed_c)
+                else:
+                    ir_cb = _resolve_scope_item_ir(blk, prefix=f"cv{idx_cb}_")
+                if blk.get("id") is not None:
+                    cid_str = str(blk["id"]).strip()
+                    if cid_str:
+                        ir_cb.provenance["id"] = cid_str
+                        canvas_item_registry[cid_str] = (ir_cb, dict(blk))
                 sub_sc_cb = dict(blk.get("scene")) if isinstance(blk.get("scene"), dict) else {"kind": "single"}
                 if blk.get("titles") and "titles" not in sub_sc_cb:
                     sub_sc_cb["titles"] = list(blk["titles"])
@@ -3504,19 +4596,50 @@ def _assemble_scene_impl(
                     layout_policy=blk_ov_c.get("layout_policy", intent.layout_policy),
                     highlights=list(intent.highlights) + list(blk.get("highlights", [])) + list(blk_ov_c.get("highlights", [])),
                     annotations=list(blk.get("annotations", [])),
-                    face_toward=list(blk.get("face_toward", blk_ov_c.get("face_toward", intent.face_toward))),
+                    face_toward=_clone_face_toward(blk.get("face_toward", blk_ov_c.get("face_toward", intent.face_toward))),
                     align_core=blk_ov_c.get("align_core", intent.align_core),
                     scene=sub_sc_cb,
                     style_role=blk_ov_c.get("style_role", getattr(intent, "style_role", None)),
                     color=blk_ov_c.get("color", getattr(intent, "color", None)),
                     substituent_spheres=sp_cb,
                     markush_protect=blk_ov_c.get("markush_protect", getattr(intent, "markush_protect", None)),
+                    bracketed=blk_ov_c.get("bracketed", getattr(intent, "bracketed", None)),
+                    bracket=blk_ov_c.get("bracket", getattr(intent, "bracket", None)),
+                    bracket_charge=blk_ov_c.get("bracket_charge", getattr(intent, "bracket_charge", None)),
+                    bracket_style=blk_ov_c.get("bracket_style", getattr(intent, "bracket_style", None)),
                     oxocarbenium_conformer=blk_ov_c.get("oxocarbenium_conformer", getattr(intent, "oxocarbenium_conformer", None)),
                     conformer=blk_ov_c.get("conformer", getattr(intent, "conformer", None)),
                     scaffolds=blk_ov_c.get("scaffolds", getattr(intent, "scaffolds", None)),
                     alkyne_dir=blk_ov_c.get("alkyne_dir", getattr(intent, "alkyne_dir", None)),
+                    transform=blk_ov_c.get("transform", getattr(intent, "transform", None)),
+                    fold_hint=blk_ov_c.get("fold_hint", getattr(intent, "fold_hint", None)),
+                    highlight_atoms=blk_ov_c.get("highlight_atoms", getattr(intent, "highlight_atoms", None)),
+                    highlight_rings=blk_ov_c.get("highlight_rings", getattr(intent, "highlight_rings", None)),
+                    hero_bond=blk_ov_c.get("hero_bond", getattr(intent, "hero_bond", None)),
+                    inherit_pose=blk_ov_c.get("inherit_pose", getattr(intent, "inherit_pose", None)),
+                    flip_label=blk_ov_c.get("flip_label", getattr(intent, "flip_label", None)),
+                    edits=blk_ov_c.get("edits", getattr(intent, "edits", None)),
+                    pose_seed=(
+                        blk_ov_c.get("_pose_seed")
+                        if blk_ov_c.get("_pose_seed") is not None
+                        else blk_ov_c.get("pose_seed", getattr(intent, "_pose_seed", getattr(intent, "pose_seed", None)))
+                    ),
+                    cloned_from_id=(
+                        blk_ov_c.get("_cloned_from_id")
+                        if blk_ov_c.get("_cloned_from_id") is not None
+                        else blk_ov_c.get(
+                            "cloned_from_id",
+                            blk_ov_c.get("clone", getattr(intent, "_cloned_from_id", getattr(intent, "cloned_from_id", None))),
+                        )
+                    ),
                 )
-                sc_cb = _assemble_scene_impl([ir_cb], intent=cb_in, bundle=bundle, flatten_affiliated=False)
+                sc_cb = _assemble_scene_impl(
+                    [ir_cb],
+                    intent=cb_in,
+                    bundle=bundle,
+                    flatten_affiliated=False,
+                    _pose_ctx={"seeds_by_id": shared_seeds_by_id},
+                )
             elif blk.get("text") is not None and blk.get("mol") is None and not blk.get("mol_indices") and not blk.get("scene"):
                 t_sz_cb = float(blk.get("size", label_size))
                 t_fc_cb = int(blk.get("face", 0))
@@ -3568,6 +4691,13 @@ def _assemble_scene_impl(
             canvas_boxes.append(bx_cb)
             canvas_bboxes.append(bx_cb.full_bbox(pad=0.0))
 
+        cv_align_rules = list(scene_spec.get("align_rules") or []) + list(scene_spec.get("align_groups") or [])
+        cv_dist_rules = list(scene_spec.get("distribute_rules") or []) + list(scene_spec.get("distribute_groups") or [])
+        if canvas_boxes and (cv_align_rules or cv_dist_rules):
+            _apply_canvas_align_and_distribute(canvas_boxes, cv_align_rules, cv_dist_rules, style)
+            canvas_bboxes = [bx.full_bbox(pad=0.0) for bx in canvas_boxes]
+
+        canvas_id_map = _build_block_id_map(canvas_boxes)
         merged_cv = merge_boxes(canvas_boxes, style) if canvas_boxes else AssembledScene(style=style)
 
         for carr in scene_spec.get("arrows") or []:
@@ -3585,13 +4715,11 @@ def _assemble_scene_impl(
                 p1_cv = (float(carr.get("x1_bl", 0.0)) * bond_len, float(carr.get("y1_bl", 0.0)) * bond_len)
 
             if p0_cv is None or p1_cv is None:
-                fi_c = carr.get("from_block", carr.get("from"))
-                ti_c = carr.get("to_block", carr.get("to"))
-                if (
-                    isinstance(fi_c, int) and not isinstance(fi_c, bool)
-                    and isinstance(ti_c, int) and not isinstance(ti_c, bool)
-                    and 0 <= fi_c < len(canvas_bboxes) and 0 <= ti_c < len(canvas_bboxes)
-                ):
+                fi_raw_c = carr.get("from_block", carr.get("from"))
+                ti_raw_c = carr.get("to_block", carr.get("to"))
+                fi_c = _resolve_single_block_ref(fi_raw_c, canvas_boxes, canvas_id_map)
+                ti_c = _resolve_single_block_ref(ti_raw_c, canvas_boxes, canvas_id_map)
+                if fi_c is not None and ti_c is not None:
                     bf_c, bt_c = canvas_bboxes[fi_c], canvas_bboxes[ti_c]
                     cf_c = (0.5 * (bf_c[0] + bf_c[2]), 0.5 * (bf_c[1] + bf_c[3]))
                     ct_c = (0.5 * (bt_c[0] + bt_c[2]), 0.5 * (bt_c[1] + bt_c[3]))
@@ -3613,10 +4741,10 @@ def _assemble_scene_impl(
                             p0_cv = p0_cv or (xm_c, bf_c[1] - pad_a)
                             p1_cv = p1_cv or (xm_c, bt_c[3] + pad_a)
                 else:
-                    if p0_cv is None and isinstance(fi_c, int) and not isinstance(fi_c, bool) and 0 <= fi_c < len(canvas_bboxes):
+                    if p0_cv is None and fi_c is not None:
                         bf_c = canvas_bboxes[fi_c]
                         p0_cv = (0.5 * (bf_c[0] + bf_c[2]), 0.5 * (bf_c[1] + bf_c[3]))
-                    if p1_cv is None and isinstance(ti_c, int) and not isinstance(ti_c, bool) and 0 <= ti_c < len(canvas_bboxes):
+                    if p1_cv is None and ti_c is not None:
                         bt_c = canvas_bboxes[ti_c]
                         p1_cv = (0.5 * (bt_c[0] + bt_c[2]), 0.5 * (bt_c[1] + bt_c[3]))
             if p0_cv is None or p1_cv is None:
@@ -3641,7 +4769,7 @@ def _assemble_scene_impl(
                 mid_c = apex_c
                 nx_c, ny_c = out_dir_c
             else:
-                arrs_cv = build_arrow_dicts(carr, p0_cv, p1_cv, style)
+                arrs_cv = _build_reaction_arrow_dicts(carr, p0_cv, p1_cv, style)
                 for ad in arrs_cv:
                     if carr.get("dashed"):
                         ad["line_type"] = "Dashed"
@@ -3728,6 +4856,9 @@ def _assemble_scene_impl(
         eff_col_gh = scene_spec.get("color", gh_spec.get("color", getattr(intent, "color", None)))
         cidx_gh = _resolve_color_idx(eff_col_gh, style, default=3) if eff_col_gh is not None else None
         gh_mol = _build_generic_haworth_molecule(gh_spec, style=style, color_idx=cidx_gh, tag="scene")
+        gh_b_spec = _resolve_bracket_spec(intent)
+        if gh_b_spec is not None:
+            _apply_molecule_bracket(gh_mol, gh_b_spec, style)
         gh_caps: List[Dict[str, Any]] = []
         b_gh = gh_mol.bbox(pad=0.3 * bond_len)
         vb_gh = _mol_visual_bbox(gh_mol, 0.3 * bond_len, label_size)
@@ -3776,9 +4907,14 @@ def _assemble_scene_impl(
 
         div_fur, div_pyr = 0, 0
 
-        def _build_div_block(bdict: Dict[str, Any]) -> AssembledScene:
+        def _build_div_block(bdict: Dict[str, Any], *, upstream_seeds: Optional[List[Any]] = None) -> AssembledScene:
             nonlocal div_fur, div_pyr
-            sc_sub, div_fur, div_pyr = _assemble_subblock(bdict, fur_offset=div_fur, pyr_offset=div_pyr)
+            sc_sub, div_fur, div_pyr = _assemble_subblock(
+                bdict,
+                fur_offset=div_fur,
+                pyr_offset=div_pyr,
+                upstream_seeds=upstream_seeds,
+            )
             if bdict.get("card") and not _is_block_suppress_decorations(bdict, suppress_decor, style):
                 _wrap_card_around_scene(sc_sub, bdict["card"], style, bond_len, label_size)
             return sc_sub
@@ -3793,8 +4929,18 @@ def _assemble_scene_impl(
         )
         stem_box.translate(-sb_st[2], -stem_cy)
 
+        stem_pose_seeds: List[Any] = []
+        if pose_api is not None and scene_spec.get("inherit_pose") is not False and getattr(intent, "inherit_pose", None) is not False:
+            extract_seed_fn = pose_api[0]
+            for stm_m in stem_box.scene.molecules:
+                if stm_m.ir is not None and not _is_generic_haworth_ir(stm_m.ir):
+                    try:
+                        stem_pose_seeds.append(extract_seed_fn(stm_m, stm_m.ir))
+                    except Exception:
+                        pass
+
         branches_spec = list(scene_spec.get("branches", []))
-        br_boxes = [Box(_build_div_block(br), style) for br in branches_spec]
+        br_boxes = [Box(_build_div_block(br, upstream_seeds=stem_pose_seeds or None), style) for br in branches_spec]
         br_gap = float(scene_spec.get("branch_gap_bl", 1.5)) * bond_len
         br_style = str(scene_spec.get("branch_style", "fork")).lower()
         is_ortho_bus = br_style in ("bracket", "y_fork", "orthogonal")
@@ -3859,7 +5005,7 @@ def _assemble_scene_impl(
             arr_sp = {**br, **(br.get("arrow") or {})} if isinstance(br.get("arrow"), dict) else br
             head_pt = (bb_b[0] - 0.35 * bond_len, cy_b)
             tail_pt = (spine_x, cy_b) if is_ortho_bus else (hub_x, 0.0)
-            arrs_b = build_arrow_dicts(arr_sp, tail_pt, head_pt, style)
+            arrs_b = _build_reaction_arrow_dicts(arr_sp, tail_pt, head_pt, style)
             merged_div.arrows.extend(arrs_b)
             arr_b = arrs_b[0]
             a_style_b = str(arr_sp.get("style", arr_sp.get("arrow_style", "solid"))).lower()
@@ -4320,13 +5466,16 @@ def _assemble_scene_impl(
                 if pl_spec is not None:
                     _attach_pl_spec(bx, pl_spec, x_override=min_x_all)
 
-            # Compute global right-hand citation_x strictly past every row's full visual ink right edge
+            # Compute global right-hand citation_x strictly past every row's full VisualFrame ink right edge
             row_right_xs: List[float] = []
             for bx in raw_boxes:
                 fb = bx.full_bbox(pad=0.0)
                 hb = _scene_heteroatom_label_bounds(bx.scene, style)
                 rm_b = bx.scene.meta.get("reaction_metrics")
                 rx1 = max(fb[2], hb[2] if hb is not None else fb[2])
+                for m_row in bx.scene.molecules:
+                    vf_r = compute_visual_frame(m_row, style, include_implicit_h=True)
+                    rx1 = max(rx1, vf_r.ink_bbox[2])
                 if isinstance(rm_b, dict):
                     rx1 = max(rx1, float(rm_b.get("content_x1", rx1)))
                 row_right_xs.append(rx1)
@@ -4408,6 +5557,13 @@ def _assemble_scene_impl(
                 for cap in direct_pl_caps:
                     cap["x"] = flush_x
 
+        comp_align_rules = list(scene_spec.get("align_rules") or []) + list(scene_spec.get("align_groups") or [])
+        comp_dist_rules = list(scene_spec.get("distribute_rules") or []) + list(scene_spec.get("distribute_groups") or [])
+        if raw_boxes and (comp_align_rules or comp_dist_rules):
+            _apply_canvas_align_and_distribute(raw_boxes, comp_align_rules, comp_dist_rules, style)
+            block_bboxes = [bx.full_bbox(pad=0.0) for bx in raw_boxes]
+
+        comp_id_map = _build_block_id_map(raw_boxes)
         merged = merge_boxes(raw_boxes, style)
 
         # Explicitly requested show_divider=True is ALWAYS honored (even under thesis_minimal / suppress_decorations=True)
@@ -4468,12 +5624,26 @@ def _assemble_scene_impl(
                     })
 
         for ba in scene_spec.get("block_arrows", []):
-            fi_raw = int(ba.get("from_block", ba.get("from", 0)))
-            ti_raw = int(ba.get("to_block", ba.get("to", 1)))
-            if fi_raw not in orig_to_kept or ti_raw not in orig_to_kept:
-                continue
-            fi = orig_to_kept[fi_raw]
-            ti = orig_to_kept[ti_raw]
+            raw_fi = ba.get("from_block", ba.get("from", 0))
+            raw_ti = ba.get("to_block", ba.get("to", 1))
+            if isinstance(raw_fi, int) and not isinstance(raw_fi, bool):
+                if raw_fi not in orig_to_kept:
+                    continue
+                fi = orig_to_kept[raw_fi]
+            else:
+                fi_res = _resolve_single_block_ref(raw_fi, raw_boxes, comp_id_map)
+                if fi_res is None:
+                    continue
+                fi = fi_res
+            if isinstance(raw_ti, int) and not isinstance(raw_ti, bool):
+                if raw_ti not in orig_to_kept:
+                    continue
+                ti = orig_to_kept[raw_ti]
+            else:
+                ti_res = _resolve_single_block_ref(raw_ti, raw_boxes, comp_id_map)
+                if ti_res is None:
+                    continue
+                ti = ti_res
             if not (0 <= fi < len(block_bboxes) and 0 <= ti < len(block_bboxes)):
                 continue
             bf, bt = block_bboxes[fi], block_bboxes[ti]
@@ -4493,7 +5663,7 @@ def _assemble_scene_impl(
                 else:
                     p0 = (0.5 * (cf[0] + ct_b[0]), bf[1] - 0.25 * bond_len)
                     p1 = (0.5 * (cf[0] + ct_b[0]), bt[3] + 0.25 * bond_len)
-            arrs_ba = build_arrow_dicts(ba, p0, p1, style)
+            arrs_ba = _build_reaction_arrow_dicts(ba, p0, p1, style)
             merged.arrows.extend(arrs_ba)
             arr_ba = arrs_ba[0]
             if ba.get("label"):
@@ -4545,29 +5715,37 @@ def _assemble_scene_impl(
         return _finalize_scene(merged)
 
     item_style_overrides_by_mol: Dict[int, Dict[str, Any]] = {}
+    item_specs_by_mol: Dict[int, Dict[str, Any]] = {}
     for seq_i, it_sp in enumerate(scene_spec.get("items") or ()):
         if isinstance(it_sp, dict) and "text" not in it_sp:
             mi_ov = int(it_sp.get("mol", seq_i))
+            item_specs_by_mol[mi_ov] = it_sp
             ov = _extract_item_style_overrides(it_sp, allow_direct_color=True)
             if ov:
                 item_style_overrides_by_mol[mi_ov] = {**item_style_overrides_by_mol.get(mi_ov, {}), **ov}
     for cn_sp in scene_spec.get("cycle_nodes") or ():
         if isinstance(cn_sp, dict) and cn_sp.get("mol") is not None:
             mi_ov = int(cn_sp["mol"])
+            item_specs_by_mol.setdefault(mi_ov, cn_sp)
             ov = _extract_item_style_overrides(cn_sp, allow_direct_color=True)
             if ov:
                 item_style_overrides_by_mol[mi_ov] = {**item_style_overrides_by_mol.get(mi_ov, {}), **ov}
     for tio_sp in scene_spec.get("tangential_io") or ():
         if isinstance(tio_sp, dict) and tio_sp.get("mol") is not None:
             mi_ov = int(tio_sp["mol"])
+            item_specs_by_mol.setdefault(mi_ov, tio_sp)
             ov = _extract_item_style_overrides(tio_sp, allow_direct_color=False)
             if tio_sp.get("mol_color") is not None:
                 ov.setdefault("color", tio_sp["mol_color"])
             if ov:
                 item_style_overrides_by_mol[mi_ov] = {**item_style_overrides_by_mol.get(mi_ov, {}), **ov}
 
-    asms: List[AssembledMolecule] = []
-    mol_markush_specs: List[Optional[Any]] = []
+    # Precompute index-ordered orientation slices and base DisplayIntents (preserving fur_1/pyr_1 offsets)
+    n_irs = len(irs)
+    base_mol_intents: List[DisplayIntent] = []
+    pmi_by_mol: List[Optional[Dict[str, Any]]] = []
+    clone_src_by_idx: Dict[int, str] = {}
+    id_to_idx: Dict[str, int] = {}
     cur_fur_m, cur_pyr_m = 0, 0
     for idx_m, item_ir in enumerate(irs):
         sliced_m, cur_fur_m, cur_pyr_m = _slice_orientations_for_subset(
@@ -4587,23 +5765,133 @@ def _assemble_scene_impl(
             layout_policy=intent.layout_policy,
             highlights=list(intent.highlights),
             annotations=list(intent.annotations),
-            face_toward=list(intent.face_toward),
+            face_toward=_clone_face_toward(intent.face_toward),
             align_core=intent.align_core,
             scene=intent.scene,
             style_role=getattr(intent, "style_role", None),
             color=getattr(intent, "color", None),
             substituent_spheres=list(getattr(intent, "substituent_spheres", []) or []),
             markush_protect=getattr(intent, "markush_protect", None),
+            bracketed=getattr(intent, "bracketed", None),
+            bracket=getattr(intent, "bracket", None),
+            bracket_charge=getattr(intent, "bracket_charge", None),
+            bracket_style=getattr(intent, "bracket_style", None),
             oxocarbenium_conformer=getattr(intent, "oxocarbenium_conformer", None),
             conformer=getattr(intent, "conformer", None),
             scaffolds=getattr(intent, "scaffolds", None),
             alkyne_dir=getattr(intent, "alkyne_dir", None),
+            transform=getattr(intent, "transform", None),
+            fold_hint=getattr(intent, "fold_hint", None),
+            highlight_atoms=getattr(intent, "highlight_atoms", None),
+            highlight_rings=getattr(intent, "highlight_rings", None),
+            hero_bond=getattr(intent, "hero_bond", None),
+            inherit_pose=getattr(intent, "inherit_pose", None),
+            flip_label=getattr(intent, "flip_label", None),
+            edits=getattr(intent, "edits", None),
+            pose_seed=getattr(intent, "_pose_seed", getattr(intent, "pose_seed", None)),
+            cloned_from_id=getattr(intent, "_cloned_from_id", getattr(intent, "cloned_from_id", None)),
         )
-        if idx_m < len(per_mol_intents) and isinstance(per_mol_intents[idx_m], dict) and per_mol_intents[idx_m]:
-            mol_intent = _sub_intent(mol_intent, per_mol_intents[idx_m], intent.scene)
-        if idx_m in item_style_overrides_by_mol:
-            mol_intent = _sub_intent(mol_intent, item_style_overrides_by_mol[idx_m], intent.scene)
-        mol_markush_specs.append(getattr(mol_intent, "markush_protect", None))
+        pmi_m = (
+            per_mol_intents[idx_m]
+            if (idx_m < len(per_mol_intents) and isinstance(per_mol_intents[idx_m], dict) and per_mol_intents[idx_m])
+            else None
+        )
+        if pmi_m:
+            mol_intent = _sub_intent(mol_intent, pmi_m, intent.scene)
+        item_ov_m = item_style_overrides_by_mol.get(idx_m)
+        if item_ov_m:
+            mol_intent = _sub_intent(mol_intent, item_ov_m, intent.scene)
+        base_mol_intents.append(mol_intent)
+        pmi_by_mol.append(pmi_m)
+
+        mid = _mol_explicit_id(item_ir, item_specs_by_mol.get(idx_m), pmi_m)
+        if mid:
+            id_to_idx[mid] = idx_m
+        csrc = _mol_explicit_clone_source(mol_intent, item_ir, item_ov_m, pmi_m)
+        if csrc:
+            clone_src_by_idx[idx_m] = csrc
+
+    # Build strict directional upstream PoseSeed map:
+    # - reaction / condition_optimization: strictly forward across arrows (NEVER sideways between co-reactants!)
+    # - catalytic_cycle: entering substrates -> cycle nodes node[i] -> node[i+1] -> leaving out_mols / side_branches
+    # - explicit clone (_cloned_from_id / _pose_seed): honored across ALL scene kinds
+    upstream_indices_by_mol: Dict[int, List[int]] = {i: [] for i in range(n_irs)}
+    base_order: List[int] = list(range(n_irs))
+    if kind in ("reaction", "condition_optimization") and n_irs >= 2:
+        step_groups = _reaction_step_mol_groups(n_irs, scene_spec)
+        if step_groups:
+            base_order = []
+            seen_r: set = set()
+            prior_groups: List[List[int]] = []
+            for grp in step_groups:
+                ups_grp = [u for pgrp in reversed(prior_groups) for u in pgrp]
+                for mi_g in grp:
+                    if mi_g not in seen_r:
+                        seen_r.add(mi_g)
+                        base_order.append(mi_g)
+                        upstream_indices_by_mol[mi_g] = list(ups_grp)
+                prior_groups.append(grp)
+            for mi_r in range(n_irs):
+                if mi_r not in seen_r:
+                    seen_r.add(mi_r)
+                    base_order.append(mi_r)
+    elif kind == "catalytic_cycle" and n_irs >= 2:
+        base_order, upstream_indices_by_mol = _catalytic_cycle_assembly_plan(n_irs, scene_spec)
+
+    assembly_order = _order_with_clone_deps(base_order, clone_src_by_idx, id_to_idx)
+
+    asms_slots: List[Optional[AssembledMolecule]] = [None] * n_irs
+    mol_markush_specs: List[Optional[Any]] = [None] * n_irs
+    mol_bracket_specs: List[Optional[Dict[str, Any]]] = [None] * n_irs
+    seeds_by_mol_idx: Dict[int, Any] = {}
+
+    for idx_m in assembly_order:
+        item_ir = irs[idx_m]
+        mol_intent = base_mol_intents[idx_m]
+        pmi_m = pmi_by_mol[idx_m]
+        item_ov_m = item_style_overrides_by_mol.get(idx_m)
+
+        eff_hero_m = getattr(mol_intent, "hero_bond", None)
+        eff_flip_m = getattr(mol_intent, "flip_label", None)
+        eff_edits_m = getattr(mol_intent, "edits", None)
+
+        chosen_seed: Optional[Any] = None
+        if pose_api is not None and not _is_generic_haworth_ir(item_ir):
+            extract_seed_fn, match_core_fn, apply_seed_fn = pose_api
+            inh_ok, inh_forced = _resolve_inherit_pose(
+                scene_spec, intent, mol_intent, item_ir, item_ov=item_ov_m, pmi=pmi_m
+            )
+            exp_seed = _mol_explicit_pose_seed(mol_intent, item_ir, item_ov_m, pmi_m)
+            if not inh_ok:
+                try:
+                    mol_intent.inherit_pose = False
+                except Exception:
+                    pass
+            elif exp_seed is not None:
+                chosen_seed = exp_seed
+            elif idx_m in clone_src_by_idx and clone_src_by_idx[idx_m] in shared_seeds_by_id:
+                chosen_seed = shared_seeds_by_id[clone_src_by_idx[idx_m]]
+            else:
+                cand_seeds: List[Any] = [
+                    seeds_by_mol_idx[u]
+                    for u in upstream_indices_by_mol.get(idx_m, ())
+                    if u in seeds_by_mol_idx
+                ]
+                if inherited_upstream_seeds:
+                    cand_seeds.extend(inherited_upstream_seeds)
+                if cand_seeds:
+                    chosen_seed = _find_best_matching_seed(cand_seeds, item_ir, match_core_fn)
+            if chosen_seed is not None and inh_ok:
+                if inh_forced or not _seed_conflicts_with_explicit_conformer(chosen_seed, mol_intent):
+                    mol_intent = _preserve_extra_intent_attrs(
+                        apply_seed_fn(chosen_seed, item_ir, mol_intent),
+                        mol_intent,
+                    )
+                else:
+                    chosen_seed = None
+
+        mol_markush_specs[idx_m] = getattr(mol_intent, "markush_protect", None)
+        mol_bracket_specs[idx_m] = _resolve_bracket_spec(mol_intent)
         eff_col_m = getattr(mol_intent, "color", None)
         if eff_col_m is not None and "color" not in mol_intent.orientations.get("__molecule__", {}):
             mol_intent.orientations = _merge_orientations(mol_intent.orientations, {"__molecule__": {"color": eff_col_m}})
@@ -4631,15 +5919,41 @@ def _assemble_scene_impl(
             if or_patch:
                 mol_intent.orientations = _merge_orientations(mol_intent.orientations, or_patch)
         mol_asm_m = _assemble_ir_or_generic_haworth(
-            item_ir, intent=mol_intent, style=style, bundle=bundle, tag=f"m{idx_m}"
+            item_ir, intent=mol_intent, style=style, bundle=bundle, tag=f"m{idx_m}", pose_seed=chosen_seed
         )
+        if eff_hero_m is not None and (
+            _is_generic_haworth_ir(item_ir) or "hero_bond" not in getattr(DisplayIntent, "__dataclass_fields__", {})
+        ):
+            _apply_hero_bond_highlights(mol_asm_m, eff_hero_m, style)
+        if eff_flip_m is not None or eff_edits_m is not None:
+            _apply_flip_label_overrides(mol_asm_m, eff_flip_m, style, edits=eff_edits_m)
+        if getattr(mol_intent, "highlight_atoms", None) is not None or getattr(mol_intent, "highlight_rings", None) is not None:
+            _apply_molecule_highlights(
+                mol_asm_m,
+                getattr(mol_intent, "highlight_atoms", None),
+                getattr(mol_intent, "highlight_rings", None),
+                style,
+                bond_len,
+            )
         mol_spheres_m = [
             s for s in (getattr(mol_intent, "substituent_spheres", None) or [])
             if isinstance(s, dict) and (s.get("mol") is None or int(s["mol"]) == idx_m)
         ]
         if mol_spheres_m:
             _apply_substituent_spheres(mol_asm_m, mol_spheres_m, style, bond_len, label_size)
-        asms.append(mol_asm_m)
+        asms_slots[idx_m] = mol_asm_m
+
+        if pose_api is not None and not _is_generic_haworth_ir(item_ir):
+            try:
+                seed_m = pose_api[0](mol_asm_m, item_ir)
+                seeds_by_mol_idx[idx_m] = seed_m
+                mid_m = _mol_explicit_id(item_ir, item_specs_by_mol.get(idx_m), pmi_m)
+                if mid_m:
+                    shared_seeds_by_id[mid_m] = seed_m
+            except Exception:
+                pass
+
+    asms: List[AssembledMolecule] = [m for m in asms_slots if m is not None]
 
     align_common_cores_across_molecules(irs, asms, scene_spec, intent, bond_len=bond_len)
 
@@ -4659,6 +5973,27 @@ def _assemble_scene_impl(
                 pg_anns.append(mp_ann)
                 existing_pg_mols.add(int(mp_ann.get("mol", idx_m)))
     _preattach_markush_pg(asms, pg_anns, style)
+
+    if any(mol_bracket_specs):
+        from .scene_primitives import _find_atom_id as _find_aid_br
+        for ann in all_annotations:
+            if isinstance(ann, dict) and ann.get("kind") == "circled_charge":
+                mi_cc = int(ann.get("mol", 0))
+                if 0 <= mi_cc < len(asms):
+                    aid_cc = _find_aid_br(asms[mi_cc], str(ann.get("atom", "O5")))
+                    if aid_cc and aid_cc in asms[mi_cc].nodes:
+                        nd_cc = asms[mi_cc].nodes[aid_cc]
+                        entry_cc = (
+                            float(ann.get("dx_bl", 0.45)) * bond_len,
+                            float(ann.get("dy_bl", -0.45)) * bond_len,
+                            float(ann.get("radius", 10.5)),
+                        )
+                        cc_list = nd_cc.setdefault("_circled_charges", [])
+                        if entry_cc not in cc_list:
+                            cc_list.append(entry_cc)
+        for idx_m, b_spec_m in enumerate(mol_bracket_specs):
+            if b_spec_m is not None and 0 <= idx_m < len(asms):
+                _apply_molecule_bracket(asms[idx_m], b_spec_m, style)
 
     arrows: List[Dict[str, Any]] = []
     captions: List[Dict[str, Any]] = []

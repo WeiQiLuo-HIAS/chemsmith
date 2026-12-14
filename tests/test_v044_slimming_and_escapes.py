@@ -129,7 +129,7 @@ class TestV044SchemaTruth(unittest.TestCase):
         cat = dispatch_tool("chem_catalog", {"section": "all"})
         self.assertTrue(cat["ok"])
         self.assertIn("thesis_minimal", cat["styles"])
-        self.assertEqual(len(cat["templates"]), 29)
+        self.assertEqual(len(cat["templates"]), 37)
         self.assertEqual(len(cat["abbreviations"]), 74)
         self.assertEqual(len(cat["scenes"]), 16)
         scene_names = {s["kind"] for s in cat["scenes"]}
@@ -171,6 +171,19 @@ class TestV044SchemaTruth(unittest.TestCase):
             self.assertIn("thesis_minimal", draw_props["style_pack"]["enum"])
             stoich_props = tools_by_name["chem_stoich"].inputSchema["properties"]
             self.assertIn("target_scale_mmol", stoich_props)
+            self.assertIn("draw_workbench", tools_by_name)
+            wb_props = tools_by_name["draw_workbench"].inputSchema["properties"]
+            self.assertEqual(wb_props["preset"]["enum"], ["auto", "paper", "thesis_a4", "slide_16_9", "custom"])
+            op_enum = wb_props["ops"]["items"]["properties"]["op"]["enum"]
+            for req_op in (
+                "stamp", "clone", "markush", "clear_site", "attach", "set_label",
+                "recolor", "dim", "show_terminal_me", "decorate", "flip_h", "flip_v",
+                "rotate", "place", "step", "bracket", "arrow", "curved_arrow",
+                "text", "divider", "align", "distribute",
+            ):
+                self.assertIn(req_op, op_enum)
+            for req_prop in ("out_cdxml", "emit_cdx", "emit_png", "frame_width_pt", "white_frame"):
+                self.assertIn(req_prop, wb_props)
 
     def test_unified_scene_legend_sphere_def_and_text_def(self) -> None:
         """Unified scene.legend supports both kind='sphere_def' and kind='text_def'."""
