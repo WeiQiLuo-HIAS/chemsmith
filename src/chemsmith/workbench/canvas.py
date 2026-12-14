@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import json
 import math
 import re
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from ..canvas.vector_doc import VRect, cdxml_to_vector_doc
+from ..gates.geometry_gate import run_geometry_gate
 from ..io.normalizer import cdxml_to_cdx
 from ..render.png_renderer import render_png
 from ..render.preview import render_preview
@@ -444,6 +446,115 @@ class _DividerItem(_CanvasItem):
         self.y1 += dy
 
 
+class _BoxItem(_CanvasItem):
+    """Native ChemDraw vector rounded/plain box with explicit layer semantics ('background'|'foreground'|'mask')."""
+
+    def __init__(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        *,
+        fill: Optional[str] = None,
+        border: Optional[str] = "#94A3B8",
+        line_width: float = 1.2,
+        dashed: bool = False,
+        rounded: bool = True,
+        corner_radius: float = 600.0,
+        shadow: bool = False,
+        layer: str = "background",
+        label_item: Optional[_TextItem] = None,
+        name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> None:
+        norm_layer = str(layer or "background").strip().lower()
+        if norm_layer in ("bg", "back", "card"):
+            norm_layer = "background"
+        elif norm_layer in ("fg", "front"):
+            norm_layer = "foreground"
+        elif norm_layer not in ("background", "foreground", "mask"):
+            raise ValueError(f"Unsupported box layer {layer!r}; expected 'background', 'foreground', or 'mask'.")
+        eff_role = semantic_role or ("mask_pill" if norm_layer == "mask" else "group_box")
+        super().__init__("box", name=name, item_id=item_id, semantic_role=eff_role, tags=tags)
+        self.x0 = float(min(x0, x1))
+        self.y0 = float(min(y0, y1))
+        self.x1 = float(max(x0, x1))
+        self.y1 = float(max(y0, y1))
+        self.fill: Optional[str] = normalize_hex_color(fill) if fill else None
+        self.border: Optional[str] = normalize_hex_color(border) if border else None
+        self.line_width: float = float(line_width)
+        self.dashed: bool = bool(dashed)
+        self.rounded: bool = bool(rounded)
+        self.corner_radius: float = float(corner_radius)
+        self.shadow: bool = bool(shadow)
+        self.layer: str = norm_layer
+        self.label_item: Optional[_TextItem] = label_item
+
+    def bbox(self) -> Tuple[float, float, float, float]:
+        x0, y0, x1, y1 = self.x0, self.y0, self.x1, self.y1
+        if self.label_item is not None:
+            lx0, ly0, lx1, ly1 = self.label_item.bbox()
+            x0, y0, x1, y1 = min(x0, lx0), min(y0, ly0), max(x1, lx1), max(y1, ly1)
+        return (x0, y0, x1, y1)
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.x0 += dx
+        self.x1 += dx
+        self.y0 += dy
+        self.y1 += dy
+        if self.label_item is not None:
+            self.label_item.translate(dx, dy)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.item_id,
+            "type": "box",
+            "name": self.name,
+            "semantic_role": self.semantic_role,
+            "tags": list(self.tags),
+            "x0": float(self.x0),
+            "y0": float(self.y0),
+            "x1": float(self.x1),
+            "y1": float(self.y1),
+            "fill": self.fill,
+            "border": self.border,
+            "line_width": float(self.line_width),
+            "dashed": bool(self.dashed),
+            "rounded": bool(self.rounded),
+            "corner_radius": float(self.corner_radius),
+            "shadow": bool(self.shadow),
+            "layer": self.layer,
+            "label": self.label_item.to_dict() if self.label_item is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], *, item_id: Optional[str] = None) -> "_BoxItem":
+        raw_lbl = data.get("label")
+        lbl_it = _TextItem.from_dict(raw_lbl) if isinstance(raw_lbl, dict) else None
+        return cls(
+            float(data["x0"]),
+            float(data["y0"]),
+            float(data["x1"]),
+            float(data["y1"]),
+            fill=data.get("fill"),
+            border=data.get("border"),
+            line_width=float(data.get("line_width", 1.2)),
+            dashed=bool(data.get("dashed", False)),
+            rounded=bool(data.get("rounded", True)),
+            corner_radius=float(data.get("corner_radius", 600.0)),
+            shadow=bool(data.get("shadow", False)),
+            layer=str(data.get("layer", "background")),
+            label_item=lbl_it,
+            name=data.get("name"),
+            item_id=item_id or data.get("id"),
+            semantic_role=data.get("semantic_role"),
+            tags=data.get("tags"),
+        )
+
+
 class _TableItem(_CanvasItem):
     """Native ChemDraw vector reaction/condition screening table (rules, optional header/row shading, rich cells, footnotes)."""
 
@@ -660,6 +771,10 @@ class GroupHandle:
                     seen.add(id(it))
                     out.append(it)
         return out
+
+    @property
+    def kind(self) -> str:
+        return "group"
 
     @property
     def bbox(self) -> Tuple[float, float, float, float]:
@@ -922,8 +1037,37 @@ class Canvas:
             return self._named[key]
         if key in self._by_id:
             return self._by_id[key]
-        raise KeyError(
-            f"Unknown canvas object {key!r}; known IDs: {sorted(set(self._by_id.keys()) | set(self._named.keys()))}"
+        known = sorted(set(self._by_id.keys()) | set(self._named.keys()))
+        close = difflib.get_close_matches(key, known, n=3, cutoff=0.45)
+        hint = f" Did you mean {close}?" if close else ""
+        raise KeyError(f"Unknown canvas object {key!r}.{hint} Known IDs/names: {known}")
+
+    def _resolve_anchor_xy(
+        self,
+        at: Union[Tuple[float, float], Sequence[Any], HandleLike, str],
+    ) -> Tuple[float, float]:
+        """Resolve a unified canvas anchor: (x, y), HandleLike/name (center), or (handle, site[, dx, dy])."""
+        if _is_handle(at):
+            return (float(at.cx), float(at.cy))
+        if isinstance(at, str):
+            h = self.resolve(at)
+            return (float(h.cx), float(h.cy))
+        if isinstance(at, (list, tuple)):
+            if len(at) == 2:
+                if isinstance(at[0], (str, ItemHandle)) and isinstance(at[1], str):
+                    h = self.resolve(at[0])
+                    if isinstance(h, ItemHandle):
+                        return h.site(at[1])
+                    raise ValueError(f"Cannot resolve site {at[1]!r} on group handle {at[0]!r}.")
+                return (float(at[0]), float(at[1]))
+            if len(at) == 4 and isinstance(at[0], (str, ItemHandle)) and isinstance(at[1], str):
+                h = self.resolve(at[0])
+                if isinstance(h, ItemHandle):
+                    px, py = h.site(at[1])
+                    return (px + float(at[2]), py + float(at[3]))
+                raise ValueError(f"Cannot resolve site {at[1]!r} on group handle {at[0]!r}.")
+        raise ValueError(
+            f"Unsupported anchor {at!r}; pass (x, y), a handle/name (anchors to center), or (handle, site)."
         )
 
     def resolve(self, target: Union[str, HandleLike]) -> HandleLike:
@@ -953,6 +1097,7 @@ class Canvas:
         mol: Mol,
         *,
         name: Optional[str] = None,
+        at: Optional[Union[Tuple[float, float], Sequence[Any], HandleLike, str]] = None,
         x: Optional[float] = None,
         y: Optional[float] = None,
         right_of: Optional[HandleLike] = None,
@@ -968,7 +1113,19 @@ class Canvas:
         semantic_role: Optional[str] = None,
         tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
-        """Place a clone of `mol` onto the canvas using exact visual edges or `ring_cy` alignment."""
+        """Place a clone of `mol` onto the canvas using exact visual edges, `at=(x,y)|handle`, or `ring_cy` alignment."""
+        if at is not None:
+            ax, ay = self._resolve_anchor_xy(at)
+            if _is_handle(at) or isinstance(at, str):
+                if align_cx is None and x is None:
+                    align_cx = ax
+                if align_y is None and align_ring_y is None and y is None:
+                    align_y = ay
+            else:
+                if x is None:
+                    x = ax
+                if y is None:
+                    y = ay
         m = mol.clone()
         x0, y0, x1, y1 = m.visual_bbox()
         cur_cx = 0.5 * (x0 + x1)
@@ -2061,7 +2218,7 @@ class Canvas:
 
         # Compute anchor (x, y) where y is baseline of first line
         if at is not None:
-            tx, ty = float(at[0]), float(at[1])
+            tx, ty = self._resolve_anchor_xy(at)
         else:
             # Horizontal
             if between is not None:
@@ -2682,6 +2839,130 @@ class Canvas:
         self._prefs_applied = True
         return applied
 
+    def box(
+        self,
+        targets: Optional[Union[HandleLike, str, Sequence[Union[HandleLike, str]]]] = None,
+        *,
+        bounds: Optional[Tuple[float, float, float, float]] = None,
+        at: Optional[Tuple[float, float]] = None,
+        width: Optional[float] = None,
+        height: Optional[float] = None,
+        padding: float = 12.0,
+        pad_x: Optional[float] = None,
+        pad_y: Optional[float] = None,
+        fill: Optional[str] = None,
+        border: Optional[str] = "#94A3B8",
+        line_width: float = 1.2,
+        dashed: bool = False,
+        rounded: bool = True,
+        corner_radius: float = 600.0,
+        shadow: bool = False,
+        layer: str = "background",
+        label: Optional[str] = None,
+        label_pos: str = "auto",
+        label_color: str = "black",
+        label_size: Optional[float] = None,
+        label_bold: bool = True,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Draw a rounded or plain vector box/card/mask with explicit layer semantics ('background'|'foreground'|'mask')."""
+        px = float(padding if pad_x is None else pad_x)
+        py = float(padding if pad_y is None else pad_y)
+        norm_layer = str(layer or "background").strip().lower()
+        if norm_layer in ("bg", "back", "card"):
+            norm_layer = "background"
+        elif norm_layer in ("fg", "front"):
+            norm_layer = "foreground"
+
+        lbl_sz = float(label_size if label_size is not None else (self.caption_size if norm_layer == "mask" else max(11.0, self.caption_size - 1.0)))
+        lbl_col = normalize_hex_color(label_color)
+        lbl_spans = (
+            parse_workbench_text(str(label), default_color=lbl_col, default_size=lbl_sz, default_bold=label_bold)
+            if (label is not None and str(label).strip())
+            else None
+        )
+
+        eff_lpos = str(label_pos or "auto").strip().lower()
+        if eff_lpos == "auto":
+            eff_lpos = "center" if (norm_layer == "mask" or (targets is None and at is not None)) else "top_left"
+
+        lbl_tw, lbl_th = 0.0, 0.0
+        if lbl_spans is not None:
+            bx0, by0, bx1, by1 = measure_rich_bbox(lbl_spans, 0.0, 0.0, just="Left", default_size=lbl_sz)
+            lbl_tw, lbl_th = bx1 - bx0, by1 - by0
+
+        if bounds is not None:
+            x0, y0, x1, y1 = float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3])
+        elif targets is not None:
+            t_list = [targets] if isinstance(targets, (ItemHandle, GroupHandle, str)) else list(targets)
+            if not t_list:
+                raise ValueError("Canvas.box(targets=...) requires at least one handle.")
+            bbs = [self.resolve(t).bbox for t in t_list]
+            header_extra = (lbl_th + 10.0) if (lbl_spans is not None and eff_lpos in ("top_left", "top_center")) else 0.0
+            x0 = min(b[0] for b in bbs) - px
+            y0 = min(b[1] for b in bbs) - py - header_extra
+            x1 = max(b[2] for b in bbs) + px
+            y1 = max(b[3] for b in bbs) + py
+            if lbl_spans is not None and eff_lpos in ("top_left", "top_center"):
+                x1 = max(x1, x0 + lbl_tw + 18.0)
+        elif at is not None:
+            cx, cy = self._resolve_anchor_xy(at)
+            if width is not None and height is not None:
+                bw, bh = float(width), float(height)
+            elif lbl_spans is not None:
+                bw = float(width) if width is not None else max(48.0, lbl_tw + 2.0 * px)
+                bh = float(height) if height is not None else max(22.0, lbl_th + 1.4 * py)
+            else:
+                bw = float(width) if width is not None else 96.0
+                bh = float(height) if height is not None else 36.0
+            x0, y0, x1, y1 = cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh
+        else:
+            raise ValueError("Canvas.box requires targets=..., bounds=(x0,y0,x1,y1), or at=(cx,cy).")
+
+        lbl_item: Optional[_TextItem] = None
+        if lbl_spans is not None:
+            if eff_lpos == "center":
+                lx = 0.5 * (x0 + x1)
+                ly = 0.5 * (y0 + y1) + 0.34 * lbl_sz
+                lbl_item = _TextItem(lbl_spans, lx, ly, just="Center", size=lbl_sz)
+            elif eff_lpos == "top_center":
+                lx = 0.5 * (x0 + x1)
+                ly = y0 + lbl_th + 5.0
+                lbl_item = _TextItem(lbl_spans, lx, ly, just="Center", size=lbl_sz)
+            else:
+                lx = x0 + 9.0
+                ly = y0 + lbl_th + 5.0
+                lbl_item = _TextItem(lbl_spans, lx, ly, just="Left", size=lbl_sz)
+
+        fill_hex = normalize_hex_color(fill) if fill else None
+        border_hex = normalize_hex_color(border) if border else None
+        item_id = self._alloc_item_id("box", name)
+        item = _BoxItem(
+            x0,
+            y0,
+            x1,
+            y1,
+            fill=fill_hex,
+            border=border_hex,
+            line_width=line_width,
+            dashed=dashed,
+            rounded=rounded,
+            corner_radius=corner_radius,
+            shadow=shadow,
+            layer=norm_layer,
+            label_item=lbl_item,
+            name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+        )
+        self._items.append(item)
+        h = ItemHandle(item, self)
+        self._register_handle(h, name)
+        return h
+
     def to_doc(self, *, doc_id: Optional[str] = None) -> Dict[str, Any]:
         """Serialize the entire live Canvas losslessly into a reversible `.csmith.json` dict."""
         mols_out: Dict[str, Dict[str, Any]] = {}
@@ -2809,6 +3090,8 @@ class Canvas:
                         "span_pad": float(it.span_pad),
                     }
                 )
+            elif isinstance(it, _BoxItem):
+                objects_out.append(it.to_dict())
             elif isinstance(it, _TableItem):
                 objects_out.append(it.to_dict())
 
@@ -3014,6 +3297,9 @@ class Canvas:
                     semantic_role=orole,
                     tags=otags,
                 )
+            elif otype == "box":
+                item_id = oid or cv._alloc_item_id("box", oname)
+                item = _BoxItem.from_dict(obj, item_id=item_id)
             elif otype == "table":
                 item_id = oid or cv._alloc_item_id("table", oname)
                 item = _TableItem.from_dict(obj, item_id=item_id)
@@ -3033,6 +3319,225 @@ class Canvas:
             m_ids = [str(mid) for mid in (grp.get("members") or []) if str(mid) in cv._by_id]
             if gid and m_ids:
                 cv.group([cv._by_id[mid] for mid in m_ids], name=gid)
+
+        return cv
+
+    @classmethod
+    def from_cdxml(
+        cls,
+        cdxml_path_or_text: Union[str, Path],
+        *,
+        preset: str = "paper",
+        use_local_prefs: bool = False,
+        prefs_path: Optional[Union[str, Path]] = None,
+    ) -> "Canvas":
+        """Import any standard CDXML file (from chem_draw or desktop ChemDraw) into a live editable Canvas."""
+        raw_str = str(cdxml_path_or_text)
+        doc_id_default: Optional[str] = None
+        if "<CDXML" in raw_str:
+            xml_text = raw_str
+        else:
+            p = Path(cdxml_path_or_text).expanduser()
+            xml_text = p.read_text(encoding="utf-8")
+            doc_id_default = p.stem
+
+        root = ET.fromstring(xml_text)
+        ct: Dict[int, str] = {2: "#FFFFFF", 3: "#000000"}
+        ct_el = root.find("colortable")
+        if ct_el is not None:
+            for i_c, c_el in enumerate(ct_el.findall("color")):
+                r_c = max(0, min(255, int(round(float(c_el.attrib.get("r", "0")) * 255.0))))
+                g_c = max(0, min(255, int(round(float(c_el.attrib.get("g", "0")) * 255.0))))
+                b_c = max(0, min(255, int(round(float(c_el.attrib.get("b", "0")) * 255.0))))
+                ct[2 + i_c] = f"#{r_c:02X}{g_c:02X}{b_c:02X}"
+
+        bl = float(root.attrib.get("BondLength", "25.2"))
+        lsz = float(root.attrib.get("LabelSize", "14.0"))
+        csz = float(root.attrib.get("CaptionSize", "12.0"))
+        lw = float(root.attrib.get("LineWidth", "1.59"))
+        bw = float(root.attrib.get("BoldWidth", "3.66"))
+
+        cv = cls(
+            preset=preset,
+            bond_length=bl,
+            label_size=lsz,
+            caption_size=csz,
+            line_width=lw,
+            bold_width=bw,
+            doc_id=doc_id_default,
+            use_local_prefs=use_local_prefs,
+            prefs_path=prefs_path,
+        )
+
+        page = root.find("page")
+        if page is None:
+            return cv
+
+        page_w_in = float(page.attrib.get("Width", "0") or "0")
+        page_h_in = float(page.attrib.get("Height", "0") or "0")
+
+        # Flatten top-level <group> containers so grouped molecules/arrows/labels are directly editable
+        elems: List[ET.Element] = []
+        def _collect_page_els(parent: ET.Element) -> None:
+            for ch in parent:
+                if ch.tag == "group":
+                    _collect_page_els(ch)
+                else:
+                    elems.append(ch)
+        _collect_page_els(page)
+
+        arrow_zs = [float(el.attrib.get("Z", "1") or "1") for el in elems if el.tag == "arrow"]
+        max_arrow_z: Optional[float] = max(arrow_zs) if arrow_zs else None
+
+        def _xy(attr: Optional[str]) -> Tuple[float, float]:
+            pts = [float(v) for v in (attr or "").split()]
+            return (pts[0], pts[1]) if len(pts) >= 2 else (0.0, 0.0)
+
+        def _bb(attr: Optional[str]) -> Tuple[float, float, float, float]:
+            pts = [float(v) for v in (attr or "").split()]
+            return (pts[0], pts[1], pts[2], pts[3]) if len(pts) >= 4 else (0.0, 0.0, 0.0, 0.0)
+
+        for el in elems:
+            z_v = float(el.attrib.get("Z", "1") or "1")
+            c_hex = ct.get(int(el.attrib.get("color", "3") or "3"), "#000000")
+            if el.tag == "fragment":
+                mol = Mol.from_cdxml_fragment(el, colortable=ct, bond_length=bl, label_size=lsz)
+                iid = cv._alloc_item_id("mol", None)
+                item = _MolItem(mol, name=iid, item_id=iid)
+                cv._items.append(item)
+                cv._register_handle(ItemHandle(item, cv), iid)
+            elif el.tag == "arrow":
+                tx, ty = _xy(el.attrib.get("Tail3D"))
+                hx, hy = _xy(el.attrib.get("Head3D"))
+                lw_a = float(el.attrib.get("LineWidth", str(lw)) or lw)
+                hsz_a = int(float(el.attrib.get("HeadSize", "850") or "850"))
+                if "Center3D" in el.attrib and "AngularSize" in el.attrib:
+                    cx_a, cy_a = _xy(el.attrib.get("Center3D"))
+                    maj_x, maj_y = _xy(el.attrib.get("MajorAxisEnd3D"))
+                    rad_a = math.hypot(maj_x - cx_a, maj_y - cy_a) or math.hypot(tx - cx_a, ty - cy_a) or 20.0
+                    iid = cv._alloc_item_id("curved_arrow", None)
+                    item = _CurvedArrowItem(
+                        tail=(tx, ty),
+                        head=(hx, hy),
+                        center=(cx_a, cy_a),
+                        radius=rad_a,
+                        angular_size=float(el.attrib.get("AngularSize", "90.0") or "90.0"),
+                        head_type=str(el.attrib.get("ArrowheadHead", "Full") or "Full"),
+                        color=c_hex,
+                        line_width=lw_a,
+                        head_size=hsz_a,
+                        name=iid,
+                        item_id=iid,
+                    )
+                else:
+                    iid = cv._alloc_item_id("arrow", None)
+                    sh = {
+                        "tail": (tx, ty),
+                        "head": (hx, hy),
+                        "head_type": str(el.attrib.get("ArrowheadHead", "Full") or "Full"),
+                        "tail_type": str(el.attrib.get("ArrowheadTail", "") or ""),
+                        "arrow_style": str(el.attrib.get("ArrowheadType", "Solid") or "Solid"),
+                        "line_type": str(el.attrib.get("LineType", "") or ""),
+                        "shaft_spacing": int(float(el.attrib.get("ArrowShaftSpacing", "0") or "0")),
+                        "color": c_hex,
+                        "line_width": lw_a,
+                        "head_size": hsz_a,
+                    }
+                    item = _ArrowItem(shafts=[sh], labels=[], name=iid, item_id=iid)
+                cv._items.append(item)
+                cv._register_handle(ItemHandle(item, cv), iid)
+            elif el.tag == "t":
+                tx, ty = _xy(el.attrib.get("p"))
+                just = str(
+                    el.attrib.get("CaptionJustification")
+                    or el.attrib.get("Justification")
+                    or "Left"
+                )
+                spans: List[RichSpan] = []
+                sz_last = csz
+                for s_el in el.findall("s"):
+                    stxt = s_el.text or ""
+                    if not stxt:
+                        continue
+                    fc = int(s_el.attrib.get("face", "0") or "0")
+                    scol = ct.get(int(s_el.attrib.get("color", "3") or "3"), c_hex)
+                    ssz = float(s_el.attrib.get("size", str(csz)) or csz)
+                    sz_last = ssz
+                    fid = int(s_el.attrib.get("font", "3") or "3")
+                    is_formula = (fc & 96) == 96
+                    scr = "normal" if is_formula else ("super" if (fc & 64) else ("sub" if (fc & 32) else "normal"))
+                    spans.append(
+                        RichSpan(
+                            text=stxt,
+                            color=scol,
+                            bold=bool(fc & 1),
+                            italic=bool(fc & 2),
+                            script=scr,
+                            is_symbol=(fid == 7),
+                            size=ssz,
+                        )
+                    )
+                if spans:
+                    iid = cv._alloc_item_id("text", None)
+                    item = _TextItem(spans, tx, ty, just=just, size=sz_last, name=iid, item_id=iid)
+                    cv._items.append(item)
+                    cv._register_handle(ItemHandle(item, cv), iid)
+            elif el.tag == "graphic":
+                gtype = el.attrib.get("GraphicType", "")
+                x0, y0, x1, y1 = _bb(el.attrib.get("BoundingBox"))
+                lw_g = float(el.attrib.get("LineWidth", str(lw)) or lw)
+                dashed_g = "dashed" in str(el.attrib.get("LineType", "")).lower()
+                if gtype == "Rectangle":
+                    rt = str(el.attrib.get("RectangleType", "")).lower()
+                    ft = str(el.attrib.get("FillType", "")).lower()
+                    fill_s = ("solid" in ft) or ("filled" in rt)
+                    # Skip invisible white page-frame border emitted by locked-frame presets
+                    if (
+                        not fill_s
+                        and c_hex.upper() == "#FFFFFF"
+                        and page_w_in > 0
+                        and abs(abs(x1 - x0) - page_w_in) < 2.0
+                        and abs(abs(y1 - y0) - page_h_in) < 2.0
+                    ):
+                        continue
+                    is_white_pill = fill_s and ("roundedge" in rt) and c_hex.upper() in ("#FFFFFF", "#FFF")
+                    layer_g = "mask" if (is_white_pill or (max_arrow_z is not None and z_v > max_arrow_z)) else "background"
+                    iid = cv._alloc_item_id("box", None)
+                    item = _BoxItem(
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        fill=c_hex if fill_s else None,
+                        border=c_hex if (not fill_s and lw_g > 0) else None,
+                        line_width=lw_g,
+                        dashed=dashed_g,
+                        rounded=("roundedge" in rt) or ("CornerRadius" in el.attrib),
+                        corner_radius=float(el.attrib.get("CornerRadius", "600") or "600"),
+                        shadow=("shadow" in rt) or ("ShadowSize" in el.attrib),
+                        layer=layer_g,
+                        name=iid,
+                        item_id=iid,
+                    )
+                    cv._items.append(item)
+                    cv._register_handle(ItemHandle(item, cv), iid)
+                elif gtype == "Line":
+                    orient_g = "v" if abs(x1 - x0) < abs(y1 - y0) else "h"
+                    iid = cv._alloc_item_id("divider", None)
+                    item = _DividerItem(
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        orient=orient_g,
+                        color=c_hex,
+                        line_width=lw_g,
+                        dashed=dashed_g,
+                        name=iid,
+                        item_id=iid,
+                    )
+                    cv._items.append(item)
+                    cv._register_handle(ItemHandle(item, cv), iid)
 
         return cv
 
@@ -3336,6 +3841,49 @@ class Canvas:
                 page_mid.append(ET.Element("arrow", a_attr))
             elif isinstance(it, _TextItem):
                 page_fg.append(emit_text_elem(it))
+            elif isinstance(it, _BoxItem):
+                target_bucket = page_bg if it.layer == "background" else page_fg
+                bb_str = (
+                    f"{it.x0 + dx:.2f} {it.y0 + dy:.2f} "
+                    f"{it.x1 + dx:.2f} {it.y1 + dy:.2f}"
+                )
+                if it.fill:
+                    fcidx = color_table.register(it.fill)
+                    f_attr: Dict[str, str] = {
+                        "id": alloc_id(),
+                        "Z": alloc_z(),
+                        "GraphicType": "Rectangle",
+                        "FillType": "Solid",
+                        "BoundingBox": bb_str,
+                        "color": str(fcidx),
+                        "LineWidth": "0.00",
+                    }
+                    if it.rounded:
+                        f_attr["RectangleType"] = "RoundEdge Filled"
+                        f_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
+                    elif it.shadow:
+                        f_attr["RectangleType"] = "Shadow Filled"
+                    target_bucket.append(ET.Element("graphic", f_attr))
+                if it.border and it.line_width > 0.0:
+                    bcidx = color_table.register(it.border)
+                    b_attr: Dict[str, str] = {
+                        "id": alloc_id(),
+                        "Z": alloc_z(),
+                        "GraphicType": "Rectangle",
+                        "BoundingBox": bb_str,
+                        "color": str(bcidx),
+                        "LineWidth": f"{it.line_width:.2f}",
+                    }
+                    if it.rounded:
+                        b_attr["RectangleType"] = "RoundEdge"
+                        b_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
+                    elif it.shadow:
+                        b_attr["RectangleType"] = "Shadow"
+                    if it.dashed:
+                        b_attr["LineType"] = "Dashed"
+                    target_bucket.append(ET.Element("graphic", b_attr))
+                if it.label_item is not None:
+                    page_fg.append(emit_text_elem(it.label_item))
             elif isinstance(it, _TableItem):
                 for r in it.rects:
                     rcidx = color_table.register(str(r["color"]))
@@ -3411,11 +3959,13 @@ class Canvas:
                 "DrawingSpace": "pages",
             },
         )
-        for el in page_bg:
-            page.append(el)
-        for el in page_mid:
-            page.append(el)
-        for el in page_fg:
+        # Assign strictly monotonic page-level Z values in layer order (page_bg < page_mid < page_fg)
+        # while leaving inner <fragment> node/bond Z values (CrossingBonds) untouched.
+        z_layer_seq = 1
+        for el in (*page_bg, *page_mid, *page_fg):
+            if el.tag != "fragment":
+                el.attrib["Z"] = str(z_layer_seq)
+                z_layer_seq += 1
             page.append(el)
 
         xml_body = ET.tostring(root, encoding="unicode")
@@ -3433,6 +3983,8 @@ class Canvas:
             "center_in_frame": eff_center,
             "ink_width_pt": round(ink_w, 2),
             "ink_height_pt": round(ink_h, 2),
+            "offset_dx": float(dx),
+            "offset_dy": float(dy),
             "frame_overflow_warning": frame_overflow_warning,
         }
         return full_xml, page_w, page_h, meta
@@ -3464,6 +4016,7 @@ class Canvas:
         emit_png: bool = True,
         emit_svg: bool = False,
         emit_doc: bool = False,
+        run_verify: bool = True,
         width_px: int = 2400,
         margin_pt: float = 24.0,
         margin_px: int = 42,
@@ -3589,6 +4142,38 @@ class Canvas:
                     except Exception as exc:
                         warnings.append(f"PNG auto-crop skipped: {exc}")
 
+        off_dx = float(meta.get("offset_dx", 0.0))
+        off_dy = float(meta.get("offset_dy", 0.0))
+        layout_map: Dict[str, Dict[str, Any]] = {}
+        map_entries = list(self._named.items()) if self._named else list(self._by_id.items())
+        for h_key, h_obj in map_entries:
+            bx0, by0, bx1, by1 = h_obj.bbox
+            layout_map[str(h_key)] = {
+                "kind": str(getattr(h_obj, "kind", "group")),
+                "bbox": [
+                    round(bx0 + off_dx, 1),
+                    round(by0 + off_dy, 1),
+                    round(bx1 + off_dx, 1),
+                    round(by1 + off_dy, 1),
+                ],
+                "cx": round(0.5 * (bx0 + bx1) + off_dx, 1),
+                "cy": round(0.5 * (by0 + by1) + off_dy, 1),
+            }
+
+        gate2_summary: Optional[Dict[str, Any]] = None
+        if run_verify:
+            try:
+                g2 = run_geometry_gate(dst)
+                gate2_summary = {
+                    "ok": bool(g2.get("ok")),
+                    "error_count": len(g2.get("errors") or []),
+                    "warning_count": len(g2.get("warnings") or []),
+                    "errors": list(g2.get("errors") or []),
+                    "warnings": list(g2.get("warnings") or []),
+                }
+            except Exception as exc:
+                warnings.append(f"Gate 2 geometry check skipped: {exc}")
+
         out: Dict[str, Any] = {
             "ok": True,
             "cdxml": str(dst),
@@ -3603,7 +4188,10 @@ class Canvas:
             "ink_width_pt": meta["ink_width_pt"],
             "frame_overflow_warning": meta["frame_overflow_warning"],
             "applied_preferences": list(self.applied_preferences),
+            "layout_map": layout_map,
         }
+        if gate2_summary is not None:
+            out["gate2"] = gate2_summary
         if warnings:
             out["warnings"] = warnings
         return out

@@ -44,7 +44,7 @@ dsh plugin add "github:WeiQiLuo-HIAS/chemsmith#path:dsh-bundle"
 - `mcp__chemsmith__draw_workbench`（执行 Agent-Native ChemDraw 活画板操作 `stamp`/`clone`/`markush`/`attach`/`flip_h`/`step`/`parallel_2`/`bracket`/`divider`/`align`/`distribute`，支持 `paper` / `thesis_a4` / `slide_16_9` 预设与固定宽隐形白框导出 `.cdxml`/`.cdx`/`.png`/`.svg`）
 - `mcp__chemsmith__chem_verify`（校验结构或已有 `.cdxml`）
 - `mcp__chemsmith__chem_read`（从 `.cdxml` 反读结构、SMILES 与化学式）
-- `mcp__chemsmith__chem_catalog`（查看支持的期刊样式、37 套注册环模板、74 个标准缩写、16 种排版场景、`starters` 快捷卡与 5 大设计剧本含 `lab_notebook`）
+- `mcp__chemsmith__chem_catalog`（查看支持的期刊样式、37 套注册环模板、81 个标准缩写、16 种排版场景、`starters` 快捷卡与 5 大设计剧本含 `lab_notebook`）
 - `mcp__chemsmith__chem_stoich`（纯本地 RDKit 化学计量与产率计算：自动核算分子式、MW、`exact_mass`、4 位小数 `hrms` 加合离子、当量、`mol%`、投料质量/体积、理论产量与实际收率）
 - `mcp__chemsmith__normalize_cdxml`（一键规范化清洗外部桌面 ChemDraw `.cdx`/`.cdxml` 文件：去装饰外框保留小内框、统一纯黑文字与 Arial 字体、按目标键长等比缩放、紧致裁边并导出 `.cdxml`/`.cdx`/`.svg`/`.png`）
 

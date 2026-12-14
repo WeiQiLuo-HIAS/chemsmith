@@ -430,11 +430,11 @@ class TestV033Fixes(unittest.TestCase):
                 )
 
     # ------------------------------------------------------------------
-    # 8. Multi-hop superatoms (74 abbrs) & upright (1->6) / (S)-CHF disaccharides
+    # 8. Multi-hop superatoms (81 abbrs) & upright (1->6) / (S)-CHF disaccharides
     # ------------------------------------------------------------------
     def test_08_multihop_superatoms_and_upright_disaccharides(self) -> None:
         reg = AbbreviationRegistry(load_packs(include_user_packs=False))
-        self.assertEqual(len(reg.entries), 74)
+        self.assertEqual(len(reg.entries), 81)
         for req in ("CCl3", "N2", "NO2", "CF3", "NHBoc", "Ph"):
             self.assertIsNotNone(reg.get(req), f"Missing built-in abbreviation {req}")
 

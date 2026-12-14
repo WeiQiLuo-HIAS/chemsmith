@@ -728,6 +728,21 @@ def _validate_geometry_page(
             if matched_haworth or _is_oxygenated_sugar_like_ring(cyc):
                 sugar_like_ring_indices.add(cur_ridx)
 
+        # Identify 3-membered rings with >=2 non-carbon heteroatoms (e.g. diaziridine NH-NH, diazirine N=N)
+        # where glyph-aware clearance legitimately extends all 3 triangle edges up to ~1.45 BL.
+        hetero_3ring_bonds: Set[Tuple[str, str]] = set()
+        for a_id, nbs_a in adj.items():
+            nb_list = list(nbs_a)
+            for i_n in range(len(nb_list)):
+                for j_n in range(i_n + 1, len(nb_list)):
+                    u3, v3 = nb_list[i_n], nb_list[j_n]
+                    if v3 in adj.get(u3, ()):
+                        het_cnt = sum(1 for x3 in (a_id, u3, v3) if nodes.get(x3, {}).get("element", 6) != 6)
+                        if het_cnt >= 2:
+                            hetero_3ring_bonds.add(tuple(sorted((a_id, u3))))
+                            hetero_3ring_bonds.add(tuple(sorted((a_id, v3))))
+                            hetero_3ring_bonds.add(tuple(sorted((u3, v3))))
+
         # Identify bridged polycycles / cages (any 5/6-ring sharing >= 3 atoms with another 5/6-ring,
         # e.g. adamantane, [3.2.1] bicyclics, norbornane) so 3D cage perspective foreshortening & interior
         # bridge projections are cleanly distinguished from 2D monocyclic / fused-ring defects.
@@ -872,6 +887,11 @@ def _validate_geometry_page(
                 # Exempt CrossingBonds single-bond stubs (e.g. Markush PG stubs) from deviation warnings
                 if d_bl < 0.65 or d_bl > 1.55:
                     errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
+            elif ksort in hetero_3ring_bonds:
+                if d_bl < 0.70 or d_bl > 1.58:
+                    errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
+                elif d_bl < 0.85 or d_bl > 1.48:
+                    warnings.append({"code": "bond_length_deviation", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
             elif _is_metal_el(nodes[u]["element"]) or _is_metal_el(nodes[v]["element"]):
                 if d_bl < 0.25 or d_bl > 4.0:
                     errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})

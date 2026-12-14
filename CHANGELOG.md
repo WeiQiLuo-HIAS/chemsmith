@@ -4,6 +4,30 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-15
+
+### Added
+- **Unified `sugar_truth` & General Organic Template Bar + Structural Inspection (`workbench/mol.py`, `layout/models.py`, `pipeline.py`, `mcp_server.py`)**:
+  - Wired all 21 PubChem-verified `sugar_truth` monosaccharides (`alpha-D-Neu5Ac`, `beta-D-Glcp`, `alpha-L-Rhap`, `beta-D-Ribf`, etc.) and common organic scaffolds/reagents (`estrane`/`steroid`, `piperidine`, `indole`, `norbornane`, `adamantane`, `pph3`, `dmap`, `tempo`, `mnba`, `selectfluor`) directly into `Mol.stamp()` and `draw_workbench` (`template` / `sugar_spec` / `subs` / `protect`), eliminating manual `@`/`@@` SMILES typos.
+  - Added `Mol.inspect()`, `molecules_summary` in `run_workbench_ops`, and `structure_summary` in `draw_from_ir` reporting matched conformers (`4C1`, `1C4` / `2C5`, `haworth`, `flat_hexagon`) and per-carbon substituent `(up/down, eq/ax)` orientations.
+  - Surfaced both `workbench_templates` and `sugar_truth_templates` in `chem_catalog(section="templates")`.
+- **Unified Canvas Protocol, Observation Loop & `Canvas.from_cdxml` Bridge (`workbench/canvas.py`, `workbench/ops.py`, `canvas/vector_doc.py`, `mcp_server.py`)**:
+  - Unified positioning (`at=[x, y]`, `at="handle"`, `at=[handle, site]`, or `x`/`y`), endpoints (`from`/`to` and `src`/`dst`), and target selectors (`target`/`targets`/`around`/`items`/`members`) across all Workbench ops, with `Did you mean` suggestions on misspelled templates, handles, or ops.
+  - Added native `Canvas.box(..., layer="background" | "foreground" | "mask")` with automatic top-header clearance, strict monotonic page-level `Z` ordering (`page_bg < page_mid < page_fg`), lossless `.csmith.json` round-trip, and `vector_doc` respect for explicit `Z > max_arrow_z` masking/foreground layers.
+  - Added `layout_map` (per-handle page `bbox`, `cx`, `cy`) and automatic lightweight `gate2` geometry verification to `Canvas.save()` / `draw_workbench`.
+  - Added `Canvas.from_cdxml(...)` and `load_cdxml` in `run_workbench_ops` / MCP `draw_workbench` so `chem_draw` outputs or external `.cdxml` files import directly into Workbench for live editing.
+- **Direct Chemical Editing Primitives (`workbench/mol.py`, `workbench/ops.py`)**:
+  - Added `Mol.flip_chair(conformer=None)` (in-place `4C1 <-> 1C4` / `5C2 <-> 2C5` / `4H3 <-> 3H4` ring flip preserving canvas center & edit history), `Mol.set_label_just(target, justification)` (left/right/center label orientation without distorting bond angles), `Mol.swap_group(old, new, sites=None)` (geometry-preserving substituent swap with automatic left/right flipping), and exposed `flip_chair`, `set_label_just`, `swap_group`, and `protect_oh` as Workbench ops.
+- **High-Frequency Superatom Abbreviations & Custom `O-[* label=X]` Folding (`assets/standard/abbreviations.json`, `superatom/fragment_engine.py`, `core/rich_text.py`, `io/cdxml_writer.py`, `gates/identity_gate.py`)**:
+  - Added `NAc2` (`Ac2N`), `NBoc2` (`Boc2N`), `SO2Ph` (`PhO2S`), `OSO2Ph` (`PhO2SO`), `NHSO2Ph` (`PhO2SHN`), `OBoc`, and `OPh` with idempotent left-facing reversal rules.
+  - Added universal lossless folding for 2-atom custom protecting-group stubs (`O-[* label=Ppg]` -> `OPpg` / `PpgO`, `S-[* label=R]` -> `SR` / `RS`) preserving inner `GenericNickname` nodes for Gate 1 isomorphism and ChemDraw Expand Label.
+- **Glyph-Aware Clearance for Di-Heteroatom 3-Membered Spiro Rings (`scaffolds/pyranose_chair.py`, `gates/geometry_gate.py`, `layout/mol_assembler.py`)**:
+  - Dynamically scales 3-membered spiro ring edge length from `label_size / bond_len` whenever both ring vertices bear explicit heteroatom labels (e.g. diaziridine `NH-NH`, diazirine `N=N`, dioxirane `O-O`) so connecting bonds remain crisp across both `thesis_clean` and compact `standard_acs` styles with zero Gate 2 warnings.
+
+### Fixed
+- **Prevented Concrete `protect="Bn"` Misclassification as Markush Pattern (`workbench/mol.py`)**:
+  - Tightened `_is_markush_protect_pattern()` so concrete protecting groups ending in `"n"` (such as `"Bn"`) no longer trigger Markush substituent stripping.
+
 ## [0.5.4] - 2026-12-15
 
 ### Fixed

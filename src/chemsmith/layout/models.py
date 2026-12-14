@@ -674,3 +674,108 @@ def _expand_subgraph_selector(selectors: List[str], ir: ChemIR) -> Set[str]:
     return selected
 
 
+_CHAIR_4C1_UP_IS_EQ: Dict[str, bool] = {
+    "C1": True,
+    "C2": False,
+    "C3": True,
+    "C4": False,
+    "C5": True,
+}
+
+
+def summarize_molecule_scaffolds(m_asm: AssembledMolecule) -> List[Dict[str, Any]]:
+    """Build a compact chemist-readable structural summary (conformer + ring substituent faces/eq-ax) for an assembled molecule."""
+    out: List[Dict[str, Any]] = []
+    ir = m_asm.ir
+    if ir is None:
+        return out
+    nodes = m_asm.nodes or {}
+    atom_by_id = {a.id: a for a in ir.atoms}
+    adj_ir: Dict[str, List[str]] = {a.id: [] for a in ir.atoms}
+    for b in ir.bonds:
+        if b.kind in ("hbond", "ionic"):
+            continue
+        adj_ir.setdefault(b.a, []).append(b.b)
+        adj_ir.setdefault(b.b, []).append(b.a)
+
+    for sm in getattr(m_asm, "scaffold_matches", ()) or ():
+        plugin = str(getattr(sm, "plugin_name", "") or "").lower()
+        amap = dict(getattr(sm, "atom_map", {}) or {})
+        params = dict(getattr(sm, "params", {}) or {})
+        core_ids = set(getattr(sm, "core_atom_ids", ()) or ())
+        conf_raw = str(params.get("_effective_conformer") or params.get("conformer") or "").strip()
+        is_ulo_glyc = params.get("c6_kind") == "glycerol"
+        iupac_conf = ""
+        if plugin == "pyranose" and is_ulo_glyc:
+            cu = conf_raw.upper()
+            if cu in ("1C4", "2C5"):
+                iupac_conf = "2C5"
+            elif cu in ("4C1", "5C2"):
+                iupac_conf = "5C2"
+
+        exo_up_raw = params.get("exo_up_by_id")
+        exo_up: Dict[str, bool] = dict(exo_up_raw) if isinstance(exo_up_raw, dict) else {}
+        is_1c4 = conf_raw.upper() in ("1C4", "2C5", "5H4", "3H4")
+        is_chair = plugin == "pyranose" and conf_raw.upper() in ("4C1", "1C4", "2C5", "5C2")
+
+        ring_roles = ("C1", "C2", "C3", "C4", "C5") if plugin == "pyranose" else ("C1", "C2", "C3", "C4")
+        subs_map: Dict[str, List[str]] = {}
+        role_parts: List[str] = []
+        for rk in ring_roles:
+            cid = amap.get(rk)
+            if not cid:
+                continue
+            exos = [nb for nb in adj_ir.get(cid, []) if nb not in core_ids]
+            if not exos:
+                continue
+            tags_r: List[str] = []
+            for nb in exos:
+                nd = nodes.get(nb)
+                lbl = ""
+                if isinstance(nd, dict):
+                    fd = nd.get("fragment_data")
+                    if isinstance(fd, dict) and fd.get("label"):
+                        lbl = str(fd["label"])
+                    elif nd.get("label"):
+                        lbl = str(nd["label"])
+                if not lbl:
+                    air = atom_by_id.get(nb)
+                    if air is not None:
+                        if air.label:
+                            lbl = str(air.label)
+                        elif rk == "C5" and is_ulo_glyc and nb == amap.get("C6"):
+                            lbl = "glycerol"
+                        elif rk == "C5" and nb == amap.get("C6"):
+                            lbl = "C6"
+                        else:
+                            el = str(air.element or "C")
+                            lbl = "OH" if (el == "O" and len(adj_ir.get(nb, [])) == 1) else el
+                face_str = ""
+                if nb in exo_up:
+                    is_u = bool(exo_up[nb])
+                    face_str = "up" if is_u else "down"
+                    if is_chair and rk in _CHAIR_4C1_UP_IS_EQ:
+                        eq_when_up = (not _CHAIR_4C1_UP_IS_EQ[rk]) if is_1c4 else _CHAIR_4C1_UP_IS_EQ[rk]
+                        face_str += ",eq" if (is_u == eq_when_up) else ",ax"
+                tags_r.append(f"{lbl}({face_str})" if face_str else lbl)
+            if tags_r:
+                subs_map[rk] = tags_r
+                role_parts.append(f"{rk}={'+'.join(tags_r)}")
+
+        conf_disp = f"{conf_raw} ({iupac_conf})" if (iupac_conf and iupac_conf.upper() != conf_raw.upper()) else (conf_raw or "default")
+        text = f"{plugin} {conf_disp}: {', '.join(role_parts)}" if role_parts else f"{plugin} {conf_disp}"
+        entry: Dict[str, Any] = {
+            "plugin": plugin,
+            "conformer": conf_raw or "default",
+            "substituents": subs_map,
+            "text": text,
+        }
+        if iupac_conf:
+            entry["iupac_conformer"] = iupac_conf
+        if params.get("sugar"):
+            entry["sugar"] = str(params["sugar"])
+        out.append(entry)
+    return out
+
+
+

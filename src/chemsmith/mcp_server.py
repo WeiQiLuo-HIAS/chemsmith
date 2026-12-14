@@ -28,7 +28,7 @@ from .core.ir import (
     normalize_style_pack_value,
     verify_ir,
 )
-from .core.sugar_truth import compile_sugar_spec
+from .core.sugar_truth import SUGAR_TRUTH_TABLE, compile_sugar_spec
 from .io import normalize_external_cdxml, read_cdxml
 from .packs import load_packs
 from .pipeline import draw_from_ir, preview_file, verify_file
@@ -128,6 +128,7 @@ _DRAW_WORKBENCH_KEYS = frozenset({
     "emit_svg",
     "emit_doc",
     "load_doc",
+    "load_cdxml",
     "use_local_prefs",
     "feedback",
     "width_px",
@@ -818,6 +819,20 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                 }
                 for name_t, tpl in RING_TEMPLATES.items()
             }
+            from .workbench.mol import _NAMED_TEMPLATES
+
+            out["workbench_templates"] = sorted(
+                k for k, v in _NAMED_TEMPLATES.items() if "alias" not in v
+            )
+            out["sugar_truth_templates"] = {
+                sname: {
+                    "ring_type": entry.ring_type,
+                    "series": entry.series,
+                    "default_conformer": entry.default_conformer,
+                    "usage": f"Mol.stamp('alpha-{sname}', subs={{...}}) or sugar_spec={{'sugar': 'alpha-{sname}', ...}}",
+                }
+                for sname, entry in SUGAR_TRUTH_TABLE.items()
+            }
         if sec in ("all", "scenes"):
             out["scenes"] = _SCENE_CATALOG
         if sec == "all":
@@ -1033,6 +1048,8 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
         }
         if args.get("load_doc") is not None:
             wb_kwargs["load_doc"] = args["load_doc"]
+        if args.get("load_cdxml") is not None:
+            wb_kwargs["load_cdxml"] = args["load_cdxml"]
         if args.get("use_local_prefs") is not None:
             wb_kwargs["use_local_prefs"] = bool(args["use_local_prefs"])
         if args.get("width_px") is not None:
@@ -1630,6 +1647,10 @@ def create_server():
                         "type": ["string", "object"],
                         "description": "Optional existing .csmith.json path or dict to reload and apply subsequent ops on top of",
                     },
+                    "load_cdxml": {
+                        "type": "string",
+                        "description": "Optional existing .cdxml file path (e.g. from chem_draw or desktop ChemDraw) to import directly into Workbench Canvas for editing",
+                    },
                     "use_local_prefs": {
                         "type": "boolean",
                         "default": True,
@@ -1658,6 +1679,7 @@ def create_server():
                 "anyOf": [
                     {"required": ["ops", "out_cdxml"]},
                     {"required": ["load_doc", "out_cdxml"]},
+                    {"required": ["load_cdxml", "out_cdxml"]},
                     {"required": ["spec"]},
                     {"required": ["feedback"]},
                 ],

@@ -130,7 +130,7 @@ class TestV044SchemaTruth(unittest.TestCase):
         self.assertTrue(cat["ok"])
         self.assertIn("thesis_minimal", cat["styles"])
         self.assertEqual(len(cat["templates"]), 37)
-        self.assertEqual(len(cat["abbreviations"]), 74)
+        self.assertEqual(len(cat["abbreviations"]), 81)
         self.assertEqual(len(cat["scenes"]), 16)
         scene_names = {s["kind"] for s in cat["scenes"]}
         for kind_req in ("canvas", "generic_haworth", "substituent_legend"):

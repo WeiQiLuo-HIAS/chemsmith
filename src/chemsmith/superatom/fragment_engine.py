@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -102,6 +103,7 @@ class FoldedSuperatom:
     label: str                 # Canonical attachment-first label, e.g. "OBn", "CF3", "STol"
     branch_atom_ids: Set[str]  # All AtomIR.id in this folded branch (including attach_atom_id)
     branch_smiles_star: str    # Exact [*] SMILES for verification & XML <fragment> emission
+    custom_dummy_label: Optional[str] = None  # For folded O-[* label=X] / S-[* label=X] custom protecting groups
 
 
 @dataclass
@@ -301,6 +303,41 @@ def fold_superatoms(
             if not force_abbreviate.get("Me", False):
                 continue
 
+        # Universal 2-atom custom protecting-group folding: O-[* label=Ppg] -> OPpg (PpgO on left),
+        # S-[* label=R] -> SR (RS on left), preserving exact inner GenericNickname for Gate 1 & ChemDraw Expand Label.
+        if (
+            auto_fold
+            and len(comp) == 2
+            and amap[r].element in ("O", "S")
+            and int(amap[r].charge or 0) == 0
+            and int(amap[r].radical or 0) == 0
+        ):
+            leaf_id = next(x for x in comp if x != r)
+            leaf_a = amap[leaf_id]
+            leaf_lbl = str(leaf_a.label or "").strip()
+            if (
+                leaf_a.element in ("*", "R")
+                and leaf_lbl
+                and leaf_lbl != "*"
+                and not leaf_lbl.startswith("__")
+                and 1 <= len(leaf_lbl) <= 10
+                and re.match(r"^[A-Za-z][A-Za-z0-9'_+-]*$", leaf_lbl)
+                and not leaf_lbl.startswith(amap[r].element)
+            ):
+                comb_lbl = f"{amap[r].element}{leaf_lbl}"
+                if allowed_labels is None or comb_lbl in allowed_labels:
+                    if force_abbreviate.get(comb_lbl, True):
+                        folded_atoms |= comp
+                        superatoms[r] = FoldedSuperatom(
+                            attach_atom_id=r,
+                            parent_atom_id=p,
+                            label=comb_lbl,
+                            branch_atom_ids=comp,
+                            branch_smiles_star=f"[*]{amap[r].element}[*]",
+                            custom_dummy_label=leaf_lbl,
+                        )
+                        continue
+
         bmol = _branch_to_star_mol(p, r, comp, amap, ir)
         if bmol is None:
             continue
@@ -387,8 +424,61 @@ def build_fragment_subgraph(
     label_size: float = 14.0,
     smiles_override: Optional[str] = None,
     registry: Optional[AbbreviationRegistry] = None,
+    custom_dummy_label: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build native ChemDraw <fragment> nodes/bonds + ExternalConnectionPoint for NodeType='Fragment'."""
+    if custom_dummy_label:
+        dx_c = attach_xy[0] - parent_xy[0]
+        dy_c = attach_xy[1] - parent_xy[1]
+        d_c = math.hypot(dx_c, dy_c) or 1.0
+        ux_c, uy_c = dx_c / d_c, dy_c / d_c
+        # Rotate leaf 60 deg outward so expanded O-PG has natural tetrahedral geometry in ChemDraw
+        c60, s60 = 0.5, 0.8660254
+        lx_c = attach_xy[0] + bond_len * (c60 * ux_c - s60 * uy_c)
+        ly_c = attach_xy[1] + bond_len * (s60 * ux_c + c60 * uy_c)
+        root_z = 16 if label.startswith("S") else 8
+        inner_nodes = [
+            {
+                "local_idx": 0,
+                "node_type": "ExternalConnectionPoint",
+                "external_connection_num": 1,
+                "x": parent_xy[0],
+                "y": parent_xy[1],
+            },
+            {
+                "local_idx": 1,
+                "node_type": "Element",
+                "element": root_z,
+                "charge": 0,
+                "isotope": None,
+                "x": attach_xy[0],
+                "y": attach_xy[1],
+            },
+            {
+                "local_idx": 2,
+                "node_type": "GenericNickname",
+                "element": 0,
+                "label": str(custom_dummy_label),
+                "charge": 0,
+                "isotope": None,
+                "x": lx_c,
+                "y": ly_c,
+            },
+        ]
+        inner_bonds = [
+            {"a_idx": 0, "b_idx": 1, "order": 1.0, "display": ""},
+            {"a_idx": 1, "b_idx": 2, "order": 1.0, "display": ""},
+        ]
+        t_layout = compute_superatom_text_layout(label, attach_xy, parent_xy, label_size=label_size)
+        return {
+            "label": label,
+            "text_layout": t_layout,
+            "inner_nodes": inner_nodes,
+            "inner_bonds": inner_bonds,
+            "root_local_idx": 1,
+            "star_local_idx": 0,
+        }
+
     if registry is None:
         registry = AbbreviationRegistry()
     smi = smiles_override

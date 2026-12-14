@@ -74,7 +74,7 @@ python -m venv ~/.chemsmith-venv
   <VENV_PYTHON> -X utf8 -m chemsmith workbench <ops.json> -o <out.cdxml> --preset thesis_a4 --emit-doc
   <VENV_PYTHON> -X utf8 -m chemsmith prefs brief --preset slide_16_9
   ```
-- **自检命令**（`packs` 应输出 `"abbreviation_count": 74`，`mcp --selftest` 应输出 `"ok": true` 与 `"mcp_ok": true`）：
+- **自检命令**（`packs` 应输出 `"abbreviation_count": 81`，`mcp --selftest` 应输出 `"ok": true` 与 `"mcp_ok": true`）：
   ```bash
   <VENV_PYTHON> -X utf8 -m chemsmith packs
   <VENV_PYTHON> -X utf8 -m chemsmith mcp --selftest
@@ -107,4 +107,4 @@ python -m venv ~/.chemsmith-venv
    - 偏好哪种期刊或论文风格（`ACS` / `RSC` / `Angew` / `thesis_minimal` 纯化学极简黑白论文样式 / `thesis_clean` 论文紧致无框三线表与标准黑白记录本配图风格 / `presentation` 大字号组会汇报样式）？
 4. **科研核对提醒**：提醒用户出图与计量核算后在 ChemDraw 或 `record.md` 中核对一次手性构型、箭头指向、投料量与产率。
 
-日常画图、Agent-Native ChemDraw 活画板（`draw_workbench` / `Canvas` + `Mol` / `chemsmith workbench`）、固定宽度隐形白框（`thesis_a4` `1300 pt` / `slide_16_9` `1056×594 pt` / `canvas_frame_width_pt` 锁定整篇论文键长比例一致与二进制 `.cdx` 无损互转）、外部 `.cdx`/`.cdxml` 规范化清洗与实验记录本归档规则（含 Fast-Lane 与 Mentor 模式路由、7 大 MCP 工具与 5 大 Playbooks、`chem_stoich` 化学计量与 4 位小数 `hrms` 加合离子核算、`PoseSeed` 反应链零漂移锁姿与 `clone` + 局部 `edits`、真实 3D `rotate_180_h` 翻面、`norbornane` 与 `bicyclo_222` 骨架、纯实线 `4,6-O-benzylidene` `C7–Ph` 3D 还原、环状 `[C+]–O` ↔ `C=[O+]` 共振态归一、`AuPPh3` 缩写、紧凑型轴向侧链与严格竖直 `C4` 轴向键、`explicit_heteroatom_me`、`fishhook` 单电子弯箭头、37 套注册环模板、74 个标准缩写、`thesis_minimal` / `thesis_clean` / `presentation` 等样式预设、以及零代码用户扩展包 [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md)）请见根目录 [`SKILL.md`](SKILL.md)，v0.5 架构说明见 [`docs/ARCHITECTURE_V05.md`](docs/ARCHITECTURE_V05.md)，版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+日常画图、Agent-Native ChemDraw 活画板（`draw_workbench` / `Canvas` + `Mol` / `chemsmith workbench`）、固定宽度隐形白框（`thesis_a4` `1300 pt` / `slide_16_9` `1056×594 pt` / `canvas_frame_width_pt` 锁定整篇论文键长比例一致与二进制 `.cdx` 无损互转）、外部 `.cdx`/`.cdxml` 规范化清洗与实验记录本归档规则（含 Fast-Lane 与 Mentor 模式路由、7 大 MCP 工具与 5 大 Playbooks、`chem_stoich` 化学计量与 4 位小数 `hrms` 加合离子核算、`PoseSeed` 反应链零漂移锁姿与 `clone` + 局部 `edits`、真实 3D `rotate_180_h` 翻面、`norbornane` 与 `bicyclo_222` 骨架、纯实线 `4,6-O-benzylidene` `C7–Ph` 3D 还原、环状 `[C+]–O` ↔ `C=[O+]` 共振态归一、`AuPPh3` 缩写、紧凑型轴向侧链与严格竖直 `C4` 轴向键、`explicit_heteroatom_me`、`fishhook` 单电子弯箭头、37 套注册环模板、81 个标准缩写、`thesis_minimal` / `thesis_clean` / `presentation` 等样式预设、以及零代码用户扩展包 [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md)）请见根目录 [`SKILL.md`](SKILL.md)，v0.5 架构说明见 [`docs/ARCHITECTURE_V05.md`](docs/ARCHITECTURE_V05.md)，版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。

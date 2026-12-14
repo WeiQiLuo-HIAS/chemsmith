@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -12,9 +13,11 @@ from rdkit import Chem
 
 from ..core.ir import INTENT_KEYS, DisplayIntent, ir_from_smiles
 from ..core.label_truth import estimate_char_width, flip_left_chem_label
-from ..core.rich_text import _ALREADY_REVERSED_CHEM_LABELS
+from ..core.rich_text import _ALREADY_REVERSED_CHEM_LABELS, _LEFT_CHEM_LABEL_FLIPS
+from ..core.sugar_truth import SUGAR_TRUTH_TABLE, compile_sugar_spec, parse_sugar_name
 from ..io.cdxml_writer import scene_to_cdxml_text
 from ..layout import assemble_scene
+from ..layout.models import summarize_molecule_scaffolds
 from .rich import (
     ColorTable,
     RichSpan,
@@ -105,6 +108,34 @@ _NAMED_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "diacetonide_gal": {"alias": "diacetonide_gal_flat"},
     "diacetone_gal": {"alias": "diacetonide_gal_flat"},
     "gal_diacetonide_flat": {"alias": "diacetonide_gal_flat"},
+    # Common general organic scaffolds, ligands, and reagents (zero boilerplate SMILES typing)
+    "benzene": {"smiles": "c1ccccc1", "clear_c1": False, "strip_if_unprotected": False},
+    "cyclohexane": {"smiles": "C1CCCCC1", "clear_c1": False, "strip_if_unprotected": False},
+    "piperidine": {"smiles": "C1CCNCC1", "clear_c1": False, "strip_if_unprotected": False},
+    "pyridine": {"smiles": "c1ccncc1", "clear_c1": False, "strip_if_unprotected": False},
+    "indole": {"smiles": "c1ccc2[nH]ccc2c1", "clear_c1": False, "strip_if_unprotected": False},
+    "naphthalene": {"smiles": "c1ccc2ccccc2c1", "clear_c1": False, "strip_if_unprotected": False},
+    "norbornane": {"smiles": "C1CC2CCC1C2", "clear_c1": False, "strip_if_unprotected": False},
+    "adamantane": {"smiles": "C1C2CC3CC1CC(C2)C3", "clear_c1": False, "strip_if_unprotected": False},
+    "estrane": {
+        "smiles": "C[C@]12CC[C@H]3[C@@H](CCc4ccccc43)[C@@H]1CC[C@@H]2O",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "steroid": {"alias": "estrane"},
+    "pph3": {"smiles": "c1ccc(P(c2ccccc2)c2ccccc2)cc1", "clear_c1": False, "strip_if_unprotected": False},
+    "dmap": {"smiles": "CN(C)c1ccncc1", "clear_c1": False, "strip_if_unprotected": False},
+    "tempo": {"smiles": "CC1(C)CCCC(C)(C)N1[O]", "clear_c1": False, "strip_if_unprotected": False},
+    "mnba": {
+        "smiles": "Cc1ccc([N+](=O)[O-])cc1C(=O)OC(=O)c1cc([N+](=O)[O-])ccc1C",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "selectfluor": {
+        "smiles": "F[N+]12CC[N+](CCl)(CC1)CC2",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
 }
 
 _CARDINAL_ANGLES: Dict[str, float] = {
@@ -138,6 +169,37 @@ _O_PARA_PH_RE = re.compile(r"^-?O-(?:p-)?(?:Ph|C6H4)(?:-(.+))?$")
 _O_SIMPLE_RE = re.compile(r"^-O-(.+)$")
 
 
+def _unflip_right_chem_label(label: str) -> str:
+    """Restore a left-flipped chemical label (e.g. BnO -> OBn, Ac2N -> NAc2, PpgO -> OPpg, HO -> OH) to right-facing order."""
+    s = str(label or "").strip()
+    if not s or len(s) < 2:
+        return label
+    for fwd, rev in _LEFT_CHEM_LABEL_FLIPS.items():
+        if rev == s:
+            return fwd
+    if s == "HO":
+        return "OH"
+    if s == "HS":
+        return "SH"
+    if s == "H2N":
+        return "NH2"
+    if s.endswith("O2SO") and len(s) >= 5:
+        return "OSO2" + s[:-4]
+    if s.endswith("O2S") and len(s) >= 4:
+        return "SO2" + s[:-3]
+    if s.endswith("O2C") and len(s) >= 4:
+        return "CO2" + s[:-3]
+    if s.endswith("2N") and len(s) >= 4:
+        return "N" + s[:-2] + "2"
+    if s.endswith("HN") and len(s) >= 3:
+        return "NH" + s[:-2]
+    if s.endswith("O") and not s.startswith("O"):
+        return "O" + s[:-1]
+    if s.endswith("S") and not s.startswith("S"):
+        return "S" + s[:-1]
+    return s
+
+
 def _normalize_tpl_key(name: str) -> str:
     return name.strip().lower().replace("-", "_").replace(" ", "_")
 
@@ -148,6 +210,33 @@ def _resolve_template(name: str) -> Optional[Dict[str, Any]]:
     while entry is not None and "alias" in entry:
         entry = _NAMED_TEMPLATES.get(entry["alias"])
     return entry
+
+
+def _is_markush_protect_pattern(p_str: str) -> bool:
+    s = str(p_str or "").strip()
+    if not s:
+        return False
+    su = s.upper()
+    return (
+        ("(" in s and ")" in s)
+        or su in ("OPG", "PGO", "OR", "RO", "PG", "PO", "OPGN", "PGON", "ORN", "RON", "OBNN", "OACN", "OBZN")
+        or s.endswith(")n")
+        or s.endswith("]n")
+    )
+
+
+def _try_parse_truth_sugar(name: str) -> Optional[Tuple[str, Any]]:
+    """Return (anomer, SugarTruthEntry) when name is a known sugar_truth name (e.g. 'alpha-D-Neu5Ac', 'beta-D-Glcp')."""
+    s = str(name or "").strip()
+    if not s:
+        return None
+    # Fast-reject obvious SMILES syntax characters so SMILES strings never hit sugar parser
+    if any(ch in s for ch in ("=", "#", "(", ")", "[", "]", "@", "/", "\\", ".")):
+        return None
+    try:
+        return parse_sugar_name(s)
+    except ValueError:
+        return None
 
 
 def _rgb01_elem_to_hex(el: ET.Element) -> str:
@@ -241,6 +330,7 @@ class Mol:
         stamp_recipe: Optional[Dict[str, Any]] = None,
         edit_log: Optional[List[Tuple[str, Tuple[Any, ...], Dict[str, Any]]]] = None,
         transform_history: Optional[List[Dict[str, Any]]] = None,
+        scaffold_summary: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self._nodes: Dict[str, Dict[str, Any]] = nodes
         self._bonds: List[Dict[str, Any]] = bonds
@@ -253,6 +343,7 @@ class Mol:
         self._stamp_recipe: Optional[Dict[str, Any]] = copy.deepcopy(stamp_recipe) if stamp_recipe else None
         self._edit_log: List[Tuple[str, Tuple[Any, ...], Dict[str, Any]]] = list(edit_log or [])
         self._transform_history: List[Dict[str, Any]] = [copy.deepcopy(t) for t in (transform_history or [])]
+        self._scaffold_summary: List[Dict[str, Any]] = [copy.deepcopy(s) for s in (scaffold_summary or [])]
         self._replaying: bool = False
         if not self._role_ids:
             rinfo = self._detect_sugar_ring()
@@ -404,6 +495,10 @@ class Mol:
         *,
         smiles: Optional[str] = None,
         template: Optional[str] = None,
+        sugar_spec: Optional[Dict[str, Any]] = None,
+        subs: Optional[Dict[str, str]] = None,
+        acetals: Optional[Sequence[Any]] = None,
+        anomeric_quat: Optional[Dict[str, str]] = None,
         conformer: str = "auto",
         oxocarbenium_conformer: str = "auto",
         dummy_labels: Optional[Union[Dict[int, str], Sequence[str]]] = None,
@@ -416,20 +511,72 @@ class Mol:
         anhydride_shorthand: Optional[Union[str, bool]] = None,
         **kwargs: Any,
     ) -> "Mol":
-        """Stamp any molecule from a SMILES string or built-in template into a live editable Mol."""
+        """Stamp any molecule from a SMILES string, named template, or sugar_truth name/spec into a live editable Mol."""
         tpl_spec: Optional[Dict[str, Any]] = None
+        eff_sugar_spec: Optional[Dict[str, Any]] = copy.deepcopy(sugar_spec) if isinstance(sugar_spec, dict) else None
         raw_smi: Optional[str] = smiles
+        sugar_pg_applied = False
 
-        if template is not None:
+        if eff_sugar_spec is not None:
+            if subs and "residues" not in eff_sugar_spec:
+                merged_subs = dict(eff_sugar_spec.get("subs") or {})
+                merged_subs.update(subs)
+                eff_sugar_spec["subs"] = merged_subs
+            if acetals and "residues" not in eff_sugar_spec:
+                eff_sugar_spec["acetals"] = list(acetals)
+            if anomeric_quat and "residues" not in eff_sugar_spec:
+                eff_sugar_spec["anomeric_quat"] = dict(anomeric_quat)
+            if protect and not _is_markush_protect_pattern(str(protect)) and not eff_sugar_spec.get("pg"):
+                eff_sugar_spec["pg"] = str(protect).strip()
+                sugar_pg_applied = True
+            if conformer != "auto" and "residues" not in eff_sugar_spec and not eff_sugar_spec.get("conformer"):
+                eff_sugar_spec["conformer"] = conformer
+        elif template is not None:
             tpl_spec = _resolve_template(str(template))
             if tpl_spec is None:
-                raise ValueError(f"Unknown Workbench template {template!r}.")
+                parsed_s = _try_parse_truth_sugar(str(template))
+                if parsed_s is not None:
+                    eff_sugar_spec = {"sugar": str(template).strip()}
+                    if subs:
+                        eff_sugar_spec["subs"] = dict(subs)
+                    if acetals:
+                        eff_sugar_spec["acetals"] = list(acetals)
+                    if anomeric_quat:
+                        eff_sugar_spec["anomeric_quat"] = dict(anomeric_quat)
+                    if protect and not _is_markush_protect_pattern(str(protect)):
+                        eff_sugar_spec["pg"] = str(protect).strip()
+                        sugar_pg_applied = True
+                    if conformer != "auto":
+                        eff_sugar_spec["conformer"] = conformer
+                else:
+                    cand_names = sorted(set(_NAMED_TEMPLATES.keys()) | {f"alpha-{k}" for k in SUGAR_TRUTH_TABLE} | {f"beta-{k}" for k in SUGAR_TRUTH_TABLE})
+                    close = difflib.get_close_matches(str(template).strip(), cand_names, n=4, cutoff=0.45)
+                    hint = f" Did you mean {close}?" if close else ""
+                    raise ValueError(
+                        f"Unknown Workbench template {template!r}.{hint} "
+                        f"Call chem_catalog(section='templates') to list built-in organic and sugar_truth templates."
+                    )
         elif smiles_or_template is not None and raw_smi is None:
             cand = _resolve_template(str(smiles_or_template))
             if cand is not None:
                 tpl_spec = cand
             else:
-                raw_smi = str(smiles_or_template)
+                parsed_s = _try_parse_truth_sugar(str(smiles_or_template))
+                if parsed_s is not None:
+                    eff_sugar_spec = {"sugar": str(smiles_or_template).strip()}
+                    if subs:
+                        eff_sugar_spec["subs"] = dict(subs)
+                    if acetals:
+                        eff_sugar_spec["acetals"] = list(acetals)
+                    if anomeric_quat:
+                        eff_sugar_spec["anomeric_quat"] = dict(anomeric_quat)
+                    if protect and not _is_markush_protect_pattern(str(protect)):
+                        eff_sugar_spec["pg"] = str(protect).strip()
+                        sugar_pg_applied = True
+                    if conformer != "auto":
+                        eff_sugar_spec["conformer"] = conformer
+                else:
+                    raw_smi = str(smiles_or_template)
 
         eff_conformer = conformer
         eff_oxo_conf = oxocarbenium_conformer
@@ -440,10 +587,14 @@ class Mol:
             if eff_oxo_conf == "auto" and "oxocarbenium_conformer" in tpl_spec:
                 eff_oxo_conf = tpl_spec["oxocarbenium_conformer"]
 
-        if not raw_smi:
-            raise ValueError("Mol.stamp requires a SMILES string or named template.")
-
-        ir = ir_from_smiles(str(raw_smi))
+        if eff_sugar_spec is not None:
+            ir = compile_sugar_spec(eff_sugar_spec)
+            if eff_conformer == "auto" and isinstance(eff_sugar_spec.get("conformer"), str):
+                eff_conformer = eff_sugar_spec["conformer"]
+        else:
+            if not raw_smi:
+                raise ValueError("Mol.stamp requires a SMILES string, named template, or sugar_spec.")
+            ir = ir_from_smiles(str(raw_smi))
         rich_dummy_reformat: Dict[str, str] = {}
         if dummy_labels is not None:
             dummies = [a for a in ir.atoms if a.element == "*"]
@@ -516,8 +667,10 @@ class Mol:
 
         # Map exact ground-truth scaffold roles (O5, C1..C5, etc.) from AssembledMolecule -> XML node IDs
         exact_role_ids: Dict[str, str] = {}
+        scaff_summary: List[Dict[str, Any]] = []
         if scene.molecules:
             m_asm = scene.molecules[0]
+            scaff_summary = summarize_molecule_scaffolds(m_asm)
             xml_nids = [str(n.attrib["id"]) for n in frags[0].findall("n") if "id" in n.attrib]
             asm_keys = list(m_asm.nodes.keys())
             if len(xml_nids) == len(asm_keys):
@@ -538,6 +691,7 @@ class Mol:
             style_pack=style_pack,
             role_ids=exact_role_ids or None,
         )
+        mol._scaffold_summary = scaff_summary
         # Preserve page-level curved/square brackets and repeat subscript "2" emitted by
         # symmetric anhydride shorthand (anhydride_shorthand="bracket2" | "square").
         if want_anh_collapse and page is not None:
@@ -588,6 +742,10 @@ class Mol:
             "smiles_or_template": smiles_or_template,
             "smiles": smiles,
             "template": template,
+            "sugar_spec": copy.deepcopy(sugar_spec) if isinstance(sugar_spec, dict) else None,
+            "subs": copy.deepcopy(subs) if isinstance(subs, dict) else None,
+            "acetals": copy.deepcopy(list(acetals)) if acetals is not None else None,
+            "anomeric_quat": copy.deepcopy(anomeric_quat) if isinstance(anomeric_quat, dict) else None,
             "conformer": conformer,
             "oxocarbenium_conformer": oxocarbenium_conformer,
             "dummy_labels": copy.deepcopy(dummy_labels),
@@ -645,13 +803,9 @@ class Mol:
                     mol.markush(protect, keep=keep)
                 elif tpl_spec.get("strip_if_unprotected"):
                     mol._strip_ring_substituents(keep=keep)
-            elif protect:
+            elif protect and not sugar_pg_applied:
                 p_str = str(protect).strip()
-                is_markush_pat = (
-                    ("(" in p_str and ")" in p_str)
-                    or p_str.upper() in ("OPG", "PGO", "OR", "RO", "PG", "PO")
-                    or p_str.endswith("n")
-                )
+                is_markush_pat = _is_markush_protect_pattern(p_str)
                 if is_markush_pat:
                     mol.markush(p_str, keep=keep)
                 else:
@@ -694,6 +848,7 @@ class Mol:
                 for mname, args, kw in self._edit_log
             ],
             transform_history=self._transform_history,
+            scaffold_summary=self._scaffold_summary,
         )
         out._next_id_num = self._next_id_num
         return out
@@ -1682,6 +1837,168 @@ class Mol:
         )
         return self
 
+    def set_label_just(
+        self,
+        site_or_text: str,
+        justification: str,
+        *,
+        auto_flip_text: bool = True,
+        all_matches: bool = False,
+    ) -> "Mol":
+        """Change label justification ('Left'|'Right'|'Center'|'Auto') on any atom/substituent without altering bond geometry."""
+        raw_j = str(justification or "").strip().lower()
+        just_map = {"left": "Left", "right": "Right", "center": "Center", "auto": "Auto"}
+        if raw_j not in just_map:
+            raise ValueError(f"Unsupported justification {justification!r}; expected Left, Right, Center, or Auto.")
+        eff_just = just_map[raw_j]
+
+        query = str(site_or_text or "").strip()
+        targets: List[str] = []
+        if query in self._nodes:
+            targets = [query]
+        else:
+            query_plain = re.sub(r"[_^{}*]", "", query)
+            for nid, nd in self._nodes.items():
+                ptxt = _plain_text_of_spans(nd.get("label_spans"))
+                if ptxt and (ptxt == query or ptxt == query_plain):
+                    targets.append(nid)
+                    if not all_matches:
+                        break
+        if not targets:
+            nid = self._resolve_site_id(query)
+            rinfo = self._detect_sugar_ring()
+            if rinfo is not None and nid in rinfo["ring_set"] and not self._nodes[nid].get("label_spans"):
+                adj = self._adj_map()
+                exo_nbs = [nb for nb, _ in adj.get(nid, []) if nb not in rinfo["ring_set"]]
+                if len(exo_nbs) == 1:
+                    nid = exo_nbs[0]
+            targets = [nid]
+
+        for nid in targets:
+            nd = self._nodes[nid]
+            sz = float(nd.get("label_size", self.label_size))
+            nd["label_just"] = "" if eff_just == "Auto" else eff_just
+            if nd.get("label_spans"):
+                if eff_just in ("Left", "Right", "Center"):
+                    nd["label_offset"] = _label_anchor_offset(eff_just, sz)
+                if auto_flip_text and eff_just in ("Left", "Right"):
+                    ptxt = _plain_text_of_spans(nd["label_spans"])
+                    if ptxt:
+                        flipped = flip_left_chem_label(ptxt) if eff_just == "Right" else _unflip_right_chem_label(ptxt)
+                        if flipped != ptxt:
+                            nd["label_spans"] = parse_workbench_text(
+                                flipped,
+                                default_color=nd["color"],
+                                default_size=sz,
+                                auto_chem=True,
+                            )
+        self._record_edit(
+            "set_label_just",
+            (site_or_text, eff_just),
+            {"auto_flip_text": bool(auto_flip_text), "all_matches": bool(all_matches)},
+        )
+        return self
+
+    def swap_group(
+        self,
+        old_group: str,
+        new_group: str,
+        *,
+        sites: Optional[Sequence[str]] = None,
+        color: Optional[str] = None,
+    ) -> int:
+        """Replace matching substituent labels (e.g. 'OBn' -> 'OAc' or 'OH') in place while preserving bond geometry & left/right orientation."""
+        old_clean = str(old_group or "").strip()
+        new_clean = str(new_group or "").strip()
+        if not old_clean or not new_clean:
+            raise ValueError("Mol.swap_group requires non-empty old_group and new_group.")
+        old_plain = re.sub(r"[_^{}*]", "", old_clean)
+        old_variants = {
+            old_plain,
+            flip_left_chem_label(old_plain),
+            _unflip_right_chem_label(old_plain),
+        }
+        want_plain_oh = old_plain in ("OH", "HO")
+        new_is_plain_oh = re.sub(r"[_^{}*]", "", new_clean) in ("OH", "HO")
+
+        allowed_nids: Optional[Set[str]] = None
+        if sites is not None:
+            allowed_nids = set()
+            rinfo = self._detect_sugar_ring()
+            adj_s = self._adj_map()
+            for s in sites:
+                nid = self._resolve_site_id(str(s))
+                allowed_nids.add(nid)
+                if rinfo is not None and nid in rinfo["ring_set"]:
+                    for nb, _ in adj_s.get(nid, []):
+                        if nb not in rinfo["ring_set"]:
+                            allowed_nids.add(nb)
+
+        adj = self._adj_map()
+        replaced = 0
+        for nid, nd in self._nodes.items():
+            if allowed_nids is not None and nid not in allowed_nids:
+                continue
+            if nd.get("is_markush"):
+                continue
+            ptxt = _plain_text_of_spans(nd.get("label_spans"))
+            is_free_oh = (
+                want_plain_oh
+                and not ptxt
+                and int(nd.get("element", 6)) == 8
+                and int(nd.get("charge", 0) or 0) == 0
+                and len(adj.get(nid, [])) == 1
+                and str(adj[nid][0][1].get("order", "1")) in ("1", "1.0")
+            )
+            if not (is_free_oh or (ptxt and ptxt in old_variants)):
+                continue
+
+            sz = float(nd.get("label_size", self.label_size))
+            col_hex = normalize_hex_color(color) if color is not None else nd["color"]
+            cur_just = str(nd.get("label_just") or "").strip().capitalize()
+            if cur_just not in ("Left", "Right", "Center"):
+                nbs = adj.get(nid, [])
+                if nbs:
+                    p_nd = self._nodes[nbs[0][0]]
+                    cur_just = "Right" if nd["x"] < p_nd["x"] - 1.5 else "Left"
+                else:
+                    cur_just = "Left"
+
+            if new_is_plain_oh:
+                nd["node_type"] = "Element"
+                nd["element"] = 8
+                nd["num_h"] = 1
+                nd["inner_fragment"] = None
+                nd["label_spans"] = None
+                nd["label_offset"] = None
+                nd["label_just"] = cur_just
+                nd["color"] = col_hex
+            else:
+                has_rich = any(tok in new_clean for tok in ("^", "_", "*", "{"))
+                disp_txt = new_clean if has_rich else (flip_left_chem_label(new_clean) if cur_just == "Right" else new_clean)
+                nd["node_type"] = "GenericNickname"
+                nd["element"] = 0
+                nd["num_h"] = None
+                nd["inner_fragment"] = None
+                nd["color"] = col_hex
+                nd["label_just"] = cur_just
+                nd["label_size"] = sz
+                nd["label_spans"] = parse_workbench_text(
+                    disp_txt,
+                    default_color=col_hex,
+                    default_size=sz,
+                    auto_chem=True,
+                )
+                nd["label_offset"] = _label_anchor_offset(cur_just, sz)
+            replaced += 1
+
+        self._record_edit(
+            "swap_group",
+            (old_group, new_group),
+            {"sites": list(sites) if sites is not None else None, "color": color},
+        )
+        return replaced
+
     def _apply_recolor(self, color: str, *, sites: Optional[Sequence[str]] = None) -> "Mol":
         col_hex = normalize_hex_color(color)
         if sites is None:
@@ -2048,6 +2365,10 @@ class Mol:
                 rec["smiles_or_template"],
                 smiles=rec["smiles"],
                 template=rec["template"],
+                sugar_spec=rec.get("sugar_spec"),
+                subs=rec.get("subs"),
+                acetals=rec.get("acetals"),
+                anomeric_quat=rec.get("anomeric_quat"),
                 conformer=rec["conformer"],
                 oxocarbenium_conformer=rec["oxocarbenium_conformer"],
                 dummy_labels=rec["dummy_labels"],
@@ -2078,7 +2399,82 @@ class Mol:
         self._next_id_num = fresh._next_id_num
         self._stamp_recipe = fresh._stamp_recipe
         self._edit_log = fresh._edit_log
+        self._scaffold_summary = fresh._scaffold_summary
         return True
+
+    def flip_chair(self, conformer: Optional[str] = None) -> "Mol":
+        """Switch pyranose conformer in-place (default toggles 4C1 <-> 1C4 / 5C2 <-> 2C5 / 4H3 <-> 3H4) preserving position & edits."""
+        if not self._stamp_recipe:
+            raise RuntimeError("Mol.flip_chair requires a stamped Mol with preserved source provenance.")
+        cur_conf = ""
+        if self._scaffold_summary:
+            cur_conf = str(self._scaffold_summary[0].get("conformer") or "").strip().upper()
+        if not cur_conf:
+            cur_conf = str(self._stamp_recipe.get("conformer") or "4C1").strip().upper()
+
+        if conformer is not None and str(conformer).strip():
+            target_conf = str(conformer).strip()
+        else:
+            flip_pairs = {
+                "4C1": "1C4",
+                "5C2": "2C5",
+                "1C4": "4C1",
+                "2C5": "4C1",
+                "4H3": "3H4",
+                "3H4": "4H3",
+                "4H5": "5H4",
+                "5H4": "4H5",
+            }
+            target_conf = flip_pairs.get(cur_conf, "1C4")
+
+        old_cx, old_cy = self.ring_cx, self.ring_cy
+        rec = copy.deepcopy(self._stamp_recipe)
+        ss = copy.deepcopy(rec.get("sugar_spec"))
+        if isinstance(ss, dict) and "residues" not in ss:
+            ss["conformer"] = target_conf
+        saved_edits = [
+            (mname, tuple(a.clone() if isinstance(a, Mol) else copy.deepcopy(a) for a in args), copy.deepcopy(kw))
+            for mname, args, kw in self._edit_log
+        ]
+        fresh = Mol.stamp(
+            rec["smiles_or_template"],
+            smiles=rec["smiles"],
+            template=rec["template"],
+            sugar_spec=ss,
+            subs=rec.get("subs"),
+            acetals=rec.get("acetals"),
+            anomeric_quat=rec.get("anomeric_quat"),
+            conformer=target_conf,
+            oxocarbenium_conformer=target_conf if target_conf.upper() in ("4H3", "3H4", "4E", "B25") else rec["oxocarbenium_conformer"],
+            dummy_labels=rec["dummy_labels"],
+            scaffolds=rec["scaffolds"],
+            protect=rec["protect"],
+            keep=rec["keep"],
+            transform=rec.get("transform"),
+            style_pack=rec["style_pack"],
+            explicit_heteroatom_me=rec["explicit_heteroatom_me"],
+            anhydride_shorthand=rec.get("anhydride_shorthand"),
+            **(rec.get("kwargs") or {}),
+        )
+        fresh._replaying = True
+        try:
+            for mname, args, kw in saved_edits:
+                getattr(fresh, mname)(*args, **kw)
+        finally:
+            fresh._replaying = False
+        fresh._edit_log = saved_edits
+        fresh._translate(old_cx - fresh.ring_cx, old_cy - fresh.ring_cy)
+
+        self._nodes = fresh._nodes
+        self._bonds = fresh._bonds
+        self._decorations = fresh._decorations
+        self._role_ids = fresh._role_ids
+        self._next_id_num = fresh._next_id_num
+        self._stamp_recipe = fresh._stamp_recipe
+        self._edit_log = fresh._edit_log
+        self._scaffold_summary = fresh._scaffold_summary
+        self._transform_history.append({"op": "flip_chair", "conformer": target_conf})
+        return self
 
     def flip_h(self, *, preserve_stereo: bool = True) -> "Mol":
         """True 3D horizontal flip (`transform="rotate_180_h"`, solid front bold) with 2D chirality-preserving fallback."""
@@ -2524,8 +2920,12 @@ class Mol:
 
         raw_smi = rec.get("smiles")
         if not raw_smi and rec.get("smiles_or_template"):
-            cand = _resolve_template(str(rec["smiles_or_template"]))
-            raw_smi = cand["smiles"] if cand is not None else str(rec["smiles_or_template"])
+            sot = str(rec["smiles_or_template"])
+            cand = _resolve_template(sot)
+            if cand is not None:
+                raw_smi = cand["smiles"]
+            elif _try_parse_truth_sugar(sot) is None:
+                raw_smi = sot
         if raw_smi:
             try:
                 rmol = Chem.MolFromSmiles(str(raw_smi))
@@ -2610,6 +3010,28 @@ class Mol:
             "kwargs": {str(k): self._encode_json_val(v) for k, v in kw.items()},
         }
 
+    def inspect(self) -> Dict[str, Any]:
+        """Return a chemist-readable summary of conformer, ring substituent faces/eq-ax, motifs, and metrics."""
+        scaffs = [copy.deepcopy(s) for s in (self._scaffold_summary or [])]
+        if scaffs:
+            summary_txt = "; ".join(str(s.get("text") or "") for s in scaffs if s.get("text"))
+        else:
+            motifs = self.detect_motifs()
+            summary_txt = (
+                f"molecule ({len(self._nodes)} nodes, {len(self._bonds)} bonds"
+                + (f", motifs={','.join(motifs)}" if motifs else "")
+                + ")"
+            )
+        return {
+            "node_count": len(self._nodes),
+            "bond_count": len(self._bonds),
+            "style_pack": self.style_pack,
+            "dominant_color": self.dominant_color(),
+            "motifs": self.detect_motifs(),
+            "scaffolds": scaffs,
+            "summary": summary_txt,
+        }
+
     def to_doc(self) -> Dict[str, Any]:
         """Serialize live Mol losslessly into a JSON-compatible semantic + exact-graph dict."""
         nodes_out: Dict[str, Dict[str, Any]] = {}
@@ -2672,6 +3094,7 @@ class Mol:
                 "is_dimmed": self.is_dimmed(),
                 "has_explicit_terminal_me": self.has_explicit_terminal_me(),
                 "motifs": self.detect_motifs(),
+                "scaffolds": [copy.deepcopy(s) for s in (self._scaffold_summary or [])],
             },
             "graph": {
                 "nodes": nodes_out,
@@ -2748,6 +3171,7 @@ class Mol:
                     )
                 )
 
+        summary_doc = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
         out = cls(
             nodes=nodes,
             bonds=bonds,
@@ -2759,6 +3183,7 @@ class Mol:
             stamp_recipe=stamp_recipe if isinstance(stamp_recipe, dict) else None,
             edit_log=edit_log,
             transform_history=[copy.deepcopy(t) for t in (doc.get("transforms") or [])],
+            scaffold_summary=summary_doc.get("scaffolds") if isinstance(summary_doc.get("scaffolds"), list) else None,
         )
         if metrics.get("next_id_num") is not None:
             out._next_id_num = int(metrics["next_id_num"])

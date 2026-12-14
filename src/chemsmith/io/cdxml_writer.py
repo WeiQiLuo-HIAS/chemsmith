@@ -520,6 +520,17 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                             f'        <n id="{in_xml_id}" p="{sx(inn["x"])} {sy(inn["y"])}" Z="{idg.next_z()}" '
                             f'NodeType="ExternalConnectionPoint" ExternalConnectionNum="1"/>'
                         )
+                    elif inn["node_type"] == "GenericNickname" and inn.get("label"):
+                        gn_lbl = escape(str(inn["label"]))
+                        lines.append(
+                            f'        <n id="{in_xml_id}" p="{sx(inn["x"])} {sy(inn["y"])}" Z="{idg.next_z()}" '
+                            f'NodeType="GenericNickname" Element="0"{inner_col_attr}>'
+                        )
+                        lines.append(
+                            f'          <t p="{sx(inn["x"])} {sy(inn["y"])}" Justification="Center">'
+                            f'<s font="{label_font_id}" size="{label_size:.2f}" color="{col}">{gn_lbl}</s></t>'
+                        )
+                        lines.append("        </n>")
                     else:
                         el = int(inn["element"])
                         chg_attr = f' Charge="{inn["charge"]}"' if inn.get("charge") else ""

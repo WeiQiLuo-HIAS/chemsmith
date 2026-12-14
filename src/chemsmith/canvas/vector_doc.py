@@ -3018,6 +3018,15 @@ def _render_cdxml_page_into(
                 explicit_electron_pts.append((sx(ex0), sy(ey0)))
             elif "circleplus" in st_pc or "circleminus" in st_pc:
                 explicit_circle_charge_pts.append((sx(ex0), sy(ey0)))
+    # Pre-scan arrow Z values so rectangles explicitly placed above arrows (e.g. layer="mask"/"foreground")
+    # render above arrows while background cards (Z <= max_arrow_z) always stay behind arrows.
+    arrow_zs: List[float] = [
+        float(ch_a.attrib.get("Z", "1"))
+        for ch_a in page_children
+        if ch_a.tag == "arrow"
+    ]
+    max_arrow_z: Optional[float] = max(arrow_zs) if arrow_zs else None
+
     # Collect fragments for label-bond-halo support (including grouped elements!)
     for child in page_children:
         z_el = float(child.attrib.get("Z", "1"))
@@ -3038,7 +3047,8 @@ def _render_cdxml_page_into(
                     crad = 600.0
                 r_pt = min(0.48 * min(abs(x1 - x0), abs(y1 - y0)), crad / 75.0) if crad > 0 else 0.0
                 is_white_pill = fill_s and ("roundedge" in rt) and col_c.strip().upper() in ("#FFFFFF", "#FFF")
-                z_rect = (62.0 if is_white_pill else 2.0) + z_el * 1e-4
+                is_above_arrows = (max_arrow_z is not None) and (z_el > max_arrow_z)
+                z_rect = (62.0 if (is_white_pill or is_above_arrows) else 2.0) + z_el * 1e-4
                 items.append(
                     VRect(
                         sx(min(x0, x1)), sy(min(y0, y1)), sx(max(x0, x1)), sy(max(y0, y1)),

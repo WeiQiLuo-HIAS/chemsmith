@@ -49,7 +49,7 @@ ChemSmith 是一款免费开源、完全运行在自己电脑上的化学科研�
    不管是单个小分子的窄图，还是三四步的长反应宽图，都可以按统一的学位论文宽度或 16:9 幻灯片画幅居中加隐形白框导出。插进论文或组会 PPT 后，所有图片的印刷键长大小一致，双击进 ChemDraw 微调也不会突然缩放跑偏。
 
 4. 复杂立体骨架、糖化学与常见缩写
-   内置 37 套标准立体骨架和 74 种常见化学保护基与基团缩写，涵盖吡喃糖椅式（含真 3D 水平翻面不变构型）、双丙叉半乳糖经典平面立体六边形画法、6 类文献常见糖氧鎓离子、双环 `[3.3.0]` 呋喃氧鎓、降冰片烷、双环 `[2.2.2]` 辛烷、金刚烷、甾体四环、二糖/寡糖拼装以及对称酸酐完整画法或 `(ArCO)₂O` 括号简写。左侧基团自动镜像防倒写（如 `BnO-`、`F₃C-`、`O₂N-`），反应条件里的上下标和希腊字母直接转为 ChemDraw 原生格式不乱码。课题组有专属配体缩写或配色，也可以按 [零代码自定义扩展包指南](docs/CUSTOM_PACKS.md) 自己加。
+   内置 37 套标准立体骨架和 81 种常见化学保护基与基团缩写，涵盖吡喃糖椅式（含真 3D 水平翻面不变构型）、双丙叉半乳糖经典平面立体六边形画法、6 类文献常见糖氧鎓离子、双环 `[3.3.0]` 呋喃氧鎓、降冰片烷、双环 `[2.2.2]` 辛烷、金刚烷、甾体四环、二糖/寡糖拼装以及对称酸酐完整画法或 `(ArCO)₂O` 括号简写。左侧基团自动镜像防倒写（如 `BnO-`、`F₃C-`、`O₂N-`），反应条件里的上下标和希腊字母直接转为 ChemDraw 原生格式不乱码。课题组有专属配体缩写或配色，也可以按 [零代码自定义扩展包指南](docs/CUSTOM_PACKS.md) 自己加。
 
 5. 记住你们课题组的画风，越用越顺手
    画完的每张图都可以顺手存一份可随时再改的画布存档。之后你对字号、失败底物置灰、甲基标注等做的微调，都可以顺便写一句「为什么要这样改」存在自己电脑里；下次换新对话、哪怕用轻量化小模型画新图，ChemSmith 也会自动沿用你们组的习惯（所有记录只保存在你本地电脑）。
@@ -218,7 +218,7 @@ python -X utf8 -m unittest discover -s tests -p "test_*.py" -v
   - `draw_workbench`：执行 `Mol` + `Canvas` 活画板操作序列（`stamp` 含 `protect="TES"|"Bn"`、`anhydride_shorthand="bracket2"|"square"`、`conformer="flat_hexagon"|"diacetonide_flat"`、`oxocarbenium_conformer="bicyclic_330"`，`clone`、`markush`、`clear_site`、`attach`、`set_label`、`recolor`、`dim`、`show_terminal_me`、`decorate`、`flip_h`/`flip_v`、`rotate`、`place`、`move`、`set_text`、`set_style`、`set_role`、`remove`、`step`、`bracket`、`arrow` 含 `parallel_2`/`dashed`/`no_go`/`blocked`/`eq`/`retro`、`curved_arrow`、`text`、`divider`、`table`、`align`、`distribute`、`group`），支持 `paper` / `thesis_a4`（`1300 pt`）/ `slide_16_9`（`1056×594 pt`）预设、`.csmith.json` 可逆存档与本地偏好学习（`emit_doc`/`load_doc`/`use_local_prefs`/`feedback`）。
   - `chem_verify`：校验 `.cdxml` 的 Gate 1（3D 立体化学与 InChIKey）与 Gate 2 几何碰撞校验。
   - `chem_read`：将 `.cdxml` 解析为 `ChemIR`、SMILES、分子式与 InChIKey。
-  - `chem_catalog`：列出样式包（`standard_acs`、`rsc`、`angew`、`thesis_clean`、`thesis_minimal`、`presentation`、`ppt_16_9` 及 `~/.chemsmith/packs/` 用户包）、37 套注册环模板、16 种场景布局、74 个标准缩写、`starters`、`playbooks` 与本地 `preferences`。
+  - `chem_catalog`：列出样式包（`standard_acs`、`rsc`、`angew`、`thesis_clean`、`thesis_minimal`、`presentation`、`ppt_16_9` 及 `~/.chemsmith/packs/` 用户包）、37 套注册环模板、16 种场景布局、81 个标准缩写、`starters`、`playbooks` 与本地 `preferences`。
   - `chem_stoich`：本地 RDKit 化学计量与产率计算，输出分子式、MW、`exact_mass`、4 位小数 `hrms` 加合离子（`[M+H]+`、`[M+Na]+`、`[M+NH4]+`、`[M-H]-`、`[M+Cl]-`）、投料质量/体积与产率表。
   - `normalize_cdxml`：纯 Python 二进制 `.cdx` ↔ `.cdxml` 编解码与外部 ChemDraw 文件规范化清洗。
 - **CLI**（`render` 默认同时导出 `.cdxml`、`.svg` 与 `.png`）：

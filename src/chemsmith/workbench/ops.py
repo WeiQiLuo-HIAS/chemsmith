@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import difflib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .canvas import Canvas, GroupHandle, HandleLike, ItemHandle
 from .mol import Mol
+
+_KNOWN_OPS: Tuple[str, ...] = (
+    "stamp", "clone", "markush", "protect_oh", "swap_group", "clear_site", "clear_charge",
+    "attach", "set_label", "set_label_just", "recolor", "dim", "show_terminal_me", "decorate",
+    "flip_h", "flip_v", "flip_chair", "rotate", "place", "move", "set_text", "set_style",
+    "set_role", "remove", "align", "distribute", "group", "bracket", "arrow", "step",
+    "curved_arrow", "text", "divider", "box", "table",
+)
 
 
 def _resolve_handle(ref: Any, handles: Dict[str, HandleLike]) -> HandleLike:
@@ -14,8 +23,85 @@ def _resolve_handle(ref: Any, handles: Dict[str, HandleLike]) -> HandleLike:
         return ref
     key = str(ref)
     if key not in handles:
-        raise KeyError(f"Unknown canvas handle {key!r}; known handles: {sorted(handles.keys())}")
+        known = sorted(handles.keys())
+        close = difflib.get_close_matches(key, known, n=3, cutoff=0.45)
+        hint = f" Did you mean {close}?" if close else ""
+        raise KeyError(f"Unknown canvas handle {key!r}.{hint} Known handles: {known}")
     return handles[key]
+
+
+def _resolve_xy_anchor(
+    step: Dict[str, Any],
+    handles: Dict[str, HandleLike],
+) -> Optional[Tuple[float, float]]:
+    """Unified anchor parser accepting at=[x,y], at='handle' (center), at=['handle','site'[,dx,dy]], or x/y."""
+    raw_at = step.get("at")
+    if raw_at is not None:
+        if isinstance(raw_at, str):
+            h = _resolve_handle(raw_at, handles)
+            return (float(h.cx), float(h.cy))
+        if isinstance(raw_at, (list, tuple)):
+            return _resolve_point(raw_at, handles)
+        raise ValueError(
+            f"Unsupported 'at' value {raw_at!r}; pass [x, y], a handle name (center), or [handle, site]."
+        )
+    if step.get("x") is not None and step.get("y") is not None:
+        return (float(step["x"]), float(step["y"]))
+    return None
+
+
+def _resolve_endpoints(
+    step: Dict[str, Any],
+    handles: Dict[str, HandleLike],
+    *,
+    op_name: str,
+    as_points: bool = False,
+) -> Tuple[Any, Any]:
+    """Unified endpoint parser accepting from/src and to/dst with actionable error hints."""
+    raw_src = step.get("src") if step.get("src") is not None else step.get("from")
+    raw_dst = step.get("dst") if step.get("dst") is not None else step.get("to")
+    if raw_src is None or raw_dst is None:
+        raise ValueError(
+            f"Op {op_name!r} requires both source ('from'/'src') and destination ('to'/'dst'); "
+            f"got keys {sorted(step.keys())}."
+        )
+    if as_points:
+        p_src = (
+            (float(_resolve_handle(raw_src, handles).cx), float(_resolve_handle(raw_src, handles).cy))
+            if isinstance(raw_src, str)
+            else _resolve_point(raw_src, handles)
+        )
+        p_dst = (
+            (float(_resolve_handle(raw_dst, handles).cx), float(_resolve_handle(raw_dst, handles).cy))
+            if isinstance(raw_dst, str)
+            else _resolve_point(raw_dst, handles)
+        )
+        return p_src, p_dst
+    return _resolve_point_or_handle(raw_src, handles), _resolve_point_or_handle(raw_dst, handles)
+
+
+def _resolve_targets(
+    step: Dict[str, Any],
+    handles: Dict[str, HandleLike],
+    *,
+    op_name: str,
+    required: bool = True,
+) -> List[HandleLike]:
+    """Unified multi/single target resolver accepting target, targets, around, items, or members."""
+    raw: Any = None
+    for k in ("targets", "target", "around", "items", "members"):
+        if step.get(k) is not None:
+            raw = step[k]
+            break
+    if raw is None:
+        if required:
+            raise ValueError(
+                f"Op {op_name!r} requires 'target'/'targets' (or 'items'/'around'); got keys {sorted(step.keys())}."
+            )
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [_resolve_handle(t, handles) for t in raw]
+    return [_resolve_handle(raw, handles)]
 
 
 def _resolve_handle_or_float(
@@ -80,6 +166,7 @@ def run_workbench_ops(
     emit_svg: Optional[bool] = None,
     emit_doc: Optional[bool] = None,
     load_doc: Optional[Union[str, Path, Dict[str, Any]]] = None,
+    load_cdxml: Optional[Union[str, Path]] = None,
     use_local_prefs: Optional[bool] = None,
     width_px: Optional[int] = None,
     margin_pt: Optional[float] = None,
@@ -95,12 +182,13 @@ def run_workbench_ops(
         raise ValueError("Workbench spec must be a dict with an 'ops' list.")
     ops = spec.get("ops")
     eff_load_doc = load_doc if load_doc is not None else spec.get("load_doc")
+    eff_load_cdxml = load_cdxml if load_cdxml is not None else spec.get("load_cdxml")
     if ops is None:
-        if eff_load_doc is not None:
+        if eff_load_doc is not None or eff_load_cdxml is not None:
             ops = []
         else:
             raise ValueError("Workbench spec must provide a non-empty 'ops' list.")
-    if not isinstance(ops, list) or (not ops and eff_load_doc is None):
+    if not isinstance(ops, list) or (not ops and eff_load_doc is None and eff_load_cdxml is None):
         raise ValueError("Workbench spec must provide a non-empty 'ops' list.")
 
     cv_opts = spec.get("canvas") if isinstance(spec.get("canvas"), dict) else {}
@@ -130,6 +218,13 @@ def run_workbench_ops(
     if eff_load_doc is not None:
         eff_use_prefs = bool(eff_prefs_raw) if eff_prefs_raw is not None else False
         cv = Canvas.from_doc(eff_load_doc, use_local_prefs=eff_use_prefs)
+    elif eff_load_cdxml is not None:
+        eff_use_prefs = bool(eff_prefs_raw) if eff_prefs_raw is not None else False
+        cv = Canvas.from_cdxml(eff_load_cdxml, preset=eff_preset, use_local_prefs=eff_use_prefs)
+    else:
+        cv = None  # initialized below
+
+    if cv is not None:
         if preset is not None:
             cv.preset = eff_preset
         if eff_fw is not None:
@@ -210,7 +305,10 @@ def run_workbench_ops(
             return mols[k]
         if k in handles and isinstance(handles[k], ItemHandle):
             return handles[k].mol
-        raise KeyError(f"Unknown Mol name {k!r}; known mols: {sorted(mols.keys())}")
+        known_m = sorted(set(mols.keys()) | {hk for hk, hv in handles.items() if isinstance(hv, ItemHandle) and hv.kind == "mol"})
+        close = difflib.get_close_matches(k, known_m, n=3, cutoff=0.45)
+        hint = f" Did you mean {close}?" if close else ""
+        raise KeyError(f"Unknown Mol name {k!r}.{hint} Known mols: {known_m}")
 
     for idx, step in enumerate(ops):
         if not isinstance(step, dict) or not step.get("op"):
@@ -225,6 +323,7 @@ def run_workbench_ops(
                 if k
                 not in {
                     "op", "as", "name", "smiles_or_template", "smiles", "template",
+                    "sugar_spec", "subs", "acetals", "anomeric_quat",
                     "conformer", "oxocarbenium_conformer", "dummy_labels", "scaffolds",
                     "protect", "keep", "transform", "style_pack", "explicit_heteroatom_me",
                 }
@@ -233,6 +332,10 @@ def run_workbench_ops(
                 step.get("smiles_or_template"),
                 smiles=step.get("smiles"),
                 template=step.get("template"),
+                sugar_spec=step.get("sugar_spec"),
+                subs=step.get("subs"),
+                acetals=step.get("acetals"),
+                anomeric_quat=step.get("anomeric_quat"),
                 conformer=str(step.get("conformer", "auto")),
                 oxocarbenium_conformer=str(step.get("oxocarbenium_conformer", "auto")),
                 dummy_labels=step.get("dummy_labels"),
@@ -252,12 +355,33 @@ def run_workbench_ops(
             mols[alias] = src.clone()
 
         elif op == "markush":
-            m = get_mol(step["mol"])
+            m = get_mol(step.get("mol") or step.get("target"))
             m.markush(
                 label=str(step.get("label", "(OPG)n")),
                 keep=tuple(step.get("keep") or ("C1",)),
                 color=str(step.get("color", "black")),
                 size=float(step.get("size", 13.0)),
+            )
+
+        elif op == "protect_oh":
+            m = get_mol(step.get("mol") or step.get("target"))
+            m.protect_oh(
+                str(step.get("pg") or step.get("group") or step.get("protect") or "Bn"),
+                keep=tuple(step.get("keep") or ()),
+                color=step.get("color"),
+            )
+
+        elif op == "swap_group":
+            m = get_mol(step.get("mol") or step.get("target"))
+            old_g = step.get("old") if step.get("old") is not None else step.get("from")
+            new_g = step.get("new") if step.get("new") is not None else step.get("to")
+            if not old_g or not new_g:
+                raise ValueError("Op 'swap_group' requires 'old'/'from' and 'new'/'to' group labels (e.g. old='OBn', new='OAc').")
+            m.swap_group(
+                str(old_g),
+                str(new_g),
+                sites=step.get("sites"),
+                color=step.get("color"),
             )
 
         elif op == "clear_site":
@@ -296,6 +420,19 @@ def run_workbench_ops(
                 size=float(step["size"]) if step.get("size") is not None else None,
                 all_matches=bool(step.get("all_matches", False)),
             )
+
+        elif op == "set_label_just":
+            m = get_mol(step.get("mol") or step.get("target_mol"))
+            m.set_label_just(
+                str(step.get("target") or step.get("site") or ""),
+                str(step.get("justification") or step.get("just") or "Auto"),
+                auto_flip_text=bool(step.get("auto_flip_text", True)),
+                all_matches=bool(step.get("all_matches", False)),
+            )
+
+        elif op == "flip_chair":
+            m = get_mol(step.get("mol") or step.get("target"))
+            m.flip_chair(conformer=step.get("conformer"))
 
         elif op == "recolor":
             if step.get("target") is not None and str(step["target"]) in handles:
@@ -347,13 +484,17 @@ def run_workbench_ops(
             get_mol(step.get("mol") or step.get("target")).rotate(float(step.get("deg", 0.0)))
 
         elif op == "place":
-            m = get_mol(step["mol"])
+            m = get_mol(step.get("mol") or step.get("target"))
             alias = step.get("as") or step.get("name")
+            at_p = _resolve_xy_anchor(step, handles) if step.get("at") is not None else None
+            x_val = float(step["x"]) if step.get("x") is not None else (at_p[0] if at_p is not None else None)
+            y_val = float(step["y"]) if step.get("y") is not None else (at_p[1] if at_p is not None else None)
             h = cv.place(
                 m,
                 name=str(alias) if alias else None,
-                x=float(step["x"]) if step.get("x") is not None else None,
-                y=float(step["y"]) if step.get("y") is not None else None,
+                at=at_p if (step.get("x") is None and step.get("y") is None and isinstance(step.get("at"), str)) else None,
+                x=x_val if not isinstance(step.get("at"), str) else None,
+                y=y_val if not isinstance(step.get("at"), str) else None,
                 right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
                 left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
                 below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
@@ -418,25 +559,21 @@ def run_workbench_ops(
                 handles.pop(rid, None)
 
         elif op == "align":
-            tgts = [_resolve_handle(t, handles) for t in (step.get("targets") or step.get("items") or [])]
+            tgts = _resolve_targets(step, handles, op_name="align")
             cv.align(tgts, mode=str(step.get("mode", "ring_y")))
 
         elif op == "distribute":
-            tgts = [_resolve_handle(t, handles) for t in (step.get("targets") or step.get("items") or [])]
+            tgts = _resolve_targets(step, handles, op_name="distribute")
             cv.distribute(tgts, axis=str(step.get("axis", "x")))
 
         elif op == "group":
             alias = str(step.get("as") or step.get("name") or f"group_{idx}")
-            members = [_resolve_handle(t, handles) for t in (step.get("items") or step.get("members") or [])]
+            members = _resolve_targets(step, handles, op_name="group")
             handles[alias] = cv.group(members, name=alias)
 
         elif op == "bracket":
-            raw_t = step["target"]
-            tgt = (
-                [_resolve_handle(t, handles) for t in raw_t]
-                if isinstance(raw_t, list)
-                else _resolve_handle(raw_t, handles)
-            )
+            tgts_b = _resolve_targets(step, handles, op_name="bracket")
+            tgt = tgts_b[0] if len(tgts_b) == 1 else tgts_b
             alias = step.get("as") or step.get("name")
             h = cv.bracket(
                 tgt,
@@ -460,9 +597,10 @@ def run_workbench_ops(
 
         elif op == "arrow":
             alias = step.get("as") or step.get("name")
+            ep_src, ep_dst = _resolve_endpoints(step, handles, op_name="arrow", as_points=False)
             h = cv.arrow(
-                _resolve_point_or_handle(step["src"], handles),
-                _resolve_point_or_handle(step["dst"], handles),
+                ep_src,
+                ep_dst,
                 above=step.get("above"),
                 below=step.get("below"),
                 style=str(step.get("style", "solid")),
@@ -519,9 +657,10 @@ def run_workbench_ops(
 
         elif op == "curved_arrow":
             alias = step.get("as") or step.get("name")
+            p_src, p_dst = _resolve_endpoints(step, handles, op_name="curved_arrow", as_points=True)
             h = cv.curved_arrow(
-                _resolve_point(step["src"], handles),
-                _resolve_point(step["dst"], handles),
+                p_src,
+                p_dst,
                 style=str(step.get("style", "full")),
                 bend=float(step.get("bend", 24.0)),
                 color=str(step.get("color", "black")),
@@ -537,7 +676,7 @@ def run_workbench_ops(
 
         elif op == "text":
             alias = step.get("as") or step.get("name")
-            at_val = (float(step["at"][0]), float(step["at"][1])) if step.get("at") is not None else None
+            at_val = _resolve_xy_anchor(step, handles)
             btw_val = None
             if step.get("between") is not None:
                 b0, b1 = step["between"]
@@ -600,9 +739,44 @@ def run_workbench_ops(
             if alias:
                 handles[str(alias)] = h
 
+        elif op == "box":
+            alias = step.get("as") or step.get("name")
+            resolved_targets = _resolve_targets(step, handles, op_name="box", required=False) or None
+            bounds_val = tuple(float(v) for v in step["bounds"]) if step.get("bounds") is not None else None
+            at_val = _resolve_xy_anchor(step, handles)
+            h = cv.box(
+                resolved_targets,
+                bounds=bounds_val,
+                at=at_val,
+                width=float(step["width"]) if step.get("width") is not None else None,
+                height=float(step["height"]) if step.get("height") is not None else None,
+                padding=float(step.get("padding", 12.0)),
+                pad_x=float(step["pad_x"]) if step.get("pad_x") is not None else None,
+                pad_y=float(step["pad_y"]) if step.get("pad_y") is not None else None,
+                fill=step.get("fill"),
+                border=step.get("border", "#94A3B8"),
+                line_width=float(step.get("line_width", 1.2)),
+                dashed=bool(step.get("dashed", False)),
+                rounded=bool(step.get("rounded", True)),
+                corner_radius=float(step.get("corner_radius", 600.0)),
+                shadow=bool(step.get("shadow", False)),
+                layer=str(step.get("layer", "background")),
+                label=step.get("label"),
+                label_pos=str(step.get("label_pos", "auto")),
+                label_color=str(step.get("label_color", "black")),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                label_bold=bool(step.get("label_bold", True)),
+                name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role"),
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
         elif op == "table":
             alias = step.get("as") or step.get("name")
-            at_val = (float(step["at"][0]), float(step["at"][1])) if step.get("at") is not None else None
+            at_val = _resolve_xy_anchor(step, handles)
             h = cv.table(
                 headers=step.get("headers") or [],
                 rows=step.get("rows") or [],
@@ -643,13 +817,17 @@ def run_workbench_ops(
                 handles[str(alias)] = h
 
         else:
-            raise ValueError(f"Unknown Workbench op {op!r} at ops[{idx}].")
+            close_ops = difflib.get_close_matches(op, list(_KNOWN_OPS), n=3, cutoff=0.45)
+            hint = f" Did you mean {close_ops}?" if close_ops else ""
+            raise ValueError(
+                f"Unknown Workbench op {op!r} at ops[{idx}].{hint} Supported ops: {', '.join(_KNOWN_OPS)}."
+            )
 
     target_out = out_cdxml if out_cdxml is not None else (spec.get("output") or spec.get("out_cdxml"))
     if not target_out:
         raise ValueError("Output CDXML path must be provided via argument or spec['output'].")
 
-    return cv.save(
+    res = cv.save(
         target_out,
         emit_cdx=bool(spec.get("emit_cdx", True)) if emit_cdx is None else bool(emit_cdx),
         emit_png=bool(spec.get("emit_png", True)) if emit_png is None else bool(emit_png),
@@ -663,6 +841,14 @@ def run_workbench_ops(
         white_frame=eff_wf,
         center_in_frame=eff_cf,
     )
+    mols_summary: Dict[str, str] = {}
+    for alias, m_obj in mols.items():
+        info = m_obj.inspect()
+        if info.get("summary"):
+            mols_summary[alias] = str(info["summary"])
+    if mols_summary:
+        res["molecules_summary"] = mols_summary
+    return res
 
 
 __all__ = ["run_workbench_ops"]

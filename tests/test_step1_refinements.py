@@ -171,7 +171,7 @@ class TestStep1Refinements(unittest.TestCase):
 
     def test_seventy_four_abbreviations_and_silyl_groups(self) -> None:
         reg = AbbreviationRegistry(load_packs(include_user_packs=False))
-        self.assertEqual(len(reg.entries), 74)
+        self.assertEqual(len(reg.entries), 81)
         labels = {e.label for e in reg.entries}
         self.assertTrue({"OTIPS", "OTES", "TIPS", "TES", "CCl3", "N2"}.issubset(labels))
         with tempfile.TemporaryDirectory() as tmp:

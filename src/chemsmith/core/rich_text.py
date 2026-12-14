@@ -596,6 +596,14 @@ _LEFT_CHEM_LABEL_FLIPS: Dict[str, str] = {
     "CH": "HC",
     "CD3": "D3C",
     "CD2": "D2C",
+    "NAc2": "Ac2N",
+    "NBoc2": "Boc2N",
+    "NBn2": "Bn2N",
+    "NMe2": "Me2N",
+    "NEt2": "Et2N",
+    "SO2Ph": "PhO2S",
+    "OSO2Ph": "PhO2SO",
+    "NHSO2Ph": "PhO2SHN",
 }
 
 _PRESERVE_LTR_CHEM_LABELS = {
@@ -672,6 +680,18 @@ def flip_left_chem_label(label: str) -> str:
         rest = s[3:]
         if _looks_like_sub_tail(rest):
             return _LEFT_CHEM_LABEL_FLIPS.get(rest, rest) + "O2S"
+
+    # OSO2 + substituent (e.g. OSO2Ar -> ArO2SO)
+    if s.startswith("OSO2") and len(s) >= 5 and not s.endswith("O"):
+        rest = s[4:]
+        if _looks_like_sub_tail(rest):
+            return _LEFT_CHEM_LABEL_FLIPS.get(rest, rest) + "O2SO"
+
+    # N + di-substituted protecting/alkyl group ending in 2 (e.g. NAc2 -> Ac2N, NPG2 -> PG2N)
+    if s.startswith("N") and len(s) >= 4 and s.endswith("2") and not s.startswith("NH") and not s.endswith("N"):
+        rest = s[1:-1]
+        if _looks_like_sub_tail(rest):
+            return _LEFT_CHEM_LABEL_FLIPS.get(rest, rest) + "2N"
 
     # CO2 + substituent (e.g. CO2iPr -> iPrO2C)
     if s.startswith("CO2") and len(s) >= 4 and not s.endswith("C"):

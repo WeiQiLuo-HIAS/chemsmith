@@ -3751,7 +3751,9 @@ def _assemble_core(
             adj_loc = {k: list(v) for k, v in adj_kept.items()}
             bp_loc = list(bond_pairs_all)
 
-            lk_loc = plug.layout_2d(ir, match, bond_len=bond_len, options=opts_run)
+            opts_with_lsz = dict(opts_run)
+            opts_with_lsz.setdefault("label_size", label_size)
+            lk_loc = plug.layout_2d(ir, match, bond_len=bond_len, options=opts_with_lsz)
             if want_anom_h:
                 _attach_anomeric_h_to_locked(lk_loc, ir, adj, bond_len, color_idx=anom_h_col)
             c_loc.update(lk_loc.coords)
@@ -4534,6 +4536,7 @@ def _assemble_core(
                 label_size=label_size,
                 smiles_override=sa.branch_smiles_star,
                 registry=abbr_registry,
+                custom_dummy_label=sa.custom_dummy_label,
             )
             nodes_out[aid] = {
                 "id": aid,
@@ -5848,6 +5851,7 @@ def _assemble_multi_scaffolds(
                 eff_opts["conformer"] = _fc_ms
         if "c6_rotamer" not in eff_opts and _chair_has_c4_eq_sphere(ir, m_i, intent, full_adj_ir):
             eff_opts["_c4_eq_has_sphere"] = True
+        eff_opts.setdefault("label_size", label_size)
         lk_i = plug_i.layout_2d(ir, m_i, bond_len=bond_len, options=eff_opts)
         if want_anom_h:
             _attach_anomeric_h_to_locked(lk_i, ir, full_adj_ir, bond_len, color_idx=anom_h_col)

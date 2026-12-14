@@ -14,6 +14,7 @@ from .core.sugar_truth import compile_sugar_spec
 from .gates import run_geometry_gate, run_identity_gate
 from .io import read_cdxml, write_cdxml
 from .layout import AssembledMolecule, AssembledScene, assemble_scene
+from .layout.models import summarize_molecule_scaffolds
 from .render import render_preview, run_external_cdx
 
 
@@ -179,6 +180,12 @@ def draw_from_ir(
         else:
             cdx_warning = str(cdx_res.get("error", ""))
 
+    structure_summary = [
+        item
+        for m in scene.molecules
+        for item in summarize_molecule_scaffolds(m)
+    ]
+
     out: Dict[str, Any] = {
         "ok": bool(all_g1_ok and gate2["ok"]),
         "cdxml": str(cdxml_path),
@@ -190,6 +197,8 @@ def draw_from_ir(
         "diagnostics": diagnostics,
         "energy": energy_summary,
     }
+    if structure_summary:
+        out["structure_summary"] = structure_summary
     if prev.get("warnings"):
         out["preview_warnings"] = prev["warnings"]
     if cdx_warning:

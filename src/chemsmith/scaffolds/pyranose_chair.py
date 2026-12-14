@@ -1208,6 +1208,7 @@ class PyranoseChairPlugin:
                     if nb_ix in idx_to_id:
                         out[idx_to_id[nb_ix]] = is_u
             if out:
+                match.params.setdefault("exo_up_by_id", dict(out))
                 return out
         except Exception:
             pass
@@ -1615,6 +1616,18 @@ class PyranoseChairPlugin:
                         n2_s = math.hypot(*v2_s) or 1.0
                         bis_deg = math.degrees(math.atan2(-(v1_s[1] / n1_s + v2_s[1] / n2_s), -(v1_s[0] / n1_s + v2_s[0] / n2_s)))
                     half_ang = 30.0 if is_spiro_3 else 45.0
+                    # Glyph-aware clearance for 3-membered spiro rings where BOTH ring vertices bear
+                    # explicit heteroatom labels (e.g. diaziridine NH-NH, diazirine N=N, dioxirane O-O):
+                    # scale edge length from label_size/bond_len so the connecting N-N / N=N bond stays
+                    # crisp across both thesis_clean (25.2 pt) and standard_acs (14.4 pt) styles.
+                    spiro_len_bl = 1.0
+                    if is_spiro_3:
+                        el_a_sp = str(ir.atom_by_id(na).element or "C")
+                        el_b_sp = str(ir.atom_by_id(nb_s).element or "C")
+                        if el_a_sp != "C" and el_b_sp != "C":
+                            lsz_opt = float(options.get("label_size") or (0.50 * bond_len))
+                            lbl_ratio = lsz_opt / max(bond_len, 1.0)
+                            spiro_len_bl = max(1.26, min(1.42, 0.62 + 1.35 * lbl_ratio))
                     up_a = bool(exo_up_map.get(na, True))
                     up_b = bool(exo_up_map.get(nb_s, False))
                     if up_a == up_b:
@@ -1628,7 +1641,7 @@ class PyranoseChairPlugin:
                         angs_sp = (bis_deg - half_ang, bis_deg + half_ang)
                     for sp_n, sp_ang in zip(ordered_sp, angs_sp):
                         uv_s = _unit_vec(sp_ang)
-                        sxy_s = (cxy[0] + uv_s[0] * bond_len, cxy[1] + uv_s[1] * bond_len)
+                        sxy_s = (cxy[0] + uv_s[0] * bond_len * spiro_len_bl, cxy[1] + uv_s[1] * bond_len * spiro_len_bl)
                         coords[sp_n] = sxy_s
                         spiro_placed.add(sp_n)
                         exocyclic_sites.append(
@@ -1638,7 +1651,7 @@ class PyranoseChairPlugin:
                                 core_xy=cxy,
                                 sub_xy=sxy_s,
                                 dir_vec=uv_s,
-                                length_bl=1.0,
+                                length_bl=spiro_len_bl,
                                 is_up=exo_up_map.get(sp_n),
                                 display="",
                             )
@@ -2693,6 +2706,7 @@ class PyranoseChairPlugin:
                 )
                 extra_display_h[h_id] = {"parent": c1, "display": ""}
 
+        match.params["_effective_conformer"] = effective_conformer
         meta_out: Dict[str, Any] = {
             "conformer": effective_conformer,
             "view": view,
@@ -2965,6 +2979,7 @@ class PyranoseChairPlugin:
                 for s in exocyclic_sites
             ]
 
+        match.params["_effective_conformer"] = "flat_hexagon"
         return LockedSubgraph(
             match=match,
             coords=coords,

@@ -117,17 +117,23 @@ def _extract_expanded_graph(
                                     ext_ids.add(sid)
                                 else:
                                     r_cnt, r_tag = _parse_radical_state(sc.attrib.get("Radical"))
+                                    sc_t = sc.find("t")
+                                    sc_txt = (
+                                        "".join(s.text or "" for s in sc_t.findall("s")).strip()
+                                        if (sc_t is not None and snt in ("GenericNickname", "Nickname"))
+                                        else None
+                                    )
                                     sub_nodes[sid] = {
                                         "id": sid,
                                         "x": sx,
                                         "y": sy,
-                                        "element": int(sc.attrib.get("Element", "6")),
+                                        "element": 0 if (snt == "GenericNickname" or sc_txt) else int(sc.attrib.get("Element", "6")),
                                         "charge": int(sc.attrib.get("Charge", "0")),
                                         "isotope": int(sc.attrib["Isotope"]) if "Isotope" in sc.attrib else None,
                                         "num_h": int(sc.attrib["NumHydrogens"]) if "NumHydrogens" in sc.attrib else None,
                                         "radical": r_cnt,
                                         "radical_tag": r_tag,
-                                        "custom_text": None,
+                                        "custom_text": sc_txt or None,
                                         "frag_idx": frag_idx,
                                     }
                             elif sc.tag == "b":
