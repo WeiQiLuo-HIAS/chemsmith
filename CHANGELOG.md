@@ -4,6 +4,22 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-14
+
+### Fixed
+- **Full Symmetric Anhydrides in Workbench (`Mol.stamp`) & Rotatable-Branch Superatom Clearance (`workbench/mol.py`, `layout/mol_assembler.py`)**:
+  - Defaulted `Mol.stamp()` to `collapse_symmetric_anhydrides=False` so symmetric anhydrides such as MNBA (`2-methyl-6-nitrobenzoic anhydride`) render as complete 21-node (25-heavy-atom) symmetric structures rather than being truncated when page-level curved parentheses are stripped.
+  - Added general `_resolve_rotatable_branch_label_collisions(...)` in `mol_assembler.py`: when folded superatom labels collide or crowd (`< 3.0 pt`), achiral rotatable single-bond branches (such as ortho-substituted aryl rings across `C(aryl)–C(=O)`) perform exact 180° dihedral reflections (preferring symmetric paired flips when bilateral symmetry is preserved), cleanly orienting both ortho `NO2` groups outward with zero collisions.
+- **β-C-Glycoside `C1`/`C5` Disambiguation (`scaffolds/pyranose_chair.py`)**:
+  - Fixed `_is_sugar_het_or_generic` and `_score_as_c1` when both `C1` and `C5` carry `-CH2-[*]` branches (e.g., `C1–CH2–R` vs `C5–CH2–OBn`/`BnO`), preventing `C1`/`C5` swaps that inverted D-pyranoses into upside-down `¹C₄` chairs.
+- **Rich Unicode Subscripts/Superscripts, `blocked` Arrow Alias, Concrete `protect=` on Disaccharides & Windows Console Encoding (`workbench/rich.py`, `core/rich_text.py`, `workbench/canvas.py`, `workbench/mol.py`, `cli.py`)**:
+  - Normalized Unicode subscript (`₀–₉`, `ₐ–ₓ`, etc.) and superscript (`⁰–⁹`, `ᵃ–ᶻ`, `⁺`, `⁻`) characters in captions and arrow conditions into native CDXML `<s face="32">` / `<s face="64">` runs (e.g., `Cp₂TiMe₂`, `Ph₃PAuNTf₂`, `49%ᵃ`) so they render natively in ChemDraw without missing-glyph tofu boxes.
+  - Added `"blocked"`, `"no_reaction"`, and `"nr"` as crossed-out (`×`) arrow style aliases alongside `"no_go"` in `Canvas.arrow()` / `Canvas.step()`.
+  - Added `Mol.protect_oh()` and concrete protecting-group support in `Mol.stamp(..., protect="TES" | "TBS" | "Bn" | ...)` so free `-OH` groups on disaccharides and sugar lactones are capped in place (`OTES` / `TESO`) with crowd-aware vertical justification instead of stripping rings.
+  - Added safe `stdout`/`stderr` `errors="replace"` reconfiguration in `cli.py` to prevent `UnicodeEncodeError` on Windows GBK consoles when outputting Greek/symbol characters.
+- **`[3.3.0]` Bicyclic Furanosyl Oxocarbenium Conformer Support Across All Diastereomers (`scaffolds/furanose_haworth.py`)**:
+  - Honored explicit `oxocarbenium_conformer="bicyclic_330"` (`furanose_oxo_bicyclic_330` / `3E` / `E3`) in `FuranoseHaworthPlugin`, auto-routed both `cis-UP` and `cis-DOWN` 2,3-acetonide furanosyl oxocarbeniums to `_layout_envelope_330`, and routed C4-DOWN 5,6-acetonides rightward-down (`+76°` / `+16°`) to eliminate overlap with lower-left `cis-DOWN` 2,3-acetonides across all four diastereomers.
+
 ## [0.5.1] - 2026-12-14
 
 ### Added

@@ -56,30 +56,65 @@ def _resolve_color_idx(color_spec: Any, style: Optional[Dict[str, Any]], default
     return default
 
 
+_UNICODE_SUBSCRIPT_MAP = {
+    "\u2080": "0", "\u2081": "1", "\u2082": "2", "\u2083": "3", "\u2084": "4",
+    "\u2085": "5", "\u2086": "6", "\u2087": "7", "\u2088": "8", "\u2089": "9",
+    "\u208a": "+", "\u208b": "-", "\u208c": "=", "\u208d": "(", "\u208e": ")",
+    "\u2090": "a", "\u2091": "e", "\u2092": "o", "\u2093": "x", "\u2095": "h",
+    "\u2096": "k", "\u2097": "l", "\u2098": "m", "\u2099": "n", "\u209a": "p",
+    "\u209b": "s", "\u209c": "t", "\u1d62": "i", "\u1d63": "r", "\u1d64": "u",
+    "\u1d65": "v", "\u2c7c": "j",
+}
+
+_UNICODE_SUPERSCRIPT_MAP = {
+    "\u2070": "0", "\u00b9": "1", "\u00b2": "2", "\u00b3": "3", "\u2074": "4",
+    "\u2075": "5", "\u2076": "6", "\u2077": "7", "\u2078": "8", "\u2079": "9",
+    "\u207a": "+", "\u207b": "-", "\u207c": "=", "\u207d": "(", "\u207e": ")",
+    "\u1d43": "a", "\u1d47": "b", "\u1d9c": "c", "\u1d48": "d", "\u1d49": "e",
+    "\u1da0": "f", "\u1d4d": "g", "\u02b0": "h", "\u2071": "i", "\u02b2": "j",
+    "\u1d4f": "k", "\u02e1": "l", "\u1d50": "m", "\u207f": "n", "\u1d52": "o",
+    "\u1d56": "p", "\u02b3": "r", "\u02e2": "s", "\u1d57": "t", "\u1d58": "u",
+    "\u1d5b": "v", "\u02b7": "w", "\u02e3": "x", "\u02b8": "y", "\u1dbb": "z",
+}
+
+
 def _split_greek(text: str, font_id: int, size: float, face: int, color_idx: int, symbol_font_id: int) -> List[Dict[str, Any]]:
-    """Split any Unicode Greek characters into Symbol-font ASCII runs."""
+    """Split Unicode Greek into Symbol-font runs and Unicode sub/superscripts into ChemDraw face=32/64 runs."""
     out: List[Dict[str, Any]] = []
     buf: List[str] = []
-    cur_sym: Optional[bool] = None
+    cur_key: Optional[Tuple[bool, int]] = None  # (is_sym, eff_face)
+    has_script_face = bool(face & (32 | 64))
 
     def flush():
-        if buf:
+        if buf and cur_key is not None:
+            is_sym, eff_face = cur_key
             out.append({
                 "text": "".join(buf),
-                "font": symbol_font_id if cur_sym else font_id,
+                "font": symbol_font_id if is_sym else font_id,
                 "size": size,
-                "face": face,
+                "face": eff_face,
                 "color_idx": color_idx,
             })
             buf.clear()
 
     for ch in text:
         mapped = _UNICODE_GREEK_TO_SYMBOL.get(ch)
-        is_sym = mapped is not None
-        if cur_sym is not None and is_sym != cur_sym:
+        if mapped is not None:
+            key = (True, face)
+            ch_out = mapped
+        elif (not has_script_face) and ch in _UNICODE_SUBSCRIPT_MAP:
+            key = (False, face | 32)
+            ch_out = _UNICODE_SUBSCRIPT_MAP[ch]
+        elif (not has_script_face) and ch in _UNICODE_SUPERSCRIPT_MAP:
+            key = (False, face | 64)
+            ch_out = _UNICODE_SUPERSCRIPT_MAP[ch]
+        else:
+            key = (False, face)
+            ch_out = ch
+        if cur_key is not None and key != cur_key:
             flush()
-        cur_sym = is_sym
-        buf.append(mapped if mapped is not None else ch)
+        cur_key = key
+        buf.append(ch_out)
     flush()
     return out
 

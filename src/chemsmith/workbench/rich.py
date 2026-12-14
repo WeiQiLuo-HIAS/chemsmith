@@ -240,6 +240,28 @@ def _is_color_tag(tag: str) -> bool:
     return (t.lower() in PALETTE) or bool(_HEX_RE.match(t))
 
 
+_UNICODE_SUBSCRIPT_MAP: Dict[str, str] = {
+    "\u2080": "0", "\u2081": "1", "\u2082": "2", "\u2083": "3", "\u2084": "4",
+    "\u2085": "5", "\u2086": "6", "\u2087": "7", "\u2088": "8", "\u2089": "9",
+    "\u208a": "+", "\u208b": "\u2013", "\u208c": "=", "\u208d": "(", "\u208e": ")",
+    "\u2090": "a", "\u2091": "e", "\u2092": "o", "\u2093": "x", "\u2095": "h",
+    "\u2096": "k", "\u2097": "l", "\u2098": "m", "\u2099": "n", "\u209a": "p",
+    "\u209b": "s", "\u209c": "t", "\u1d62": "i", "\u1d63": "r", "\u1d64": "u",
+    "\u1d65": "v", "\u2c7c": "j",
+}
+
+_UNICODE_SUPERSCRIPT_MAP: Dict[str, str] = {
+    "\u2070": "0", "\u00b9": "1", "\u00b2": "2", "\u00b3": "3", "\u2074": "4",
+    "\u2075": "5", "\u2076": "6", "\u2077": "7", "\u2078": "8", "\u2079": "9",
+    "\u207a": "+", "\u207b": "\u2013", "\u207c": "=", "\u207d": "(", "\u207e": ")",
+    "\u1d43": "a", "\u1d47": "b", "\u1d9c": "c", "\u1d48": "d", "\u1d49": "e",
+    "\u1da0": "f", "\u1d4d": "g", "\u02b0": "h", "\u2071": "i", "\u02b2": "j",
+    "\u1d4f": "k", "\u02e1": "l", "\u1d50": "m", "\u207f": "n", "\u1d52": "o",
+    "\u1d56": "p", "\u02b3": "r", "\u02e2": "s", "\u1d57": "t", "\u1d58": "u",
+    "\u1d5b": "v", "\u02b7": "w", "\u02e3": "x", "\u02b8": "y", "\u1dbb": "z",
+}
+
+
 def _emit_greek_and_dots(
     text: str,
     *,
@@ -250,37 +272,38 @@ def _emit_greek_and_dots(
     size: Optional[float],
     out: List[RichSpan],
 ) -> None:
-    """Split Unicode Greek into Symbol-font runs and bolden radical dots '•' for crisp legibility."""
+    """Split Unicode Greek into Symbol-font runs, normalize Unicode sub/superscripts, and bolden radical dots '•'."""
     if not text:
         return
     buf: List[str] = []
-    cur_mode: Optional[str] = None  # "plain" | "sym" | "dot"
+    cur_key: Optional[Tuple[str, str]] = None  # (mode, effective_script)
 
     def flush() -> None:
-        if not buf or cur_mode is None:
+        if not buf or cur_key is None:
             return
+        mode, eff_scr = cur_key
         chunk = "".join(buf)
         buf.clear()
-        if cur_mode == "sym":
+        if mode == "sym":
             out.append(
                 RichSpan(
                     text=chunk,
                     color=color,
                     bold=bold,
                     italic=italic,
-                    script=script,
+                    script=eff_scr,
                     is_symbol=True,
                     size=size,
                 )
             )
-        elif cur_mode == "dot":
+        elif mode == "dot":
             out.append(
                 RichSpan(
                     text=chunk,
                     color=color,
                     bold=True,
                     italic=False,
-                    script=script,
+                    script=eff_scr,
                     is_symbol=False,
                     size=size,
                 )
@@ -292,7 +315,7 @@ def _emit_greek_and_dots(
                     color=color,
                     bold=bold,
                     italic=italic,
-                    script=script,
+                    script=eff_scr,
                     is_symbol=False,
                     size=size,
                 )
@@ -301,17 +324,23 @@ def _emit_greek_and_dots(
     for ch in text:
         mapped = _UNICODE_GREEK_TO_SYMBOL.get(ch)
         if mapped is not None:
-            mode = "sym"
+            key = ("sym", script)
             ch_out = mapped
         elif ch == "\u2022":
-            mode = "dot"
+            key = ("dot", script)
             ch_out = ch
+        elif script == "normal" and ch in _UNICODE_SUBSCRIPT_MAP:
+            key = ("plain", "sub")
+            ch_out = _UNICODE_SUBSCRIPT_MAP[ch]
+        elif script == "normal" and ch in _UNICODE_SUPERSCRIPT_MAP:
+            key = ("plain", "super")
+            ch_out = _UNICODE_SUPERSCRIPT_MAP[ch]
         else:
-            mode = "plain"
+            key = ("plain", script)
             ch_out = ch
-        if cur_mode is not None and mode != cur_mode:
+        if cur_key is not None and key != cur_key:
             flush()
-        cur_mode = mode
+        cur_key = key
         buf.append(ch_out)
     flush()
 

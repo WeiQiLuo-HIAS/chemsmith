@@ -341,7 +341,12 @@ class FuranoseHaworthPlugin:
         view = str(options.get("view", match.params.get("view", "default"))).lower()
         projection = str(options.get("projection", match.params.get("projection", ""))).lower()
         conformer = str(options.get("conformer", match.params.get("conformer", ""))).lower()
-        if view in ("envelope_330", "bicyclic_330") or conformer in ("envelope_330", "bicyclic_330"):
+        oxo_conf = str(options.get("oxocarbenium_conformer", match.params.get("oxocarbenium_conformer", ""))).lower()
+        if (
+            view in ("envelope_330", "bicyclic_330", "furanose_oxo_bicyclic_330")
+            or conformer in ("envelope_330", "bicyclic_330", "furanose_oxo_bicyclic_330")
+            or oxo_conf in ("envelope_330", "bicyclic_330", "furanose_oxo_bicyclic_330")
+        ):
             return self._layout_envelope_330(ir, match, bond_len, self._exo_up_map(ir, match), options=options)
 
         amap = match.atom_map
@@ -355,7 +360,7 @@ class FuranoseHaworthPlugin:
         exo_up = self._exo_up_map(ir, match)
         acetals = list(match.params.get("acetals", []))
 
-        # Detect whether C2 & C3 share a cis-UP acetal (e.g. alpha/beta-D-Manf 2,3-isopropylidene)
+        # Detect whether C2 & C3 share a cis 2,3-O-acetal/ketal (cis-UP D-Manf or cis-DOWN L-Manf/D-Ribf)
         has_23_acetal = any(
             set(ac["sites"] if isinstance(ac, dict) else ac) == {"C2", "C3"}
             for ac in acetals
@@ -364,10 +369,19 @@ class FuranoseHaworthPlugin:
         c3_nbs = [n for n in ir.neighbor_ids(amap["C3"]) if n not in ring_ids]
         c2_up = any(exo_up.get(n, False) for n in c2_nbs)
         c3_up = any(exo_up.get(n, False) for n in c3_nbs)
+        c2_down = bool(c2_nbs) and all(not exo_up.get(n, True) for n in c2_nbs)
+        c3_down = bool(c3_nbs) and all(not exo_up.get(n, True) for n in c3_nbs)
 
         use_flat_pentagon = has_23_acetal and c2_up and c3_up
+        has_cis_23_acetal = has_23_acetal and ((c2_up and c3_up) or (c2_down and c3_down))
 
-        if is_oxo_ring and use_flat_pentagon and projection != "haworth" and view not in ("haworth", "left_anomer", "e3", "3e", "flat_pentagon"):
+        if (
+            is_oxo_ring
+            and has_cis_23_acetal
+            and projection != "haworth"
+            and view not in ("haworth", "left_anomer", "e3", "3e", "flat_pentagon")
+            and oxo_conf not in ("haworth", "e3", "3e", "furanose_oxo_e3", "furanose_oxo_3e")
+        ):
             return self._layout_envelope_330(ir, match, bond_len, exo_up, options=options)
         if use_flat_pentagon and projection != "haworth" and view not in ("haworth", "left_anomer", "e3", "3e"):
             return self._layout_flat_pentagon(ir, match, bond_len, exo_up, options=options)
@@ -394,7 +408,9 @@ class FuranoseHaworthPlugin:
             any(b.order >= 2.0 and {b.a, b.b} == {o4, c1} for b in ir.bonds)
             or ir.atom_by_id(o4).charge > 0
         )
-        fur_conf = conformer if conformer in ("e3", "3e") else (view if view in ("e3", "3e") else "")
+        oxo_conf = str(options.get("oxocarbenium_conformer", match.params.get("oxocarbenium_conformer", ""))).lower()
+        oxo_norm = "e3" if oxo_conf in ("e3", "furanose_oxo_e3") else ("3e" if oxo_conf in ("3e", "furanose_oxo_3e") else "")
+        fur_conf = oxo_norm or (conformer if conformer in ("e3", "3e") else (view if view in ("e3", "3e") else ""))
         tpl = get_furanose_template(fur_conf, left_anomer=is_left, oxocarbenium=is_oxo_ring)
         is_3e_env = tpl.name in ("furanose_oxo_3E", "furanose_oxo_3E_left")
         rel_verts = tpl.coords
@@ -1257,6 +1273,7 @@ class FuranoseHaworthPlugin:
                             ExocyclicSite(core_atom_id=ck23, sub_atom_id=sub, core_xy=coords[ck23], sub_xy=coords[sub], dir_vec=uv_k, length_bl=1.0, is_up=None)
                         )
 
+        has_cis_down_23 = False
         if not has_up_23:
             cis_down_ck = None
             if len(c2_nbs) == 1 and len(c3_nbs) == 1 and not exo_up.get(c2_nbs[0], True) and not exo_up.get(c3_nbs[0], True):
@@ -1264,6 +1281,7 @@ class FuranoseHaworthPlugin:
                 comm_d = (set(ir.neighbor_ids(o2_d)) & set(ir.neighbor_ids(o3_d))) - ring_ids
                 if len(comm_d) == 1:
                     cis_down_ck = (o2_d, o3_d, next(iter(comm_d)))
+                    has_cis_down_23 = True
             for cid_r, nbs_r in ((c2, c2_nbs), (c3, c3_nbs)):
                 for nb in nbs_r:
                     isu = exo_up.get(nb, False)
@@ -1311,7 +1329,8 @@ class FuranoseHaworthPlugin:
                 u45 = (math.cos(math.radians(-105.0)), math.sin(math.radians(-105.0)))
                 c45_len_bl = 0.855
             else:
-                u45 = (math.cos(math.radians(+100.0)), math.sin(math.radians(+100.0)))
+                ang45_dn = +76.0 if has_cis_down_23 else +100.0
+                u45 = (math.cos(math.radians(ang45_dn)), math.sin(math.radians(ang45_dn)))
                 c45_len_bl = 1.25
                 extra_crossings.append(((c4, nb), (c2, c1)))
                 z_overrides[(c4, nb)] = -5
@@ -1357,16 +1376,28 @@ class FuranoseHaworthPlugin:
                                 coords[ck56] = ck56_xy
                                 ang56 = [-134.0, -52.0]
                             else:
-                                # Compact downward-left 5,6-O-isopropylidene below C2-C1 for C4-DOWN epimer (clear of C1-R)
-                                u_c6 = (math.cos(math.radians(+164.0)), math.sin(math.radians(+164.0)))
-                                u_o6 = (math.cos(math.radians(+96.0)), math.sin(math.radians(+96.0)))
-                                u_o5 = (math.cos(math.radians(+86.0)), math.sin(math.radians(+86.0)))
-                                coords[c6] = (coords[nb][0] + u_c6[0] * 0.86 * bond_len, coords[nb][1] + u_c6[1] * 0.86 * bond_len)
-                                coords[o6] = (coords[c6][0] + u_o6[0] * 0.855 * bond_len, coords[c6][1] + u_o6[1] * 0.855 * bond_len)
-                                coords[o5] = (coords[nb][0] + u_o5[0] * 0.86 * bond_len, coords[nb][1] + u_o5[1] * 0.86 * bond_len)
-                                ck56_xy, _, _ = _place_5ring_acetal_from_oo(coords[o5], coords[o6], (+0.15, +1.0), 0.855 * bond_len)
-                                coords[ck56] = ck56_xy
-                                ang56 = [+128.0, +46.0]
+                                # Compact downward 5,6-O-isopropylidene below C2-C1 for C4-DOWN epimer;
+                                # open RIGHT-DOWN when a cis-DOWN 2,3-acetal occupies the lower-left bay!
+                                if has_cis_down_23:
+                                    u_c6 = (math.cos(math.radians(+16.0)), math.sin(math.radians(+16.0)))
+                                    u_o6 = (math.cos(math.radians(+84.0)), math.sin(math.radians(+84.0)))
+                                    u_o5 = (math.cos(math.radians(+94.0)), math.sin(math.radians(+94.0)))
+                                    coords[c6] = (coords[nb][0] + u_c6[0] * 0.86 * bond_len, coords[nb][1] + u_c6[1] * 0.86 * bond_len)
+                                    coords[o6] = (coords[c6][0] + u_o6[0] * 0.855 * bond_len, coords[c6][1] + u_o6[1] * 0.855 * bond_len)
+                                    coords[o5] = (coords[nb][0] + u_o5[0] * 0.86 * bond_len, coords[nb][1] + u_o5[1] * 0.86 * bond_len)
+                                    ck56_xy, _, _ = _place_5ring_acetal_from_oo(coords[o5], coords[o6], (+0.15, +1.0), 0.855 * bond_len)
+                                    coords[ck56] = ck56_xy
+                                    ang56 = [+128.0, +46.0]
+                                else:
+                                    u_c6 = (math.cos(math.radians(+164.0)), math.sin(math.radians(+164.0)))
+                                    u_o6 = (math.cos(math.radians(+96.0)), math.sin(math.radians(+96.0)))
+                                    u_o5 = (math.cos(math.radians(+86.0)), math.sin(math.radians(+86.0)))
+                                    coords[c6] = (coords[nb][0] + u_c6[0] * 0.86 * bond_len, coords[nb][1] + u_c6[1] * 0.86 * bond_len)
+                                    coords[o6] = (coords[c6][0] + u_o6[0] * 0.855 * bond_len, coords[c6][1] + u_o6[1] * 0.855 * bond_len)
+                                    coords[o5] = (coords[nb][0] + u_o5[0] * 0.86 * bond_len, coords[nb][1] + u_o5[1] * 0.86 * bond_len)
+                                    ck56_xy, _, _ = _place_5ring_acetal_from_oo(coords[o5], coords[o6], (+0.15, +1.0), 0.855 * bond_len)
+                                    coords[ck56] = ck56_xy
+                                    ang56 = [+128.0, +46.0]
                             internal_ids.update([o5, c6, o6, ck56])
                             protected_tail_ids.update([o5, c6, o6, ck56])
                             disp_o5 = _pick_wedge_or_hash_for_cip(

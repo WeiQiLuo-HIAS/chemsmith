@@ -1659,7 +1659,7 @@ class Canvas:
                     "head_size": head_size,
                 }
             )
-            if st in ("no_go", "nogo", "crossed", "fail"):
+            if st in ("no_go", "nogo", "crossed", "fail", "blocked", "no_reaction", "nr"):
                 mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
                 d = 6.5
                 cross_lines.append((mx - d, my - d, mx + d, my + d, col_hex, max(1.5, line_width)))

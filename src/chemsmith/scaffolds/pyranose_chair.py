@@ -787,6 +787,33 @@ class PyranoseChairPlugin:
                         m_exp.params["c6_kind"] = "glycerol"
                         m_exp.params["glycerol_carbons"] = [idx_to_id[ix] for ix in g_chain]
 
+        _REVERSED_OXY_PREFIXES = (
+            "H", "ME", "ET", "PR", "IPR", "BU", "TBU", "NBU", "PH", "BN", "BZ", "AC",
+            "PIV", "PMB", "PG", "R", "TR", "ALL", "ALLOC", "MOM", "THP", "MEM", "BOM",
+            "SEM", "EE", "TMS", "TES", "TBS", "TBDMS", "TIPS", "TBDPS", "TF", "TS",
+            "MS", "NS", "BOC", "FMOC", "CBZ", "B", "P", "S",
+        )
+
+        def _is_sugar_oxy_dummy_label(raw_lbl: Optional[str]) -> bool:
+            """True when a wildcard/R-group label explicitly denotes an oxygen-linked group (OBn, BnO, HO, AcO, OTBS, (OR)n)."""
+            if not raw_lbl:
+                return False
+            s = str(raw_lbl).strip()
+            # Strip outer Markush wrappers like "(OBn)3", "(OR)n", "[BnO]"
+            s_clean = s.lstrip("([").split(")")[0].split("]")[0].strip()
+            if not s_clean:
+                return False
+            u = s_clean.upper()
+            if u in ("O", "OH", "HO", "OR", "RO", "OPG", "PGO", "PO"):
+                return True
+            if u.startswith("O") and len(u) >= 2 and s_clean[0] == "O":
+                return True
+            if u.endswith("O") and len(u) >= 2 and s_clean[-1] == "O":
+                stem = u[:-1].rstrip("0123456789'")
+                if stem in _REVERSED_OXY_PREFIXES:
+                    return True
+            return False
+
         def _is_sugar_het_or_generic(atom_ix: int) -> bool:
             sym = mol.GetAtomWithIdx(atom_ix).GetSymbol()
             if sym in ("O", "N", "S", "F"):
@@ -795,7 +822,11 @@ class PyranoseChairPlugin:
             if aid_s and aid_s in ir_atom_map:
                 air = ir_atom_map[aid_s]
                 if air.element in ("*", "R", "X"):
+                    if _is_sugar_oxy_dummy_label(air.label):
+                        return True
                     lbl_u = (air.label or "R").strip().lstrip("([").upper()
+                    if lbl_u.endswith(("NH", "NH2", "NHAC", "NHBZ", "NHBOC", "N3")) or lbl_u.startswith("HN"):
+                        return True
                     return lbl_u.startswith(("O", "N", "S", "PG", "PO", "LG", "NU", "R", "X"))
             return False
 
@@ -924,10 +955,21 @@ class PyranoseChairPlugin:
                 ]
                 if len(exo_o) == 1 and exo_o[0].GetSymbol() == "C":
                     c6_cand = exo_o[0]
+
+                    def _is_explicit_c6_oxy(nb_atom: Chem.Atom) -> bool:
+                        if nb_atom.GetSymbol() == "O":
+                            return True
+                        nb_aid = idx_to_id.get(nb_atom.GetIdx())
+                        if nb_aid and nb_aid in ir_atom_map:
+                            nb_ir = ir_atom_map[nb_aid]
+                            if nb_ir.element in ("*", "R", "X"):
+                                return _is_sugar_oxy_dummy_label(nb_ir.label)
+                        return False
+
                     c6_single_o = any(
                         b6.GetBondType() == Chem.BondType.SINGLE
                         and b6.GetOtherAtom(c6_cand).GetIdx() != other_idx
-                        and (b6.GetOtherAtom(c6_cand).GetSymbol() == "O" or _is_sugar_het_or_generic(b6.GetOtherAtom(c6_cand).GetIdx()))
+                        and _is_explicit_c6_oxy(b6.GetOtherAtom(c6_cand))
                         for b6 in c6_cand.GetBonds()
                     )
                     c6_has_unsat = any(
@@ -963,10 +1005,30 @@ class PyranoseChairPlugin:
 
             if forced_step is not None:
                 step = forced_step
-            elif _score_as_c1(adj_a, adj_b) >= _score_as_c1(adj_b, adj_a):
-                step = 1
             else:
-                step = -1
+                sa = _score_as_c1(adj_a, adj_b)
+                sb = _score_as_c1(adj_b, adj_a)
+                if sa > sb:
+                    step = 1
+                elif sb > sa:
+                    step = -1
+                else:
+                    # Symmetric tie-breaker (e.g. both C1 and C5 carry -CH2-R): prefer standard D-4C1 orientation
+                    # with C5-C6 UP and maximum equatorial C2/C3/C4 substituents (C2=DOWN, C3=UP, C4=DOWN).
+                    def _d_4c1_pref(st_dir: int) -> int:
+                        cand_ord = [ring[(o_pos + k * st_dir) % 6] for k in range(6)]
+                        umap = _detect_up_down_via_3d_embed(mol, cand_ord, id_to_idx)
+                        pts = 0
+                        c5_list = umap.get(cand_ord[5], [])
+                        if c5_list and c5_list[0][1]:
+                            pts += 4  # C5 substituent UP -> D-4C1
+                        for r_pos, want_up in ((2, False), (3, True), (4, False)):
+                            lst = umap.get(cand_ord[r_pos], [])
+                            if lst and lst[0][1] == want_up:
+                                pts += 1
+                        return pts
+
+                    step = 1 if _d_4c1_pref(1) >= _d_4c1_pref(-1) else -1
             ordered = [ring[(o_pos + k * step) % 6] for k in range(6)]  # [O5, C1, C2, C3, C4, C5]
 
             # Check if C1..C4 are predominantly hydroxy/heteroatom/generic-PG substituted

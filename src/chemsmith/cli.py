@@ -42,6 +42,13 @@ def _print_result(res: Dict[str, Any], as_json: bool) -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    # Guard Windows GBK consoles against UnicodeEncodeError when printing arrows/superscripts/symbols
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(prog="chemsmith", description="ChemSmith clean-room chemistry drawing engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

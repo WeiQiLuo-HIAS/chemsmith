@@ -454,6 +454,9 @@ class Mol:
         intent_dict: Dict[str, Any] = {
             "style_pack": style_pack,
             "scene": {"kind": "single"},
+            # A live editable Mol is a single chemical <fragment>; never truncate half of symmetric anhydrides
+            # (like MNBA / Bz2O / Boc2O) into page-level curved parentheses unless caller explicitly requests it.
+            "abbreviate": {"collapse_symmetric_anhydrides": False},
         }
         if not scaffolds:
             intent_dict["scaffolds"] = False
@@ -465,7 +468,12 @@ class Mol:
             intent_dict["transform"] = transform
         for k, v in kwargs.items():
             if k in INTENT_KEYS and v is not None:
-                intent_dict[k] = v
+                if k == "abbreviate" and isinstance(v, dict):
+                    merged_abbr = dict(intent_dict.get("abbreviate") or {})
+                    merged_abbr.update(v)
+                    intent_dict["abbreviate"] = merged_abbr
+                else:
+                    intent_dict[k] = v
 
         di = DisplayIntent.from_dict(intent_dict)
         scene = assemble_scene([ir], intent=di)
@@ -559,7 +567,7 @@ class Mol:
                         nd["label_size"] = lsz
                         nd["label_offset"] = _label_anchor_offset(just, lsz)
 
-        # Template cleanup & optional Markush protection (not recorded as user post-stamp edits)
+        # Template cleanup & optional Markush / concrete-OH protection (not recorded as user post-stamp edits)
         mol._replaying = True
         try:
             if tpl_spec is not None:
@@ -570,7 +578,20 @@ class Mol:
                 elif tpl_spec.get("strip_if_unprotected"):
                     mol._strip_ring_substituents(keep=keep)
             elif protect:
-                mol.markush(protect, keep=keep)
+                p_str = str(protect).strip()
+                is_markush_pat = (
+                    ("(" in p_str and ")" in p_str)
+                    or p_str.upper() in ("OPG", "PGO", "OR", "RO", "PG", "PO")
+                    or p_str.endswith("n")
+                )
+                if is_markush_pat:
+                    mol.markush(p_str, keep=keep)
+                else:
+                    # Concrete protecting group (e.g. "TES", "TBS", "Bn", "Ac") on a real SMILES
+                    # (including disaccharides/oligosaccharides): cap free -OH groups cleanly without stripping rings!
+                    capped = mol.protect_oh(p_str, keep=keep if keep != ("C1",) else ())
+                    if capped == 0:
+                        mol.markush(p_str, keep=keep)
         finally:
             mol._replaying = False
 
@@ -1628,6 +1649,103 @@ class Mol:
         col_hex = normalize_hex_color(color)
         self._record_edit("dim", (col_hex,), {})
         return self._apply_recolor(col_hex, sites=None)
+
+    def protect_oh(
+        self,
+        pg: str,
+        *,
+        keep: Sequence[str] = (),
+        label_size: Optional[float] = None,
+    ) -> int:
+        """Cap all terminal free -OH groups with a concrete protecting group (e.g. 'TES' -> 'OTES'/'TESO').
+
+        Safe on disaccharides, oligosaccharides, and lactones: preserves every ring and glycosidic linkage.
+        Returns the number of hydroxyl oxygens protected.
+        """
+        raw_pg = str(pg or "").strip()
+        if not raw_pg:
+            return 0
+        core_pg = raw_pg[1:] if (len(raw_pg) >= 2 and raw_pg[0] == "O" and raw_pg[1].isupper()) else raw_pg
+        right_lbl = f"O{core_pg}"
+        left_lbl = f"{core_pg}O"
+        keep_ids: Set[str] = set()
+        for ks in keep:
+            try:
+                keep_ids.add(self._resolve_site_id(str(ks)))
+            except Exception:
+                pass
+        adj = self._adj_map()
+        count = 0
+        for nid, nd in self._nodes.items():
+            if (
+                nd.get("element") != 8
+                or nd.get("node_type", "Element") != "Element"
+                or nd.get("charge")
+                or nd.get("radical")
+                or nd.get("label_spans")
+                or nd.get("inner_fragment") is not None
+            ):
+                continue
+            nbs = adj.get(nid, [])
+            if len(nbs) != 1:
+                continue
+            parent_id, bd = nbs[0]
+            if parent_id in keep_ids:
+                continue
+            try:
+                ord_val = float(bd.get("order", "1"))
+            except (TypeError, ValueError):
+                continue
+            if abs(ord_val - 1.0) > 0.15:
+                continue
+            parent = self._nodes.get(parent_id)
+            if parent is None:
+                continue
+            dx = float(nd["x"]) - float(parent["x"])
+            sz = float(label_size) if label_size is not None else float(nd.get("label_size", self.label_size))
+            if dx < -2.5:
+                just = "Right"
+                lbl_text = left_lbl
+            elif dx > 2.5:
+                just = "Left"
+                lbl_text = right_lbl
+            else:
+                # Near-vertical -OH (e.g. galactose axial C4-OH): point away from the more crowded horizontal side!
+                ox_n, oy_n = float(nd["x"]), float(nd["y"])
+                crowd_right = 0
+                crowd_left = 0
+                for oid, ond in self._nodes.items():
+                    if oid in (nid, parent_id):
+                        continue
+                    odx = float(ond["x"]) - ox_n
+                    ody = float(ond["y"]) - oy_n
+                    if abs(ody) <= 1.2 * self.bond_length and abs(odx) <= 2.4 * self.bond_length:
+                        if odx > 2.0:
+                            crowd_right += 1
+                        elif odx < -2.0:
+                            crowd_left += 1
+                if crowd_right > crowd_left:
+                    just = "Right"
+                    lbl_text = left_lbl
+                else:
+                    just = "Left"
+                    lbl_text = right_lbl
+            nd["node_type"] = "GenericNickname"
+            nd["element"] = 0
+            nd["num_h"] = None
+            nd["label_just"] = just
+            nd["label_spans"] = parse_workbench_text(
+                lbl_text,
+                default_color=nd["color"],
+                default_size=sz,
+                auto_chem=True,
+            )
+            nd["label_size"] = sz
+            nd["label_offset"] = _label_anchor_offset(just, sz)
+            count += 1
+        if count > 0:
+            self._record_edit("protect_oh", (pg,), {"keep": tuple(keep), "label_size": label_size})
+        return count
 
     def show_terminal_me(
         self,
