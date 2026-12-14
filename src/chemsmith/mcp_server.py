@@ -229,6 +229,8 @@ _MCP_CONFORMER_ENUM: List[str] = [
     "none",
     "chair_4C1",
     "chair_1C4",
+    "flat_hexagon",
+    "diacetonide_flat",
     "4H3_sideon",
     "3H4_sideon",
     "B25",
@@ -323,6 +325,7 @@ _MCP_WORKBENCH_OP_ENUM: List[str] = [
     "curved_arrow",
     "text",
     "divider",
+    "table",
     "align",
     "distribute",
     "group",
@@ -1547,7 +1550,7 @@ def create_server():
                 "(mechanisms, multi-panel reviews, forked pathways, parallel dual paths, group-meeting slides) "
                 "by composing ~10 atomic ChemDraw operations (`stamp`, `clone`, `markush`, `clear_site`, "
                 "`attach`, `set_label`, `recolor`, `dim`, `show_terminal_me`, `decorate`, `flip_h`, `flip_v`, "
-                "`rotate`, `place`, `step`, `bracket`, `arrow`, `curved_arrow`, `text`, `divider`, `align`, "
+                "`rotate`, `place`, `step`, `bracket`, `arrow`, `curved_arrow`, `text`, `divider`, `table`, `align`, "
                 "`distribute`) on a live canvas with exact `ring_cy` alignment, optional fixed-width invisible "
                 "white locking frame (`frame_width_pt`), and native `.cdxml` + `.cdx` + `.png` export. "
                 "Zero XML hacking. Tool selection: use `draw_workbench` for custom multi-step schemes, forked "

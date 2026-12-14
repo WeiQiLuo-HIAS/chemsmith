@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -441,6 +442,103 @@ class _DividerItem(_CanvasItem):
         self.x1 += dx
         self.y0 += dy
         self.y1 += dy
+
+
+class _TableItem(_CanvasItem):
+    """Native ChemDraw vector reaction/condition screening table (rules, optional header/row shading, rich cells, footnotes)."""
+
+    def __init__(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        *,
+        rects: Sequence[Dict[str, Any]],
+        lines: Sequence[Dict[str, Any]],
+        texts: Sequence[_TextItem],
+        spec: Optional[Dict[str, Any]] = None,
+        name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = "screening_table",
+        tags: Optional[Sequence[str]] = None,
+    ) -> None:
+        super().__init__("table", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
+        self.x0 = float(x0)
+        self.y0 = float(y0)
+        self.x1 = float(x1)
+        self.y1 = float(y1)
+        self.rects: List[Dict[str, Any]] = [dict(r) for r in rects]
+        self.lines: List[Dict[str, Any]] = [dict(ln) for ln in lines]
+        self.texts: List[_TextItem] = list(texts)
+        self.spec: Dict[str, Any] = copy.deepcopy(spec) if isinstance(spec, dict) else {}
+
+    def bbox(self) -> Tuple[float, float, float, float]:
+        xs = [self.x0, self.x1]
+        ys = [self.y0, self.y1]
+        for r in self.rects:
+            xs.extend([float(r["x0"]), float(r["x1"])])
+            ys.extend([float(r["y0"]), float(r["y1"])])
+        for ln in self.lines:
+            xs.extend([float(ln["x0"]), float(ln["x1"])])
+            ys.extend([float(ln["y0"]), float(ln["y1"])])
+        for t in self.texts:
+            tb = t.bbox()
+            xs.extend([tb[0], tb[2]])
+            ys.extend([tb[1], tb[3]])
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.x0 += dx
+        self.x1 += dx
+        self.y0 += dy
+        self.y1 += dy
+        for r in self.rects:
+            r["x0"] = float(r["x0"]) + dx
+            r["x1"] = float(r["x1"]) + dx
+            r["y0"] = float(r["y0"]) + dy
+            r["y1"] = float(r["y1"]) + dy
+        for ln in self.lines:
+            ln["x0"] = float(ln["x0"]) + dx
+            ln["x1"] = float(ln["x1"]) + dx
+            ln["y0"] = float(ln["y0"]) + dy
+            ln["y1"] = float(ln["y1"]) + dy
+        for t in self.texts:
+            t.translate(dx, dy)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.item_id,
+            "type": "table",
+            "name": self.name,
+            "semantic_role": self.semantic_role,
+            "tags": list(self.tags),
+            "x0": float(self.x0),
+            "y0": float(self.y0),
+            "x1": float(self.x1),
+            "y1": float(self.y1),
+            "rects": [copy.deepcopy(r) for r in self.rects],
+            "lines": [copy.deepcopy(ln) for ln in self.lines],
+            "texts": [t.to_dict() for t in self.texts],
+            "spec": copy.deepcopy(self.spec),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], *, item_id: Optional[str] = None) -> "_TableItem":
+        return cls(
+            float(data["x0"]),
+            float(data["y0"]),
+            float(data["x1"]),
+            float(data["y1"]),
+            rects=data.get("rects") or [],
+            lines=data.get("lines") or [],
+            texts=[_TextItem.from_dict(t) for t in (data.get("texts") or [])],
+            spec=data.get("spec"),
+            name=data.get("name"),
+            item_id=item_id or data.get("id"),
+            semantic_role=data.get("semantic_role") or "screening_table",
+            tags=data.get("tags"),
+        )
 
 
 class ItemHandle:
@@ -2104,6 +2202,472 @@ class Canvas:
         return handle
 
     # ------------------------------------------------------------------
+    # 7b. Native Vector Screening / Optimization Table
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _wrap_table_footnote(text: str, max_width: float, font_size: float) -> List[str]:
+        """Word-wrap a single footnote paragraph (handling both Latin words and CJK) to fit `max_width`."""
+        from .rich import estimate_char_width
+
+        limit = max(60.0, float(max_width) - 4.0)
+        raw_lines = str(text or "").splitlines()
+        out_lines: List[str] = []
+        for para in raw_lines:
+            p = para.strip()
+            if not p:
+                continue
+            tokens: List[str] = []
+            buf = ""
+            for ch in p:
+                if ord(ch) > 0x2E80:
+                    if buf:
+                        tokens.append(buf)
+                        buf = ""
+                    tokens.append(ch)
+                elif ch.isspace():
+                    if buf:
+                        tokens.append(buf)
+                        buf = ""
+                    tokens.append(" ")
+                else:
+                    buf += ch
+            if buf:
+                tokens.append(buf)
+
+            cur = ""
+            cur_w = 0.0
+            for tok in tokens:
+                tw = sum(estimate_char_width(c, font_size) for c in tok)
+                if cur and cur_w + tw > limit:
+                    out_lines.append(cur.rstrip())
+                    if tok == " ":
+                        cur = ""
+                        cur_w = 0.0
+                    else:
+                        cur = tok
+                        cur_w = tw
+                else:
+                    if not cur and tok == " ":
+                        continue
+                    cur += tok
+                    cur_w += tw
+            if cur.strip():
+                out_lines.append(cur.rstrip())
+        return out_lines
+
+    def table(
+        self,
+        headers: Sequence[str],
+        rows: Sequence[Union[Sequence[Any], Dict[str, Any]]],
+        *,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        at: Optional[Tuple[float, float]] = None,
+        gap: float = 20.0,
+        align_x: str = "center",
+        style: str = "three_line",
+        two_column: Union[bool, str] = "auto",
+        split_after: int = 10,
+        col_aligns: Optional[Sequence[str]] = None,
+        col_widths: Optional[Sequence[float]] = None,
+        title: Optional[str] = None,
+        footnotes: Optional[Union[str, Sequence[str]]] = None,
+        highlight_rows: Optional[Sequence[int]] = None,
+        size: Optional[float] = None,
+        header_size: Optional[float] = None,
+        footnote_size: Optional[float] = None,
+        header_bg: str = "#EDEDED",
+        highlight_bg: str = "#EFF5FB",
+        monochrome: bool = False,
+        color: str = "black",
+        rule_width: float = 1.25,
+        mid_rule_width: float = 0.85,
+        col_pad_x: float = 14.0,
+        row_pad_y: float = 5.5,
+        gutter_x: float = 24.0,
+        min_width: Optional[float] = None,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "screening_table",
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Render a publication-grade ChemDraw vector screening/optimization table on the Canvas."""
+        hdr_list = [str(h) for h in headers]
+        if not hdr_list:
+            raise ValueError("Canvas.table requires at least one header column.")
+        n_cols = len(hdr_list)
+
+        base_sz = float(size if size is not None else (13.0 if self.preset == "slide_16_9" else 11.0))
+        hdr_sz = float(header_size if header_size is not None else base_sz)
+        fn_sz = float(footnote_size if footnote_size is not None else max(9.5, base_sz - 1.0))
+        col_hex = normalize_hex_color(color)
+        hl_set = {int(i) for i in (highlight_rows or ())}
+        style_k = str(style or "three_line").strip().lower().replace("-", "_")
+
+        norm_rows: List[Dict[str, Any]] = []
+        for idx_r, raw_r in enumerate(rows):
+            if isinstance(raw_r, dict):
+                cells_raw = list(raw_r.get("cells") or raw_r.get("values") or [])
+                r_bold = bool(raw_r.get("bold", idx_r in hl_set))
+                r_col = normalize_hex_color(str(raw_r.get("color", col_hex)))
+                r_bg_raw = raw_r.get("bg")
+                if r_bg_raw is None and idx_r in hl_set and not monochrome and highlight_bg:
+                    r_bg = normalize_hex_color(highlight_bg)
+                elif r_bg_raw:
+                    r_bg = normalize_hex_color(str(r_bg_raw))
+                else:
+                    r_bg = ""
+            else:
+                cells_raw = list(raw_r)
+                r_bold = idx_r in hl_set
+                r_col = col_hex
+                r_bg = normalize_hex_color(highlight_bg) if (idx_r in hl_set and not monochrome and highlight_bg) else ""
+            if len(cells_raw) < n_cols:
+                cells_raw.extend([""] * (n_cols - len(cells_raw)))
+            elif len(cells_raw) > n_cols:
+                cells_raw = cells_raw[:n_cols]
+            norm_rows.append(
+                {
+                    "cells": [str(c) for c in cells_raw],
+                    "bold": r_bold,
+                    "color": r_col,
+                    "bg": r_bg,
+                }
+            )
+
+        hdr_spans = [
+            parse_workbench_text(h, default_color=col_hex, default_bold=True, default_size=hdr_sz)
+            for h in hdr_list
+        ]
+        hdr_dims = [measure_rich_spans(sp, default_size=hdr_sz) for sp in hdr_spans]
+
+        row_spans_all: List[List[List[RichSpan]]] = []
+        row_dims_all: List[List[Tuple[float, float]]] = []
+        for rd in norm_rows:
+            r_sps = [
+                parse_workbench_text(c, default_color=rd["color"], default_bold=rd["bold"], default_size=base_sz)
+                for c in rd["cells"]
+            ]
+            row_spans_all.append(r_sps)
+            row_dims_all.append([measure_rich_spans(sp, default_size=base_sz) for sp in r_sps])
+
+        aligns: List[str] = []
+        for ci in range(n_cols):
+            if col_aligns is not None and ci < len(col_aligns) and col_aligns[ci]:
+                aligns.append(str(col_aligns[ci]).strip().capitalize())
+                continue
+            h_low = hdr_list[ci].strip().lower()
+            if ci == 0 and re.search(r"^(entry|#|no\.?|run|序号)$", h_low):
+                aligns.append("Center")
+            elif re.search(r"(yield|conv|dr|er|ee|α:β|a:b|ratio|temp|time|equiv|mol%|产率|收率|温度|时间|当量|选择性)", h_low):
+                aligns.append("Center")
+            elif re.search(r"(cat|ligand|cond|var|dev|solv|base|add|reag|sub|条件|催化|溶剂|变化|底物)", h_low):
+                aligns.append("Left")
+            else:
+                avg_w = (
+                    sum(row_dims_all[ri][ci][0] for ri in range(len(norm_rows))) / max(1, len(norm_rows))
+                    if norm_rows
+                    else hdr_dims[ci][0]
+                )
+                aligns.append("Center" if avg_w < 54.0 else "Left")
+
+        if isinstance(two_column, str):
+            tc_s = two_column.strip().lower()
+            use_two_col = (len(norm_rows) > int(split_after)) if tc_s == "auto" else (tc_s in ("true", "yes", "1"))
+        else:
+            use_two_col = bool(two_column)
+        if len(norm_rows) < 2:
+            use_two_col = False
+
+        if use_two_col:
+            mid = (len(norm_rows) + 1) // 2
+            panel_indices = [list(range(0, mid)), list(range(mid, len(norm_rows)))]
+        else:
+            panel_indices = [list(range(len(norm_rows)))]
+
+        col_w: List[float] = []
+        for ci in range(n_cols):
+            w_max = hdr_dims[ci][0]
+            for ri in range(len(norm_rows)):
+                w_max = max(w_max, row_dims_all[ri][ci][0])
+            w_eff = w_max + float(col_pad_x)
+            if col_widths is not None and ci < len(col_widths) and col_widths[ci] is not None:
+                w_eff = max(w_eff, float(col_widths[ci]))
+            col_w.append(max(24.0, w_eff))
+
+        half_w = sum(col_w)
+        n_panels = len(panel_indices)
+        total_w = half_w if n_panels == 1 else (2.0 * half_w + float(gutter_x))
+        if min_width is not None and float(min_width) > total_w:
+            extra_w = (float(min_width) - total_w) / float(n_panels * n_cols)
+            col_w = [w + extra_w for w in col_w]
+            half_w = sum(col_w)
+            total_w = half_w if n_panels == 1 else (2.0 * half_w + float(gutter_x))
+
+        rects: List[Dict[str, Any]] = []
+        lines: List[Dict[str, Any]] = []
+        texts: List[_TextItem] = []
+
+        y_cur = 0.0
+        if title:
+            t_spans = parse_workbench_text(str(title), default_color=col_hex, default_bold=True, default_size=hdr_sz + 0.5)
+            _, th = measure_rich_spans(t_spans, default_size=hdr_sz + 0.5)
+            texts.append(
+                _TextItem(
+                    t_spans,
+                    0.0,
+                    y_cur + 0.78 * (hdr_sz + 0.5),
+                    just="Left",
+                    size=hdr_sz + 0.5,
+                    raw_content=str(title),
+                    default_color=col_hex,
+                    default_bold=True,
+                )
+            )
+            y_cur += th + 7.0
+
+        y_top_rule = y_cur
+        hdr_h_text = max((d[1] for d in hdr_dims), default=hdr_sz * 1.15)
+        hdr_row_h = max(hdr_sz * 1.65, hdr_h_text + 2.0 * float(row_pad_y))
+
+        if style_k == "shaded_header" and header_bg:
+            rects.append(
+                {
+                    "x0": 0.0,
+                    "y0": y_top_rule,
+                    "x1": total_w,
+                    "y1": y_top_rule + hdr_row_h,
+                    "color": normalize_hex_color(header_bg),
+                }
+            )
+
+        if style_k != "plain":
+            lines.append(
+                {
+                    "x0": 0.0,
+                    "y0": y_top_rule,
+                    "x1": total_w,
+                    "y1": y_top_rule,
+                    "color": col_hex,
+                    "line_width": float(rule_width),
+                    "dashed": False,
+                }
+            )
+
+        def _cell_x_for_just(cx0: float, cw: float, just_c: str) -> float:
+            hp = 0.5 * float(col_pad_x)
+            if just_c == "Left":
+                return cx0 + hp
+            if just_c == "Right":
+                return cx0 + cw - hp
+            return cx0 + 0.5 * cw
+
+        def _cell_baseline_y(ry0: float, rh: float, sp_list: List[RichSpan], sz_c: float) -> float:
+            n_ln = max(1, len(split_rich_lines(sp_list)))
+            lh = 1.24 * sz_c
+            text_span_h = (n_ln - 1) * lh + 0.90 * sz_c
+            return ry0 + 0.5 * (rh - text_span_h) + 0.72 * sz_c
+
+        for pi in range(n_panels):
+            px0 = 0.0 if pi == 0 else (half_w + float(gutter_x))
+            cx = px0
+            for ci in range(n_cols):
+                just_c = aligns[ci]
+                tx = _cell_x_for_just(cx, col_w[ci], just_c)
+                ty = _cell_baseline_y(y_top_rule, hdr_row_h, hdr_spans[ci], hdr_sz)
+                texts.append(
+                    _TextItem(
+                        hdr_spans[ci],
+                        tx,
+                        ty,
+                        just=just_c,
+                        size=hdr_sz,
+                        raw_content=hdr_list[ci],
+                        default_color=col_hex,
+                        default_bold=True,
+                    )
+                )
+                cx += col_w[ci]
+
+        y_mid_rule = y_top_rule + hdr_row_h
+        if style_k != "plain":
+            lines.append(
+                {
+                    "x0": 0.0,
+                    "y0": y_mid_rule,
+                    "x1": total_w,
+                    "y1": y_mid_rule,
+                    "color": col_hex,
+                    "line_width": float(mid_rule_width),
+                    "dashed": False,
+                }
+            )
+
+        n_slots = max((len(idxs) for idxs in panel_indices), default=0)
+        slot_heights: List[float] = []
+        for si in range(n_slots):
+            h_max = base_sz * 1.15
+            for idxs in panel_indices:
+                if si < len(idxs):
+                    ri = idxs[si]
+                    for ci in range(n_cols):
+                        h_max = max(h_max, row_dims_all[ri][ci][1])
+            slot_heights.append(max(base_sz * 1.55, h_max + 2.0 * float(row_pad_y)))
+
+        y_row = y_mid_rule + 1.5
+        for si, rh in enumerate(slot_heights):
+            for pi, idxs in enumerate(panel_indices):
+                if si >= len(idxs):
+                    continue
+                ri = idxs[si]
+                rd = norm_rows[ri]
+                px0 = 0.0 if pi == 0 else (half_w + float(gutter_x))
+                if rd["bg"]:
+                    rects.append(
+                        {
+                            "x0": px0,
+                            "y0": y_row,
+                            "x1": px0 + half_w,
+                            "y1": y_row + rh,
+                            "color": rd["bg"],
+                        }
+                    )
+                cx = px0
+                for ci in range(n_cols):
+                    just_c = aligns[ci]
+                    tx = _cell_x_for_just(cx, col_w[ci], just_c)
+                    ty = _cell_baseline_y(y_row, rh, row_spans_all[ri][ci], base_sz)
+                    texts.append(
+                        _TextItem(
+                            row_spans_all[ri][ci],
+                            tx,
+                            ty,
+                            just=just_c,
+                            size=base_sz,
+                            raw_content=rd["cells"][ci],
+                            default_color=rd["color"],
+                            default_bold=rd["bold"],
+                        )
+                    )
+                    cx += col_w[ci]
+            y_row += rh
+
+        y_bot_rule = y_row + 1.5
+        if style_k != "plain":
+            lines.append(
+                {
+                    "x0": 0.0,
+                    "y0": y_bot_rule,
+                    "x1": total_w,
+                    "y1": y_bot_rule,
+                    "color": col_hex,
+                    "line_width": float(rule_width),
+                    "dashed": False,
+                }
+            )
+
+        if n_panels == 2:
+            vx = half_w + 0.5 * float(gutter_x)
+            lines.append(
+                {
+                    "x0": vx,
+                    "y0": y_top_rule + 2.0,
+                    "x1": vx,
+                    "y1": y_bot_rule - 2.0,
+                    "color": "#555555" if not monochrome else col_hex,
+                    "line_width": float(mid_rule_width),
+                    "dashed": True,
+                }
+            )
+
+        y_end = y_bot_rule
+        fn_list: List[str] = []
+        if isinstance(footnotes, str) and footnotes.strip():
+            fn_list = [footnotes]
+        elif footnotes:
+            fn_list = [str(f) for f in footnotes if str(f).strip()]
+        if fn_list:
+            wrapped_all: List[str] = []
+            for f_raw in fn_list:
+                wrapped_all.extend(self._wrap_table_footnote(f_raw, total_w, fn_sz))
+            if wrapped_all:
+                fn_joined = "\n".join(wrapped_all)
+                fn_spans = parse_workbench_text(fn_joined, default_color=col_hex, default_size=fn_sz)
+                fn_y = y_bot_rule + 5.5 + 0.78 * fn_sz
+                fn_ti = _TextItem(
+                    fn_spans,
+                    0.0,
+                    fn_y,
+                    just="Left",
+                    size=fn_sz,
+                    raw_content=fn_joined,
+                    default_color=col_hex,
+                )
+                texts.append(fn_ti)
+                y_end = max(y_end, fn_ti.bbox()[3])
+
+        ax_norm = str(align_x or "center").strip().lower()
+        if at is not None:
+            dx_off, dy_off = float(at[0]), float(at[1])
+        elif below is not None:
+            if ax_norm == "left":
+                dx_off = below.left
+            elif ax_norm == "right":
+                dx_off = below.right - total_w
+            else:
+                dx_off = below.cx - 0.5 * total_w
+            dy_off = below.bottom + float(gap)
+        elif above is not None:
+            if ax_norm == "left":
+                dx_off = above.left
+            elif ax_norm == "right":
+                dx_off = above.right - total_w
+            else:
+                dx_off = above.cx - 0.5 * total_w
+            dy_off = above.top - float(gap) - y_end
+        elif right_of is not None:
+            dx_off = right_of.right + float(gap)
+            dy_off = right_of.cy - 0.5 * y_end
+        elif left_of is not None:
+            dx_off = left_of.left - float(gap) - total_w
+            dy_off = left_of.cy - 0.5 * y_end
+        else:
+            dx_off, dy_off = 0.0, 0.0
+
+        item_id = self._alloc_item_id("table", name)
+        item = _TableItem(
+            0.0,
+            0.0,
+            total_w,
+            y_end,
+            rects=rects,
+            lines=lines,
+            texts=texts,
+            spec={
+                "headers": hdr_list,
+                "row_count": len(norm_rows),
+                "style": style_k,
+                "two_column": use_two_col,
+                "col_aligns": aligns,
+                "title": title,
+                "footnotes": fn_list,
+                "highlight_rows": sorted(hl_set),
+            },
+            name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+        )
+        if abs(dx_off) > 1e-9 or abs(dy_off) > 1e-9:
+            item.translate(dx_off, dy_off)
+        self._items.append(item)
+        handle = ItemHandle(item, self)
+        self._register_handle(handle, name)
+        return handle
+
+    # ------------------------------------------------------------------
     # 8. Reversible Live Project Document (.csmith.json) & Local Preferences
     # ------------------------------------------------------------------
 
@@ -2245,6 +2809,8 @@ class Canvas:
                         "span_pad": float(it.span_pad),
                     }
                 )
+            elif isinstance(it, _TableItem):
+                objects_out.append(it.to_dict())
 
         groups_out: List[Dict[str, Any]] = []
         for gname, h in self._named.items():
@@ -2448,6 +3014,9 @@ class Canvas:
                     semantic_role=orole,
                     tags=otags,
                 )
+            elif otype == "table":
+                item_id = oid or cv._alloc_item_id("table", oname)
+                item = _TableItem.from_dict(obj, item_id=item_id)
             else:
                 raise ValueError(f"Unsupported canvas document object type {otype!r}.")
 
@@ -2767,6 +3336,40 @@ class Canvas:
                 page_mid.append(ET.Element("arrow", a_attr))
             elif isinstance(it, _TextItem):
                 page_fg.append(emit_text_elem(it))
+            elif isinstance(it, _TableItem):
+                for r in it.rects:
+                    rcidx = color_table.register(str(r["color"]))
+                    page_bg.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Rectangle",
+                                "FillType": "Solid",
+                                "BoundingBox": (
+                                    f"{float(r['x0']) + dx:.2f} {float(r['y0']) + dy:.2f} "
+                                    f"{float(r['x1']) + dx:.2f} {float(r['y1']) + dy:.2f}"
+                                ),
+                                "color": str(rcidx),
+                                "LineWidth": "0.00",
+                            },
+                        )
+                    )
+                for ln in it.lines:
+                    page_mid.append(
+                        emit_line_elem(
+                            float(ln["x0"]),
+                            float(ln["y0"]),
+                            float(ln["x1"]),
+                            float(ln["y1"]),
+                            color_hex=str(ln.get("color", "#000000")),
+                            line_width=float(ln.get("line_width", 1.0)),
+                            dashed=bool(ln.get("dashed", False)),
+                        )
+                    )
+                for t_cell in it.texts:
+                    page_fg.append(emit_text_elem(t_cell))
 
         root = ET.Element(
             "CDXML",

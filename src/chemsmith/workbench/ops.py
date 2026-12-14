@@ -491,7 +491,7 @@ def run_workbench_ops(
             alias = step.get("as") or step.get("name")
             m = get_mol(step.get("mol") or step.get("next_mol"))
             h = cv.step(
-                _resolve_handle(step["src"], handles),
+                _resolve_handle(step.get("src") if step.get("src") is not None else step["from"], handles),
                 m,
                 name=str(alias) if alias else None,
                 above=step.get("above"),
@@ -594,6 +594,48 @@ def run_workbench_ops(
                 dashed=bool(step.get("dashed", False)),
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role") or "divider",
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "table":
+            alias = step.get("as") or step.get("name")
+            at_val = (float(step["at"][0]), float(step["at"][1])) if step.get("at") is not None else None
+            h = cv.table(
+                headers=step.get("headers") or [],
+                rows=step.get("rows") or [],
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                at=at_val,
+                gap=float(step.get("gap", 20.0)),
+                align_x=str(step.get("align_x", "center")),
+                style=str(step.get("style", "three_line")),
+                two_column=step.get("two_column", "auto"),
+                split_after=int(step.get("split_after", 10)),
+                col_aligns=step.get("col_aligns"),
+                col_widths=step.get("col_widths"),
+                title=step.get("title"),
+                footnotes=step.get("footnotes"),
+                highlight_rows=step.get("highlight_rows"),
+                size=float(step["size"]) if step.get("size") is not None else None,
+                header_size=float(step["header_size"]) if step.get("header_size") is not None else None,
+                footnote_size=float(step["footnote_size"]) if step.get("footnote_size") is not None else None,
+                header_bg=str(step.get("header_bg", "#EDEDED")),
+                highlight_bg=str(step.get("highlight_bg", "#EFF5FB")),
+                monochrome=bool(step.get("monochrome", False)),
+                color=str(step.get("color", "black")),
+                rule_width=float(step.get("rule_width", 1.25)),
+                mid_rule_width=float(step.get("mid_rule_width", 0.85)),
+                col_pad_x=float(step.get("col_pad_x", 14.0)),
+                row_pad_y=float(step.get("row_pad_y", 5.5)),
+                gutter_x=float(step.get("gutter_x", 24.0)),
+                min_width=float(step["min_width"]) if step.get("min_width") is not None else None,
+                name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "screening_table",
                 tags=step.get("tags"),
             )
             handles[h.id] = h

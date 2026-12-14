@@ -1233,6 +1233,25 @@ class PyranoseChairPlugin:
         )
         conformer = str(match.params.get("conformer", "4C1") if (not raw_conf or str(raw_conf).lower() == "auto") else raw_conf)
         conf_norm_in = conformer.strip().lower().replace(",", "")
+        if conf_norm_in in ("flat_hexagon", "flat", "hexagon", "diacetonide_flat", "twist_boat_flat", "diacetonide_gal_flat"):
+            want_flat = conf_norm_in in ("flat_hexagon", "flat", "hexagon")
+            if not want_flat:
+                # Auto-apply flat hexagon selectively to pyranoses bearing BOTH 1,2- and 3,4-fused 5-ring acetals
+                # (e.g. CAS 4064-06-6 1,2:3,4-di-O-isopropylidene-alpha-D-Galp), keeping ordinary donor pyranoses in 4C1!
+                amap_p = match.atom_map
+                rset_p = {amap_p["O5"], amap_p["C1"], amap_p["C2"], amap_p["C3"], amap_p["C4"], amap_p["C5"]}
+                def _has_fused_5ring(ra: str, rb: str) -> bool:
+                    ea = [n for n in ir.neighbor_ids(amap_p[ra]) if n not in rset_p and ir.atom_by_id(n).element in ("O", "N", "S")]
+                    eb = [n for n in ir.neighbor_ids(amap_p[rb]) if n not in rset_p and ir.atom_by_id(n).element in ("O", "N", "S")]
+                    for oa in ea:
+                        na = set(ir.neighbor_ids(oa)) - rset_p
+                        for ob in eb:
+                            if na & (set(ir.neighbor_ids(ob)) - rset_p):
+                                return True
+                    return False
+                want_flat = _has_fused_5ring("C1", "C2") and _has_fused_5ring("C3", "C4")
+            if want_flat:
+                return self._layout_flat_hexagon(ir, match, bond_len=bond_len, options=options)
         if conf_norm_in in ("chair", "chair_4c1", "4c1"):
             conformer = "4C1"
         elif conf_norm_in in ("chair_1c4", "1c4"):
@@ -2694,6 +2713,272 @@ class PyranoseChairPlugin:
             internal_atom_ids=internal_ids,
             extra_display_h=extra_display_h,
             meta=meta_out,
+        )
+
+    def _layout_flat_hexagon(
+        self,
+        ir: ChemIR,
+        match: ScaffoldMatch,
+        bond_len: float = 25.2,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> LockedSubgraph:
+        """Literature flat-top regular hexagon projection for 1,2:3,4-diacetal pyranoses (e.g. CAS 4064-06-6
+        1,2:3,4-di-O-isopropylidene-alpha-D-Galp) with plain ring bonds and explicit stereo wedges/hashes."""
+        options = options or {}
+        view = str(options.get("view", match.params.get("view", "default")))
+        is_xflip = view == "x_flip"
+        is_yflip = view == "y_flip"
+        flip_stereo = is_xflip ^ is_yflip
+
+        amap = match.atom_map
+        o5, c1, c2, c3, c4, c5 = amap["O5"], amap["C1"], amap["C2"], amap["C3"], amap["C4"], amap["C5"]
+        ring_ids = {o5, c1, c2, c3, c4, c5}
+        exo_up_map = self._resolve_exo_up_map(ir, match)
+
+        defined_stereo_atoms: Set[str] = {
+            st.atoms[0]
+            for st in ir.stereo
+            if st.kind == "tetrahedral"
+            and st.atoms
+            and (st.value in ("R", "S") or st.params.get("parity") in ("CW", "CCW"))
+        }
+
+        # Exact flat-top regular hexagon (all 6 edges = 1.000 * bond_len):
+        # C5 top-left, O5 top-right, C1 mid-right, C2 bottom-right, C3 bottom-left, C4 mid-left.
+        s3_2 = math.sqrt(3.0) * 0.5
+        base_rel: Dict[str, Tuple[float, float]] = {
+            "C5": (-0.5, -s3_2),
+            "O5": (+0.5, -s3_2),
+            "C1": (+1.0,  0.0),
+            "C2": (+0.5, +s3_2),
+            "C3": (-0.5, +s3_2),
+            "C4": (-1.0,  0.0),
+        }
+        coords: Dict[str, Tuple[float, float]] = {}
+        for rk, (rx, ry) in base_rel.items():
+            if is_yflip:
+                rx = -rx
+            if is_xflip:
+                ry = -ry
+            coords[amap[rk]] = (rx * bond_len, ry * bond_len)
+
+        # Plain solid ring bonds (zero chair bold/wedge perspective on flat twist-boat hexagon)
+        bond_styles: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (o5, c1): {"display": "", "b": o5, "e": c1},
+            (c1, c2): {"display": "", "b": c1, "e": c2},
+            (c2, c3): {"display": "", "b": c2, "e": c3},
+            (c3, c4): {"display": "", "b": c3, "e": c4},
+            (c4, c5): {"display": "", "b": c4, "e": c5},
+            (c5, o5): {"display": "", "b": c5, "e": o5},
+        }
+        internal_ids: Set[str] = set(ring_ids)
+        protected_tail_ids: Set[str] = set()
+        exocyclic_sites: List[ExocyclicSite] = []
+        acetal_atoms_placed: Set[str] = set()
+
+        def _stereo_disp(ring_c: str, sub_id: str) -> str:
+            if ring_c not in defined_stereo_atoms and sub_id not in exo_up_map:
+                return ""
+            is_up = bool(exo_up_map.get(sub_id, True))
+            if flip_stereo:
+                is_up = not is_up
+            return "WedgeBegin" if is_up else "WedgedHashBegin"
+
+        # 1. Fused 5-membered cyclic acetals / ketals on (C1,C2), (C3,C4), (C2,C3) as exact regular pentagons
+        for role_a, role_b in (("C1", "C2"), ("C3", "C4"), ("C2", "C3")):
+            ca, cb = amap[role_a], amap[role_b]
+            ex_a = [n for n in ir.neighbor_ids(ca) if n not in ring_ids and n not in acetal_atoms_placed]
+            ex_b = [n for n in ir.neighbor_ids(cb) if n not in ring_ids and n not in acetal_atoms_placed]
+            found_k = None
+            for oa in ex_a:
+                if ir.atom_by_id(oa).element not in ("O", "N", "S"):
+                    continue
+                na = set(ir.neighbor_ids(oa)) - ring_ids
+                for ob in ex_b:
+                    if ir.atom_by_id(ob).element not in ("O", "N", "S"):
+                        continue
+                    shared = na & (set(ir.neighbor_ids(ob)) - ring_ids)
+                    if shared:
+                        found_k = (oa, ob, sorted(shared)[0])
+                        break
+                if found_k is not None:
+                    break
+            if found_k is None:
+                continue
+
+            oa, ob, kc = found_k
+            pa, pb = coords[ca], coords[cb]
+            mx, my = 0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])
+            # Outward normal points away from hexagon center (0, 0)
+            n_len = math.hypot(mx, my) or 1.0
+            nx, ny = mx / n_len, my / n_len
+            tx, ty = pb[0] - pa[0], pb[1] - pa[1]
+            t_len = math.hypot(tx, ty) or 1.0
+            tx, ty = tx / t_len, ty / t_len
+
+            # Exact regular pentagon (all 5 sides = 1.000 * bond_len, all interior angles = 108 deg)
+            cos18 = math.cos(math.radians(18.0))
+            sin18 = math.sin(math.radians(18.0))
+            apex_h = cos18 + math.sin(math.radians(36.0))
+            poa = (pa[0] + bond_len * (cos18 * nx - sin18 * tx), pa[1] + bond_len * (cos18 * ny - sin18 * ty))
+            pob = (pb[0] + bond_len * (cos18 * nx + sin18 * tx), pb[1] + bond_len * (cos18 * ny + sin18 * ty))
+            pkc = (mx + apex_h * bond_len * nx, my + apex_h * bond_len * ny)
+
+            coords[oa] = poa
+            coords[ob] = pob
+            coords[kc] = pkc
+            internal_ids.update([oa, ob, kc])
+            protected_tail_ids.update([oa, ob, kc])
+            acetal_atoms_placed.update([oa, ob, kc])
+
+            da = _stereo_disp(ca, oa)
+            db = _stereo_disp(cb, ob)
+            bond_styles[(ca, oa)] = {"display": da, "b": ca, "e": oa}
+            bond_styles[(cb, ob)] = {"display": db, "b": cb, "e": ob}
+            bond_styles[(oa, kc)] = {"display": "", "b": oa, "e": kc}
+            bond_styles[(ob, kc)] = {"display": "", "b": ob, "e": kc}
+
+            # Geminal substituents on ketal apex (e.g. CMe2 methyls) fanning cleanly outward at +/-38 deg
+            kc_subs = [n for n in ir.neighbor_ids(kc) if n not in (oa, ob) and n not in ring_ids]
+            out_ang = math.degrees(math.atan2(ny, nx))
+            if len(kc_subs) == 1:
+                ang_list = [out_ang]
+            else:
+                ang_list = [out_ang - 38.0 + (76.0 * i / max(1, len(kc_subs) - 1)) for i in range(len(kc_subs))]
+            for sub_k, ang_k in zip(kc_subs, ang_list):
+                uk = _unit_vec(ang_k)
+                psub = (pkc[0] + uk[0] * bond_len, pkc[1] + uk[1] * bond_len)
+                coords[sub_k] = psub
+                internal_ids.add(sub_k)
+                protected_tail_ids.add(sub_k)
+                bond_styles[(kc, sub_k)] = {"display": "", "b": kc, "e": sub_k}
+                if len(ir.neighbor_ids(sub_k)) >= 2:
+                    exocyclic_sites.append(
+                        ExocyclicSite(
+                            core_atom_id=kc,
+                            sub_atom_id=sub_k,
+                            core_xy=pkc,
+                            sub_xy=psub,
+                            dir_vec=uk,
+                            length_bl=1.0,
+                            is_up=None,
+                            display="",
+                        )
+                    )
+
+        # 2. C5-C6 vertical wedge/hash stem + C6-O6 up-right arm (clean for both -CH2OH and 1->6 disaccharides!)
+        c6_id = amap.get("C6")
+        if c6_id and c6_id not in acetal_atoms_placed and c6_id in ir.neighbor_ids(c5):
+            pc5 = coords[c5]
+            u_c6 = (0.0, +1.0 if is_xflip else -1.0)
+            pc6 = (pc5[0] + u_c6[0] * bond_len, pc5[1] + u_c6[1] * bond_len)
+            coords[c6_id] = pc6
+            internal_ids.add(c6_id)
+            protected_tail_ids.add(c6_id)
+            dc6 = _stereo_disp(c5, c6_id)
+            bond_styles[(c5, c6_id)] = {"display": dc6, "b": c5, "e": c6_id}
+            acetal_atoms_placed.add(c6_id)
+
+            c6_nbs = [n for n in ir.neighbor_ids(c6_id) if n != c5]
+            if len(c6_nbs) == 1:
+                o6 = c6_nbs[0]
+                ang_o6 = -150.0 if is_yflip else -30.0
+                if is_xflip:
+                    ang_o6 = -ang_o6
+                u_o6 = _unit_vec(ang_o6)
+                po6 = (pc6[0] + u_o6[0] * bond_len, pc6[1] + u_o6[1] * bond_len)
+                coords[o6] = po6
+                protected_tail_ids.add(o6)
+                bond_styles[(c6_id, o6)] = {"display": "", "b": c6_id, "e": o6}
+                exocyclic_sites.append(
+                    ExocyclicSite(
+                        core_atom_id=c6_id,
+                        sub_atom_id=o6,
+                        core_xy=pc6,
+                        sub_xy=po6,
+                        dir_vec=u_o6,
+                        length_bl=1.0,
+                        is_up=None,
+                        display="",
+                    )
+                )
+            else:
+                exocyclic_sites.append(
+                    ExocyclicSite(
+                        core_atom_id=c5,
+                        sub_atom_id=c6_id,
+                        core_xy=pc5,
+                        sub_xy=pc6,
+                        dir_vec=u_c6,
+                        length_bl=1.0,
+                        is_up=exo_up_map.get(c6_id),
+                        display=dc6,
+                    )
+                )
+
+        # 3. Any remaining non-acetal exocyclic substituents on C1..C5 radially outward with exact stereo
+        for role in ("C1", "C2", "C3", "C4", "C5"):
+            cid = amap[role]
+            cxy = coords[cid]
+            rem = [n for n in ir.neighbor_ids(cid) if n not in ring_ids and n not in acetal_atoms_placed]
+            if not rem:
+                continue
+            rad_ang = math.degrees(math.atan2(cxy[1], cxy[0]))
+            for idx_r, sub_id in enumerate(rem):
+                ang_s = rad_ang if len(rem) == 1 else (rad_ang - 28.0 + 56.0 * idx_r)
+                us = _unit_vec(ang_s)
+                sxy = (cxy[0] + us[0] * bond_len, cxy[1] + us[1] * bond_len)
+                coords[sub_id] = sxy
+                ds = _stereo_disp(cid, sub_id)
+                bond_styles[(cid, sub_id)] = {"display": ds, "b": cid, "e": sub_id}
+                exocyclic_sites.append(
+                    ExocyclicSite(
+                        core_atom_id=cid,
+                        sub_atom_id=sub_id,
+                        core_xy=cxy,
+                        sub_xy=sxy,
+                        dir_vec=us,
+                        length_bl=1.0,
+                        is_up=exo_up_map.get(sub_id),
+                        display=ds,
+                    )
+                )
+
+        rot_deg = float(options.get("rotate_deg", 0.0) or 0.0)
+        if abs(rot_deg) > 1e-6:
+            rad = math.radians(rot_deg)
+            cr, sr = math.cos(rad), math.sin(rad)
+            def _rot(pt: Tuple[float, float]) -> Tuple[float, float]:
+                return (pt[0] * cr - pt[1] * sr, pt[0] * sr + pt[1] * cr)
+            coords = {k: _rot(v) for k, v in coords.items()}
+            exocyclic_sites = [
+                ExocyclicSite(
+                    core_atom_id=s.core_atom_id,
+                    sub_atom_id=s.sub_atom_id,
+                    core_xy=_rot(s.core_xy),
+                    sub_xy=_rot(s.sub_xy),
+                    dir_vec=_rot(s.dir_vec),
+                    length_bl=s.length_bl,
+                    is_up=s.is_up,
+                    display=s.display,
+                )
+                for s in exocyclic_sites
+            ]
+
+        return LockedSubgraph(
+            match=match,
+            coords=coords,
+            bond_styles=bond_styles,
+            exocyclic_sites=exocyclic_sites,
+            extra_crossing_pairs=[],
+            z_overrides={},
+            internal_atom_ids=internal_ids,
+            extra_display_h={},
+            meta={
+                "conformer": "flat_hexagon",
+                "view": view,
+                "protected_tail_ids": protected_tail_ids,
+            },
         )
 
     def lift_3d(

@@ -96,6 +96,15 @@ _NAMED_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "clear_c1": False,
         "strip_if_unprotected": False,
     },
+    "diacetonide_gal_flat": {
+        "smiles": "CC1(C)O[C@H]2O[C@H](CO)[C@@H]3OC(C)(C)O[C@@H]3[C@H]2O1",
+        "conformer": "flat_hexagon",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "diacetonide_gal": {"alias": "diacetonide_gal_flat"},
+    "diacetone_gal": {"alias": "diacetonide_gal_flat"},
+    "gal_diacetonide_flat": {"alias": "diacetonide_gal_flat"},
 }
 
 _CARDINAL_ANGLES: Dict[str, float] = {
@@ -404,6 +413,7 @@ class Mol:
         transform: Optional[str] = None,
         style_pack: str = "thesis_minimal",
         explicit_heteroatom_me: bool = False,
+        anhydride_shorthand: Optional[Union[str, bool]] = None,
         **kwargs: Any,
     ) -> "Mol":
         """Stamp any molecule from a SMILES string or built-in template into a live editable Mol."""
@@ -451,12 +461,23 @@ class Mol:
                     else:
                         dummies[idx].label = lbl
 
+        raw_anh_sh = anhydride_shorthand
+        if raw_anh_sh is None and "symmetric_anhydride_shorthand" in kwargs:
+            raw_anh_sh = kwargs.get("symmetric_anhydride_shorthand")
+        anh_mode = ""
+        if isinstance(raw_anh_sh, bool):
+            anh_mode = "bracket2" if raw_anh_sh else ""
+        elif raw_anh_sh is not None:
+            anh_mode = str(raw_anh_sh).strip().lower()
+        want_anh_collapse = anh_mode in ("bracket2", "round", "parentheses", "square", "square_bracket2", "true", "yes", "1")
+        want_square_anh = anh_mode in ("square", "square_bracket2")
+
         intent_dict: Dict[str, Any] = {
             "style_pack": style_pack,
             "scene": {"kind": "single"},
-            # A live editable Mol is a single chemical <fragment>; never truncate half of symmetric anhydrides
-            # (like MNBA / Bz2O / Boc2O) into page-level curved parentheses unless caller explicitly requests it.
-            "abbreviate": {"collapse_symmetric_anhydrides": False},
+            # Default: keep symmetric anhydrides (like MNBA / Bz2O / Boc2O) fully expanded as one fragment;
+            # opt in to compact (ArCO)2O bracket shorthand via anhydride_shorthand="bracket2" | "square".
+            "abbreviate": {"collapse_symmetric_anhydrides": bool(want_anh_collapse)},
         }
         if not scaffolds:
             intent_dict["scaffolds"] = False
@@ -517,6 +538,52 @@ class Mol:
             style_pack=style_pack,
             role_ids=exact_role_ids or None,
         )
+        # Preserve page-level curved/square brackets and repeat subscript "2" emitted by
+        # symmetric anhydride shorthand (anhydride_shorthand="bracket2" | "square").
+        if want_anh_collapse and page is not None:
+            for g_el in page.findall("graphic"):
+                if g_el.attrib.get("GraphicType") != "Bracket":
+                    continue
+                bb_parts = [float(v) for v in (g_el.attrib.get("BoundingBox") or "").split()]
+                if len(bb_parts) != 4:
+                    continue
+                c_idx_g = int(g_el.attrib.get("color", "3") or "3")
+                btype = "Square" if want_square_anh else str(g_el.attrib.get("BracketType", "Round"))
+                mol._decorations.append(
+                    {
+                        "kind": "bracket",
+                        "x1": bb_parts[0],
+                        "y1": bb_parts[1],
+                        "x2": bb_parts[2],
+                        "y2": bb_parts[3],
+                        "bracket_type": btype,
+                        "lip_size": float(g_el.attrib.get("LipSize", "60") or "60"),
+                        "line_width": float(g_el.attrib.get("LineWidth", "1.30") or "1.30"),
+                        "color": ct.get(c_idx_g, "#000000"),
+                    }
+                )
+            for t_el in page.findall("t"):
+                tx_p, ty_p = _parse_xy(t_el.attrib.get("p"))
+                s_els = t_el.findall("s")
+                txt_c = "".join(s.text or "" for s in s_els)
+                if not txt_c.strip():
+                    continue
+                sz_c = float(s_els[0].attrib.get("size", str(round(0.78 * lsz, 1)))) if s_els else round(0.78 * lsz, 1)
+                c_idx_t = int(s_els[0].attrib.get("color", "3") or "3") if s_els else 3
+                just_c = str(t_el.attrib.get("Justification", t_el.attrib.get("CaptionJustification", "Left")) or "Left")
+                mol._decorations.append(
+                    {
+                        "kind": "text_symbol",
+                        "subtype": "repeat_count",
+                        "x": tx_p,
+                        "y": ty_p,
+                        "text": txt_c,
+                        "just": just_c,
+                        "size": sz_c,
+                        "bold": False,
+                        "color": ct.get(c_idx_t, "#000000"),
+                    }
+                )
         mol._stamp_recipe = {
             "smiles_or_template": smiles_or_template,
             "smiles": smiles,
@@ -530,6 +597,7 @@ class Mol:
             "transform": transform,
             "style_pack": style_pack,
             "explicit_heteroatom_me": explicit_heteroatom_me,
+            "anhydride_shorthand": anhydride_shorthand,
             "kwargs": copy.deepcopy(kwargs),
         }
 
@@ -1950,8 +2018,14 @@ class Mol:
             if nd.get("inner_fragment") is not None:
                 _shift_xml_subtree(nd["inner_fragment"], dx, dy)
         for dec in self._decorations:
-            dec["x"] += dx
-            dec["y"] += dy
+            if dec.get("kind") == "bracket":
+                dec["x1"] += dx
+                dec["y1"] += dy
+                dec["x2"] += dx
+                dec["y2"] += dy
+            else:
+                dec["x"] += dx
+                dec["y"] += dy
         return self
 
     def _try_3d_restamp_flip(self, axis: str) -> bool:
@@ -1983,6 +2057,7 @@ class Mol:
                 transform=next_tr,
                 style_pack=rec["style_pack"],
                 explicit_heteroatom_me=rec["explicit_heteroatom_me"],
+                anhydride_shorthand=rec.get("anhydride_shorthand"),
                 **(rec.get("kwargs") or {}),
             )
             fresh._replaying = True
@@ -2031,7 +2106,16 @@ class Mol:
             elif dp == "Right":
                 bd["double_position"] = "Left"
         for dec in self._decorations:
-            dec["x"] = 2.0 * cx - dec["x"]
+            if dec.get("kind") == "bracket":
+                nx1, nx2 = 2.0 * cx - dec["x1"], 2.0 * cx - dec["x2"]
+                # Swap p1 <-> p2 so inward-facing curved/square bracket flips cleanly across vertical axis
+                dec["x1"], dec["y1"], dec["x2"], dec["y2"] = nx2, dec["y2"], nx1, dec["y1"]
+            else:
+                dec["x"] = 2.0 * cx - dec["x"]
+                if dec.get("just") == "Left":
+                    dec["just"] = "Right"
+                elif dec.get("just") == "Right":
+                    dec["just"] = "Left"
         return self
 
     def flip_v(self, *, preserve_stereo: bool = True) -> "Mol":
@@ -2053,7 +2137,11 @@ class Mol:
             elif dp == "Right":
                 bd["double_position"] = "Left"
         for dec in self._decorations:
-            dec["y"] = 2.0 * cy - dec["y"]
+            if dec.get("kind") == "bracket":
+                ny1, ny2 = 2.0 * cy - dec["y1"], 2.0 * cy - dec["y2"]
+                dec["x1"], dec["y1"], dec["x2"], dec["y2"] = dec["x2"], ny2, dec["x1"], ny1
+            else:
+                dec["y"] = 2.0 * cy - dec["y"]
         return self
 
     def rotate(self, deg: float) -> "Mol":
@@ -2072,7 +2160,11 @@ class Mol:
             if nd.get("inner_fragment") is not None:
                 _transform_xml_subtree(nd["inner_fragment"], rot_pt)
         for dec in self._decorations:
-            dec["x"], dec["y"] = rot_pt(dec["x"], dec["y"])
+            if dec.get("kind") == "bracket":
+                dec["x1"], dec["y1"] = rot_pt(dec["x1"], dec["y1"])
+                dec["x2"], dec["y2"] = rot_pt(dec["x2"], dec["y2"])
+            else:
+                dec["x"], dec["y"] = rot_pt(dec["x"], dec["y"])
         return self
 
     # ------------------------------------------------------------------
@@ -2136,10 +2228,15 @@ class Mol:
                 r = float(dec.get("radius", 12.0))
                 xs.extend([dec["x"] - r, dec["x"] + r])
                 ys.extend([dec["y"] - r, dec["y"] + r])
+            elif dec["kind"] == "bracket":
+                lip_pad = 6.0
+                xs.extend([min(dec["x1"], dec["x2"]) - lip_pad, max(dec["x1"], dec["x2"]) + lip_pad])
+                ys.extend([min(dec["y1"], dec["y2"]) - 2.0, max(dec["y1"], dec["y2"]) + 2.0])
             else:
                 sz_d = float(dec.get("size", 12.0))
+                just_d = str(dec.get("just", "Center") or "Center")
                 sp_d = [RichSpan(dec["text"], bold=bool(dec.get("bold")), size=sz_d)]
-                bx0, by0, bx1, by1 = measure_rich_bbox(sp_d, dec["x"], dec["y"], just="Center", default_size=sz_d)
+                bx0, by0, bx1, by1 = measure_rich_bbox(sp_d, dec["x"], dec["y"], just=just_d, default_size=sz_d)
                 xs.extend([bx0, bx1])
                 ys.extend([by0, by1])
 
@@ -2243,6 +2340,7 @@ class Mol:
             # Folded superatom inner <fragment> (if preserved from stamp)
             if nd.get("inner_fragment") is not None and nt == "Fragment":
                 inn_c = copy.deepcopy(nd["inner_fragment"])
+                inn_c.tail = None
                 _shift_xml_subtree(inn_c, dx, dy)
                 inner_id_map: Dict[str, str] = {}
                 for sub_el in inn_c.iter():
@@ -2305,21 +2403,42 @@ class Mol:
                 b_attr["CrossingBonds"] = " ".join(cbs)
             ET.SubElement(frag, "b", b_attr)
 
-        # 3. Foreground decorations (•, ••, ⊕, ⊖)
+        # 3. Foreground decorations (•, ••, ⊕, ⊖, symmetric-anhydride brackets & repeat counts)
         for dec in self._decorations:
-            if dec["kind"] == "text_symbol":
+            if dec["kind"] == "bracket":
+                cidx = color_table.register(dec.get("color", "#000000"))
+                fg_elems.append(
+                    ET.Element(
+                        "graphic",
+                        {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Bracket",
+                            "BracketType": str(dec.get("bracket_type", "Round")),
+                            "LipSize": f"{float(dec.get('lip_size', 60.0)):.0f}",
+                            "BoundingBox": (
+                                f"{dec['x1'] + dx:.2f} {dec['y1'] + dy:.2f} "
+                                f"{dec['x2'] + dx:.2f} {dec['y2'] + dy:.2f}"
+                            ),
+                            "color": str(cidx),
+                            "LineWidth": f"{float(dec.get('line_width', 1.30)):.2f}",
+                        },
+                    )
+                )
+            elif dec["kind"] == "text_symbol":
                 tx = dec["x"] + dx
                 ty = dec["y"] + dy
                 sz_d = float(dec.get("size", 12.0))
+                just_d = str(dec.get("just", "Center") or "Center")
                 t_el = ET.Element(
                     "t",
                     {
                         "id": alloc_id(),
                         "Z": alloc_z(),
                         "p": f"{tx:.2f} {ty:.2f}",
-                        "Justification": "Center",
-                        "CaptionJustification": "Center",
-                        "LabelJustification": "Center",
+                        "Justification": just_d,
+                        "CaptionJustification": just_d,
+                        "LabelJustification": just_d,
                     },
                 )
                 sp = RichSpan(

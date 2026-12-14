@@ -1,31 +1,67 @@
-# ChemSmith — Agent-Native Conversational Chemistry Drawing Engine
+# ChemSmith — Conversational Chemistry Drawing Assistant
 
-**Repository & One-Click Install**: [https://github.com/WeiQiLuo-HIAS/chemsmith](https://github.com/WeiQiLuo-HIAS/chemsmith)
+[简体中文](README.md) · [1-Minute Install](#1-one-minute-install--how-to-start) · [Beginner Guide ZH](docs/BEGINNER_GUIDE_ZH.md) · [FAQ](#4-faq) · [Changelog](CHANGELOG.md)
 
-[中文零基础主说明 (README.md)](README.md) · [AI Auto-Setup (AI_SETUP.md)](AI_SETUP.md) · [Beginner Guide ZH (docs/BEGINNER_GUIDE_ZH.md)](docs/BEGINNER_GUIDE_ZH.md) · [Custom Packs Guide (docs/CUSTOM_PACKS.md)](docs/CUSTOM_PACKS.md) · [v0.5 Architecture (docs/ARCHITECTURE_V05.md)](docs/ARCHITECTURE_V05.md) · [v0.5.1 Human-in-the-Loop Design (docs/DESIGN_V051_HUMAN_IN_THE_LOOP.md)](docs/DESIGN_V051_HUMAN_IN_THE_LOOP.md) · [Agent Skill (SKILL.md)](SKILL.md) · [Changelog (CHANGELOG.md)](CHANGELOG.md)
+ChemSmith is a free, MIT-licensed chemistry drawing and stoichiometry assistant that runs locally on your own computer. Installed inside desktop [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (or Cursor, Claude Code, Windsurf, Codex, or Antigravity), it lets you describe molecules, reaction conditions, or drop in a sketch in plain language to produce crisp `.png` / `.svg` figures and editable ChemDraw `.cdxml` / `.cdx` files, alongside local molecular weight, reagent stoichiometry, and 4-decimal HRMS calculations.
 
-> [!IMPORTANT]
-> **Desktop AI Plugin (Not a Mobile/Web Chat App):** ChemSmith runs **100% locally** on your computer inside desktop AI workbenches (**DeepSeek Harness / DSH**, **Claude Code**, **Cursor**, **Windsurf**, **Codex**, or **Antigravity**). Mobile chat apps and browser web chats cannot install plugins or write editable `.cdxml`/`.cdx` files to disk. Paste [https://github.com/WeiQiLuo-HIAS/chemsmith](https://github.com/WeiQiLuo-HIAS/chemsmith) into your desktop AI client to let your AI install and walk you through your first figure.
+> First time on GitHub? Copy the sentence below into your desktop DeepSeek Harness (DSH) or desktop AI client—it will install ChemSmith and walk you through your first figure in about a minute.
 
-> 💡 **For Desktop AI Assistants (DSH / Cursor / Claude Code / Codex / Antigravity):** See [`AI_SETUP.md`](AI_SETUP.md) for setup, [`SKILL.md`](SKILL.md) for figure generation guidelines, and [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md) for zero-code custom packs.
+```text
+Please install ChemSmith (https://github.com/WeiQiLuo-HIAS/chemsmith) following AI_SETUP.md, run the self-tests, and then walk me through drawing my first chemistry figure in plain language.
+```
 
-**ChemSmith** is a free, MIT-licensed, clean-room **Agent-Native ChemDraw** engine that runs **100% locally** on your machine (zero external drawing servers, no ChemDraw installation required for `.png`/`.svg`/`.cdx` export, and full native `.cdxml`/`.cdx` interoperability when opening in ChemDraw):
-- **Agent-Native ChemDraw Workbench (v0.5.0)**: live editable molecule stamps and canvas pages supporting ChemDraw's orthogonal workflows with zero raw XML — stamp templates or SMILES, clone and mutate single sites, apply Markush abbreviations, perform true 3D horizontal/vertical flips (`flip_h`/`flip_v`) preserving absolute stereochemistry, auto-measure reaction arrows (`step`), draw parallel dual-pathway (`parallel_2`), dashed, equilibrium, retrosynthetic, and crossed (`no_go`) arrows, brackets, hairlines, alignment/distribution, and `16:9` slide layouts, exporting DTD-valid `.cdxml`, pure-Python binary `.cdx`, `.svg`, and `.png`.
-- **Reversible Project Documents & Rationale-Annotated Local Preference Learning (v0.5.1)**: save any figure as a lossless editable `.csmith.json` project file, reload and tweak objects semantically, record **why** each tweak was made (`legibility`, `visual_hierarchy`, `chemical_convention`, `chemistry_fix`, `layout_balance`, `group_house_style` + scope), and automatically distill recurring lab habits into `~/.chemsmith/packs/learned/preferences.json` — so even fresh cold-start sessions on lightweight models immediately match your group's house style while keeping all feedback 100% local and private.
-- **Field-Tested Chemistry & Typography Polish (v0.5.2)**: renders complete symmetric anhydrides (e.g. MNBA) with automatic 180° dihedral clearance for crowded ortho superatoms (`NO2`), converts Unicode subscripts/superscripts (`Cp₂TiMe₂`, `49%ᵃ`) into native ChemDraw script faces, supports in-place concrete `-OH` capping (`protect="TES"|"TBS"|"Bn"`) on disaccharides and lactones, adds `"blocked"`/`"no_reaction"` crossed-arrow aliases, disambiguates β-C-glycoside `C1`/`C5` branches into proper `⁴C₁` chairs, and renders all four `[3.3.0]` bicyclic furanosyl oxocarbenium diastereomers collision-free.
-- **Fixed-Width Invisible White Locking Frame & Canvas Presets (v0.5.0)**: lock an exact canvas width (`thesis_a4` at `1300 pt`, `slide_16_9` at `1056×594 pt`, or custom width) with an unfilled pure-white bounding rectangle so narrow single molecules and wide multi-step reactions keep **identical printed bond-length scale (`< 1%` variance)** in Word/PowerPoint, never jump in size after double-clicking inside ChemDraw, preserve exact width across binary `.cdx` round-trips, and report overflow warnings when content exceeds the locked frame.
-- **Correctness-by-Construction Single-Molecule Stereochemistry (`37` Ring Templates & `74` Abbreviations)**:
-  - True 3D `y_flip` (`rotate_180_h`) on pyranose chairs with front-bottom bold `O5–C5` preserving absolute stereochemistry;
-  - Plain-solid 3D **norbornane** (`exo`/`endo`-norborneol, zero spurious cage wedges) and **bicyclo[2.2.2]octane** (`DABCO`) scaffolds alongside 3D adamantane cages, IUPAC A-B-C-D steroids, stretched `⁴C₁`/`¹C₄` chairs, all 6 literature oxocarbenium conformer families, `⁴H₅`/`⁵H₄` glycals & Ferrier half-chairs, and Haworth/`E₃`/`³E`/`[3.3.0]` furanoses;
-  - Plain-solid equatorial `C7–Ph` on `4,6-O-benzylidene` acetals with full 3D stereo lifting, cyclic α-oxy `[C+]–O` ↔ `C=[O+]` resonance canonicalization, forward-only reaction-chain pose inheritance (`0°` core drift across `donor → oxocarbenium → product`), compact `AuPPh3`/`Ph3PAu` superatom folding, compact horizontal axial `O–CH2–CF3` and downward-right `C1–CH2–C(=O)–Ph` sidechains, strictly vertical `C1` & `C4` axial shafts, optional explicit heteroatom methyls (`-Me`), single-electron `fishhook` arrow standoff, and `74` built-in auto-reversing abbreviations (with carbon-ketone guards).
-- **Publication-Grade Layouts, External `.cdx`/`.cdxml` Normalizer & Deterministic Stoichiometry + 4-Decimal HRMS**:
-  - `thesis_minimal` (zero-clutter pure-chemistry mode), `thesis_clean` (tight Word-width manuscript mode), `presentation`, `standard_acs`, `rsc`, `angew`, and `ppt_16_9` presets, plus zero-code user packs in `~/.chemsmith/packs/` ([`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md));
-  - Multi-step routes with convergent T-branches, column-aligned multi-row literature reviews, row-collinear 2×2 grids, near-circular catalytic cycles with tangential branch arrows, centered 3-line optimization tables, native shaded substituent spheres & unified legend frames, and one-step external `.cdx`/`.cdxml` normalization;
-  - Pure-local RDKit stoichiometry (`chem_stoich`) computing molecular formulas, MW, exact monoisotopic mass, **4-decimal HRMS adducts (`[M+H]+`, `[M+Na]+`, `[M+NH4]+`, `[M-H]-`, `[M+Cl]-`)**, reagent masses/volumes, and isolated yields, plus dual-channel lab-notebook archiving.
+You can also open **Settings → Plugin Marketplace** inside desktop DSH, search `chemsmith`, and click **Install**. Mobile chat apps and browser web chats cannot run local plugins or write `.cdxml`/`.cdx` files to disk.
 
 ---
 
-## Gallery (All Rendered Directly by ChemSmith)
+## No Long Manual Needed — Just Ask the AI in Plain Words
+
+You do not need Python, coding skills, or even a local ChemDraw installation to export high-DPI `.png` and `.svg` figures for slides and papers. After installing, if you ever wonder how to input a structure, adjust font sizes or colors, lock consistent bond lengths across a thesis, or save a copy to your Desktop, simply ask the AI in ordinary words.
+
+All molecular coordinates, layout, stoichiometry, and file exports run locally on your machine—unpublished research never leaves your computer for any external drawing server.
+
+---
+
+## 1. One-Minute Install & How to Start
+
+1. Open a desktop AI client on Windows, macOS, or Linux: DeepSeek Harness (DSH) Desktop, Cursor, Claude Code, Windsurf, Codex, or Antigravity.
+2. Paste the one-sentence install prompt above (or click **Install** in the DSH Plugin Marketplace). First-time setup installs local chemistry libraries in 1–5 minutes; click allow if prompted to run the local setup script.
+3. Once setup reports self-tests passed, completely close and reopen your desktop AI app so the tools load.
+4. Provide molecules whichever way is easiest—no need to type SMILES by hand:
+   - In ChemDraw, select your structure, choose `Edit -> Copy As -> SMILES`, and paste it into chat (most accurate).
+   - Drag in a literature screenshot, an old group-meeting slide image, or a photo of a handwritten lab notebook sketch and ask the AI to redraw it cleanly.
+   - Attach an existing `.cdx` or `.cdxml` file to unify fonts, bond lengths, and borders in one step, or build on top of it.
+   - Describe common structures and protecting groups in plain English (for example, "alpha-D-glucopyranose with 2-OBz and 4,6-benzylidene" or "1,4-Br migration through a five-membered cyclic transition state").
+
+If you only have a rough idea (such as "draw a catalytic cycle" or "make a condition screening table"), the AI will ask two or three short chemistry questions before generating the figure.
+
+---
+
+## 2. What It Helps You Draw and Calculate
+
+1. Reaction schemes, mechanisms, and catalytic cycles
+   Draws multi-step routes, convergent branches, parallel dual-pathway arrows, dashed transition states, single-electron fishhook arrows, crossed no-reaction arrows, retrosynthesis arrows, and near-circular catalytic cycles. Unchanged core rings keep a consistent orientation across steps.
+
+2. Native editable ChemDraw vector screening tables
+   Places a centered reaction scheme directly above a clean vector condition optimization table in the same ChemDraw file—academic three-line or light-gray shaded header styles, automatic two-column splitting with a vertical dashed center divider when there are more than 10 entries, bold/lightly highlighted optimal rows, and width-wrapped bottom footnotes. Every rule and text cell remains editable inside ChemDraw.
+
+3. Consistent bond-length scale across an entire paper or slide deck
+   Optional fixed-width invisible white locking frames keep narrow single-molecule graphics and wide multi-step reactions at the exact same printed bond length in Word and PowerPoint, and prevent ChemDraw resize jumps after double-click editing.
+
+4. Stereochemical scaffolds, carbohydrates, and 74 built-in abbreviations
+   Includes 37 standard ring templates and 74 built-in chemical group abbreviations covering pyranose chairs (with stereochemistry-preserving 3D horizontal flips), the classic flat regular hexagon projection for `1,2:3,4-di-O-isopropylidene-α-D-Galp` (CAS 4064-06-6) as monomers or disaccharide acceptors, six literature oxocarbenium conformer families, `[3.3.0]` bicyclic furanosyl oxocarbeniums, norbornane, bicyclo[2.2.2]octane, adamantane, steroids, oligosaccharides, and full or compact `(ArCO)₂O` bracket shorthand for bulky symmetric anhydrides. Left-facing groups reverse automatically (`BnO-`, `F₃C-`, `O₂N-`), and Unicode subscripts/superscripts and Greek letters map cleanly to native ChemDraw formatting. Labs can also add custom ligands, colors, or templates without coding via [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md).
+
+5. Learns your group's drawing habits locally
+   Any figure can be saved as a reversible project file. When you tweak font sizes, dim failed products to gray, or toggle explicit methyl labels and note why you made the change, ChemSmith stores those preferences locally on your computer and reuses them automatically in fresh sessions—even with lightweight models.
+
+6. Legacy ChemDraw cleanup, local stoichiometry, and 4-decimal HRMS
+   Drop in older `.cdx` / `.cdxml` files to strip stray slide boxes and normalize fonts and bond lengths. Supply substrates and equivalents to calculate molecular formulas, molecular weights, reagent masses/volumes, yields, and 4-decimal HRMS adducts (`[M+H]⁺`, `[M+Na]⁺`, `[M+NH₄]⁺`, `[M-H]⁻`, `[M+Cl]⁻`) locally.
+
+Not intended for: macromolecular protein crystal structures or electrostatic surfaces (use PyMOL / ChimeraX), irregular polynuclear metal clusters, or automated NMR/MS spectrum assignment.
+
+---
+
+## 3. Sample Gallery (Rendered Directly by ChemSmith)
 
 <table>
   <tr>
@@ -50,8 +86,8 @@
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="examples/05_three_line_scope_balls.png" alt="Three-line scope with SNFG balls" width="100%"/><br/>
-      <b>05 · 3-Line Scope with SNFG Monosaccharide Balls</b>
+      <img src="examples/05_three_line_scope_balls.png" alt="Three-line scope with monosaccharide spheres" width="100%"/><br/>
+      <b>05 · 3-Line Scope with Monosaccharide Spheres</b>
     </td>
     <td align="center" width="50%">
       <img src="examples/06_catalytic_cycle.png" alt="Catalytic cycle" width="100%"/><br/>
@@ -84,59 +120,40 @@
       <b>11 · Fe-Catalyzed 1,2-Cl Migration / Diazidation Cycle</b>
     </td>
     <td align="center" width="50%">
-      <sub>Built-in JACS / Angew. Chem. design playbooks (`mechanism`, `control_experiments`, `condition_screening`, `substrate_scope`, `lab_notebook`) plus zero-code custom packs (`docs/CUSTOM_PACKS.md`).</sub>
+      <sub>More practical examples and custom pack guides: <a href="docs/CUSTOM_PACKS.md">Custom Packs</a> · <a href="CHANGELOG.md">Changelog</a>.</sub>
     </td>
   </tr>
 </table>
 
----
-
-## Zero-Coding Beginner & Desktop AI Guide
-
-### Prerequisites & 100% Local Privacy
-
-| Requirement | What You Need | Beginner Notes |
-| :--- | :--- | :--- |
-| **1. Desktop OS** | Windows, macOS, or Linux computer | Mobile phones / tablets cannot run local plugins or save `.cdxml`/`.cdx` files. |
-| **2. Desktop AI Workbench** | **DeepSeek Harness (DSH) Desktop** (recommended)<br/>or Claude Code / Cursor / Windsurf / Codex / Antigravity | Browser web chats and mobile chat apps do **not** support local MCP plugins or file output. |
-| **3. Python or ChemDraw?** | **Zero coding & zero ChemDraw required** | No Python skills needed; exports crisp `.png`, `.svg`, `.cdxml`, and binary `.cdx` directly without ChemDraw. If you have ChemDraw, double-click `.cdxml` or `.cdx` anytime for manual tweaks. |
-
-> **Free & 100% Local Privacy**: ChemSmith is MIT-licensed and free. All molecular coordinate generation, layout, stoichiometry, and `.cdxml` / `.cdx` / `.svg` / `.png` rendering run **100% locally on your computer**—unpublished molecules and routes never touch any external drawing server.
-
-### One-Sentence Desktop AI Install
-
-Open your desktop AI client (such as **DSH Desktop**) and paste:
-
-```text
-Please install ChemSmith (https://github.com/WeiQiLuo-HIAS/chemsmith) following AI_SETUP.md: run install.ps1 (or install.sh on macOS/Linux) in the repo root, reuse DSH's bundled Python if available, run the self-tests, and then help me draw my first figure.
-```
-
-- **What to expect**: Confirm any prompt asking permission to run the local setup script. The installer probes mirror latency, bypasses VPN system proxies on domestic mirrors automatically, and installs all dependencies in 1–5 minutes.
-- **Important**: Once self-tests pass, **completely close and reopen your desktop AI app** so the MCP tools load cleanly.
-
-### 4 Effortless Ways to Provide Molecules
-
-1. **ChemDraw `Copy As -> SMILES` (Most Accurate)**: Select your structure in ChemDraw -> `Edit -> Copy As -> SMILES` -> paste into chat.
-2. **Literature Screenshot or Whiteboard Photo (Fastest)**: Drag in a paper figure, old slide image, or hand-drawn sketch and ask AI to redraw it cleanly in `ACS` / `RSC` / `Angew` / thesis style.
-3. **Existing `.cdx` / `.cdxml` Reference**: Attach a legacy ChemDraw file to normalize fonts/bond lengths/frames in one step or extend existing structures.
-4. **Plain Text / IUPAC + Standard Abbreviations**: Describe scaffolds and protecting groups directly (e.g., `4,6-O-benzylidene-alpha-D-Glcp-OMe`, `exo-norborneol`, or `1,4-Br migration via 5-membered [C...Br...C] transition state`).
-
-> [!CAUTION]
-> **Always Verify Stereochemistry Before Presenting or Submitting:**
-> Always open the generated `.cdxml`/`.cdx` in ChemDraw or zoom in on the `.png` to verify stereocenters, arrow directions, stoichiometry, HRMS values, and conditions yourself before using figures in slides or manuscripts.
+> Scientific accuracy reminder: always open the generated `.cdxml`/`.cdx` in ChemDraw or inspect the `.png` closely to verify stereocenters, arrows, stoichiometry, and HRMS values yourself before presenting or submitting.
 
 ---
+
+## 4. FAQ
+
+- **The AI said installation finished, but it only drew ASCII text instead of a real figure.**  
+  Completely close and reopen your desktop AI app once after installation. If it still does not load, ask the AI to run ChemSmith's self-test and repair the plugin configuration.
+
+- **Can I use ChemSmith without buying or installing ChemDraw?**  
+  Yes. ChemSmith generates high-DPI `.png`, `.svg`, `.cdxml`, and binary `.cdx` files locally with zero ChemDraw dependency. Whenever you or a collaborator want to tweak a bond or label manually in ChemDraw, double-click the `.cdxml` or `.cdx` file.
+
+- **Does it work standalone, or can it connect with other open-source tools?**  
+  ChemSmith works completely standalone inside any desktop AI client. If you also use [dsh-exoskeleton](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton) on desktop, the installer automatically links its preview workbench; if you use [ShellMind](https://github.com/WeiQiLuo-HIAS/ShellMind) on Android to snap benchtop notebook sketches, you can send those photos back to your computer to convert into clean reaction figures and stoichiometry tables.
+
+---
+
+## 5. Guides & Developer Reference
+
+- Setup & agent guides: [`AI_SETUP.md`](AI_SETUP.md) · [`SKILL.md`](SKILL.md) · [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md)
+
+*The section below is for developers, CLI users, and contributors.*
 
 <details>
-<summary><b>Developer &amp; CLI Quickstart (pip / DSH Plugin / 7 MCP Tools / Workbench API / Architecture)</b></summary>
+<summary>Developer Install, CLI, 7 MCP Tools, Python API, Architecture &amp; License (click to expand)</summary>
 
-### 1. One-Click Install via DSH Plugin Marketplace (Recommended)
+### 1. Manual Install (Python 3.10+)
 
-In **DeepSeek Harness (DSH) → Settings → Plugin Marketplace**, search **`chemsmith`** and click **Install**. Confirm the one-time setup script ([`install.ps1`](install.ps1) on Windows, [`install.sh`](install.sh) on macOS/Linux), which creates an isolated venv at `~/.dsh/chemsmith/venv`, installs `chemsmith[all]` (`mcp>=1.0.0,<2.0.0`), deploys [`SKILL.md`](SKILL.md) and [`AI_SETUP.md`](AI_SETUP.md) to `~/.dsh/skills/chemsmith/`, registers the MCP server in `cordis.patch.yml`, and runs `packs` + `mcp --selftest` (all 7 tools + live stdio JSON-RPC handshake). Restart DSH once after installation. Uninstall cleanly via `~/.dsh/chemsmith/uninstall.ps1` or `uninstall.sh`.
-
-### 2. Manual / Developer Install
-
-Requires **Python 3.10+**. Installing `.[all]` pulls in `rdkit`, `PyYAML`, `Pillow`, and `mcp>=1.0.0,<2.0.0`.
+Installing `.[all]` installs `rdkit`, `PyYAML`, `Pillow`, and `mcp>=1.0.0,<2.0.0`.
 
 ```bash
 git clone https://github.com/WeiQiLuo-HIAS/chemsmith.git
@@ -144,7 +161,7 @@ cd chemsmith
 pip install -e ".[all]"
 ```
 
-Verify installation:
+Verify locally:
 
 ```bash
 python -X utf8 -m chemsmith packs
@@ -152,16 +169,16 @@ python -X utf8 -m chemsmith mcp --selftest
 python -X utf8 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### 3. DeepSeek Harness (DSH) Plugin Bundle or Generic MCP
+### 2. DSH Plugin Bundle & Generic MCP Client Config
 
-- **DSH Plugin Bundle** ([`dsh-bundle/README.md`](dsh-bundle/README.md)):
+- DSH plugin bundle ([`dsh-bundle/README.md`](dsh-bundle/README.md)):
   ```bash
   dsh plugin add "github:WeiQiLuo-HIAS/chemsmith#path:dsh-bundle"
   # or from a local clone:
   dsh plugin add "./dsh-bundle"
   ```
-  If installed in an isolated venv, set `CHEMSMITH_MCP_COMMAND` to the venv Python executable and `CHEMSMITH_MCP_ARGS="-X utf8 -m chemsmith mcp"` before starting DSH.
-- **Generic MCP Client (`claude`, `cursor`, `codex`, `antigravity`)**:
+  If installed in an isolated venv, set `CHEMSMITH_MCP_COMMAND` and `CHEMSMITH_MCP_ARGS="-X utf8 -m chemsmith mcp"` before launching DSH.
+- Generic MCP client (`claude`, `cursor`, `codex`, `antigravity`):
   ```json
   {
     "mcpServers": {
@@ -176,14 +193,16 @@ python -X utf8 -m unittest discover -s tests -p "test_*.py" -v
   }
   ```
 
-### 4. CLI & Python API
+### 3. CLI & Python API
 
-`chemsmith render` writes `.cdxml`, `.svg`, and `.png` by default (pass `--no-svg` / `--no-png` to suppress either).
+`chemsmith render` writes `.cdxml`, `.svg`, and `.png` by default.
 
 ```bash
 python -X utf8 -m chemsmith packs
 python -X utf8 -m chemsmith render examples/09_halogen_migration.yml -o out/09.cdxml
-python -X utf8 -m chemsmith workbench ops.json -o out/wb.cdxml --preset thesis_a4 --cdx --png
+python -X utf8 -m chemsmith workbench ops.json -o out/wb.cdxml --preset thesis_a4 --cdx --png --emit-doc
+python -X utf8 -m chemsmith feedback before.csmith.json after.csmith.json --category visual_hierarchy --scope local_lab_preference --note "..." --promote
+python -X utf8 -m chemsmith prefs brief --preset slide_16_9
 python -X utf8 -m chemsmith verify out/09.cdxml
 python -X utf8 -m chemsmith preview out/09.cdxml --png out/09_preview.png
 python -X utf8 -m chemsmith normalize legacy.cdx -o out/clean.cdxml --bond-length 25.2 --cdx --svg --png --json
@@ -194,51 +213,35 @@ python -X utf8 -m chemsmith mcp --selftest
 ```python
 from chemsmith import Canvas, Mol, normalize_external_cdxml, render_recipe, run_workbench_ops
 
-# Agent-Native ChemDraw Workbench with 1300 pt invisible white locking frame
 cv = Canvas(preset="thesis_a4")
-donor = Mol.stamp("pyranose_4c1").markush("(OBn)n", keep=("C1",)).attach("C1", "OTf", dir="ax")
-prod = donor.clone().clear_site("C1").attach("C1", "OMe", dir="eq")
-h1 = cv.place(donor, x=80, y=120)
-cv.step(h1, prod, above="MeOH, 2,6-lutidine, CH2Cl2, rt")
-res = cv.save("out/scheme.cdxml", emit_cdx=True, emit_png=True)
+h1 = cv.place(Mol.stamp("diacetonide_gal_flat"), x=120, y=100)
+h2 = cv.step(h1, Mol.stamp("pyranose_4c1").markush("(OBn)n").attach("C1", "OMe", dir="eq"), above="Ph₃PAuNTf₂ (5 mol%)", below="CH₂Cl₂, -20 °C")
+rxn = cv.group([h1, h2])
+cv.table(
+    headers=["Entry", "Catalyst", "Conditions", "Yield"],
+    rows=[["1", "Ph₃PAuNTf₂ (5 mol%)", "CH₂Cl₂, -20 °C", "92% (12:1)"]],
+    below=rxn,
+    style="shaded_header",
+    highlight_rows=[0],
+)
+res = cv.save("out/scheme.cdxml", emit_cdx=True, emit_png=True, emit_doc=True)
 assert res["ok"]
-
-# Declarative recipe with locked white frame
-r2 = render_recipe(recipe_dict, out_cdxml="out/recipe.cdxml", canvas_frame_width_pt=1300.0)
-assert r2["ok"]
 ```
 
-### 5. MCP Tools (7 Converged Tools — `"auto"`/`"custom"`-First Schemas)
+### 4. Seven Converged MCP Tools
 
-- `chem_draw`: Render recipes, SMILES, `sugar_spec`, `generic_haworth`, or flat shortcuts into `.cdxml`/`.cdx`/`.svg`/`.png` with `canvas_frame_width_pt` white-frame locking, `PoseSeed` reaction-chain pose inheritance (`inherit_pose`), `clone` + local `edits`, `rotate_180_h` true 3D flips, `explicit_heteroatom_me`, `style_overrides`, `scaffolds`, `alkyne_dir`, freeform `canvas`, and dual-gate verification.
-- `draw_workbench`: Execute live Agent-ChemDraw `Mol` + `Canvas` ops (`stamp`, `clone`, `markush`, `clear_site`, `attach`, `set_label`, `recolor`, `dim`, `show_terminal_me`, `decorate`, `flip_h`/`flip_v`, `rotate`, `place`, `step`, `bracket`, `arrow` incl. `parallel_2`/`dashed`/`no_go`/`eq`/`retro`, `curved_arrow`, `text`, `divider`, `align`, `distribute`, `group`) on `paper`, `thesis_a4`, or `slide_16_9` presets with locked white frames and `.cdxml`/`.cdx`/`.png`/`.svg` export.
-- `chem_verify`: Validate an existing `.cdxml` file against Gate 1 (3D identity + cyclic `[C+]–O` ↔ `C=[O+]` canonicalization + plain-solid 3D cage/benzylidene lifting) and Gate 2 (geometry/collision checks).
-- `chem_read`: Parse an existing `.cdxml` file into verified `ChemIR`, SMILES, formula, and InChIKey.
-- `chem_catalog`: List installed style presets (`standard_acs`, `rsc`, `angew`, `thesis_clean`, `thesis_minimal`, `presentation`, `ppt_16_9`, plus user packs), `37` ring templates, `16` scene kinds, `74` built-in abbreviations, `starters`, and `5` design `playbooks`.
-- `chem_stoich`: Pure-local RDKit stoichiometry & yield calculator computing formula, MW, `exact_mass`, 4-decimal `hrms` adducts (`[M+H]+`, `[M+Na]+`, `[M+NH4]+`, `[M-H]-`, `[M+Cl]-`), equivalents, `mol%`, mass/volume, theoretical/isolated yield %, and Markdown tables.
-- `normalize_cdxml`: Pure-Python binary `.cdx` ↔ `.cdxml` codec and one-step cleanup normalizer for legacy desktop ChemDraw files.
+- `chem_draw`: Render recipes, SMILES, `sugar_spec`, `generic_haworth`, or flat shortcuts into `.cdxml`/`.cdx`/`.svg`/`.png` with `canvas_frame_width_pt` white-frame locking, `PoseSeed` pose inheritance, `clone` + local `edits`, `rotate_180_h` true 3D flips, `explicit_heteroatom_me`, `style_overrides`, and dual-gate verification.
+- `draw_workbench`: Execute live `Mol` + `Canvas` ops (`stamp` incl. `protect`, `anhydride_shorthand="bracket2"|"square"`, `conformer="flat_hexagon"|"diacetonide_flat"`, `oxocarbenium_conformer="bicyclic_330"`, `clone`, `markush`, `clear_site`, `attach`, `set_label`, `recolor`, `dim`, `show_terminal_me`, `decorate`, `flip_h`/`flip_v`, `rotate`, `place`, `move`, `set_text`, `set_style`, `set_role`, `remove`, `step`, `bracket`, `arrow` incl. `parallel_2`/`dashed`/`no_go`/`blocked`/`eq`/`retro`, `curved_arrow`, `text`, `divider`, `table`, `align`, `distribute`, `group`) on `paper`/`thesis_a4`/`slide_16_9` presets with `.csmith.json` round-trip and local preference learning.
+- `chem_verify`: Gate 1 (3D identity + cyclic `[C+]–O` ↔ `C=[O+]` resonance canonicalization) and Gate 2 geometry checks.
+- `chem_read`: Parse `.cdxml` back into verified `ChemIR`, SMILES, formula, and InChIKey.
+- `chem_catalog`: List style presets (`standard_acs`, `rsc`, `angew`, `thesis_clean`, `thesis_minimal`, `presentation`, `ppt_16_9`, plus user packs), `37` ring templates, `16` scene kinds, `74` built-in abbreviations, `starters`, `playbooks`, and learned `preferences`.
+- `chem_stoich`: Local RDKit stoichiometry, yields, exact mass, and 4-decimal HRMS adducts (`[M+H]+`, `[M+Na]+`, `[M+NH4]+`, `[M-H]-`, `[M+Cl]-`).
+- `normalize_cdxml`: Pure-Python `.cdx` ↔ `.cdxml` codec and legacy ChemDraw file cleanup.
 
-### 6. Architecture & Custom Packs
+### 5. Architecture, Integrations & License
 
-See [`docs/ARCHITECTURE_V05.md`](docs/ARCHITECTURE_V05.md) and [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md) for the Layer 0–3 Agent-Native ChemDraw architecture (`label_truth.py`, `VisualFrame`, `PoseSeed`, `workbench/`, `bicyclic_and_metallocene.py`) and zero-code custom packs under `~/.chemsmith/packs/`.
+- Architecture docs: [`docs/ARCHITECTURE_V05.md`](docs/ARCHITECTURE_V05.md) · [`docs/DESIGN_V051_HUMAN_IN_THE_LOOP.md`](docs/DESIGN_V051_HUMAN_IN_THE_LOOP.md) · [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md)
+- Desktop workbench bridge: when `~/.dsh/workbench-v2` (`dsh-exoskeleton`) is present, `install.ps1` / `install.sh` mounts [`dsh-bundle/chemsmith-exoskeleton.mjs`](dsh-bundle/chemsmith-exoskeleton.mjs) automatically and `uninstall.ps1` / `uninstall.sh` removes it cleanly.
+- License & trademark: released under the MIT License ([LICENSE](LICENSE)). ChemDraw® is a registered trademark of Revvity Signals Software, Inc.; ChemSmith is an independent open-source project and is not affiliated with Revvity.
 
 </details>
-
----
-
-## Ecosystem Matrix
-
-Three decoupled open-source projects—each 100% useful standalone—combine seamlessly into a **benchtop photo -> desktop workbench -> verified chemistry archive** workflow:
-
-| Project | Role & Core Capabilities | Standalone / Integration Mode |
-| :--- | :--- | :--- |
-| **[`ChemSmith`](https://github.com/WeiQiLuo-HIAS/chemsmith)** | **Pure-local Agent-Native ChemDraw & RDKit stoichiometry/HRMS engine** (`.cdxml` / `.cdx` / `.svg` / `.png` + `draw_workbench` + `chem_stoich` + `lab_notebook` playbook) | Runs 100% standalone inside single-window **DSH**, Cursor, Claude Code, Codex, and Antigravity |
-| **[`dsh-exoskeleton`](https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton)** | **Desktop multi-agent workbench & shared `/preview` sandbox** (`workbench-v2`, [docs](https://weiqiluo-hias.github.io/dsh-exoskeleton/)) | When `~/.dsh/workbench-v2` exists, `install.ps1` / `install.sh` automatically mounts [`dsh-bundle/chemsmith-exoskeleton.mjs`](dsh-bundle/chemsmith-exoskeleton.mjs) to `workbench-v2/parts/chemsmith.mjs`, enabling **`worker.chem`**, **`wb_chem_verify`**, and **`wb_chem_notebook_archive`**; cleanly removed by `uninstall.ps1` / `uninstall.sh` |
-| **[`ShellMind`](https://github.com/WeiQiLuo-HIAS/ShellMind)** | **Root-free Android mobile companion** (snap bench/notebook notes, fetch literature share links, and queue tasks back to desktop) | Benchtop draft photos snapped in `ShellMind` flow via `dsh-exoskeleton` `/preview` into `worker.chem` (or drag photos directly into desktop chat) to produce `chem_stoich` tables + HRMS values and `thesis_clean` B&W reaction archives |
-
----
-
-## License & Disclaimer
-
-- Released under the **MIT License** ([LICENSE](LICENSE)).
-- ChemDraw® is a registered trademark of Revvity Signals Software, Inc. ChemSmith is an independent open-source project and is not affiliated with Revvity; it only reads and writes documented chemistry interchange formats.

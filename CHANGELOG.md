@@ -4,6 +4,21 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-15
+
+### Added
+- **Symmetric Anhydride Shorthand in Workbench (`workbench/mol.py`)**:
+  - Added `anhydride_shorthand="bracket2" | "square"` (alias `symmetric_anhydride_shorthand`) to `Mol.stamp(...)` and Workbench `stamp` ops, preserving native ChemDraw curved parentheses (`(ArCO)₂O`) or square brackets (`[ArCO]₂O`) + subscript `2` + bridging `O` as live molecule decorations that translate, flip, rotate, recolor, measure ink bounds, and round-trip byte-for-byte in `.csmith.json`, while keeping full expanded anhydrides as the default.
+- **Flat Regular Hexagon Twist-Boat Projection for `1,2:3,4`-Diacetal Pyranoses (`scaffolds/pyranose_chair.py`, `core/ir.py`, `workbench/mol.py`, `mcp_server.py`)**:
+  - Added `conformer="flat_hexagon"` (`flat` / `hexagon`) and selective `conformer="diacetonide_flat"` (`twist_boat_flat` / `diacetonide_gal_flat`) plus named Workbench template `Mol.stamp("diacetonide_gal_flat")` (`diacetonide_gal`) for `1,2:3,4-di-O-isopropylidene-α-D-Galp` (CAS 4064-06-6) and other bis-acetal pyranoses.
+  - Renders the literature-standard flat-top regular hexagon with plain solid ring bonds, exact regular-pentagon fused 1,2- and 3,4-dioxolanes, explicit stereochemical wedges/hashes on all five chiral centers (`Gate 1 = True`), full 3D `flip_h`/`flip_v` support, and selective multi-sugar disaccharide stitching (keeping normal pyranose donors in `⁴C₁` chairs while rendering the diacetonide galactose acceptor as a flat hexagon).
+- **Native ChemDraw Vector Screening Table Primitive (`workbench/canvas.py`, `workbench/ops.py`, `mcp_server.py`)**:
+  - Added `Canvas.table(...)` and Workbench/MCP `table` op generating pure editable ChemDraw vector reaction/condition screening tables (`three_line`, `shaded_header`, `plain`) directly beneath centered reaction schemes: automatic rich-text column sizing (native `<s face="32">` / `<s face="64">` subscripts/superscripts & Symbol Greek), smart chemistry column alignment, automatic side-by-side two-column splitting with a vertical dashed center divider when `len(rows) > split_after` (default `10`), bold/tinted optimal row highlighting, width-wrapped bottom footnotes, and byte-for-byte `.csmith.json` round-trip.
+
+### Fixed
+- **Byte-for-Byte `.csmith.json` Round-Trip on Folded Superatom Inner Fragments (`workbench/mol.py`)**:
+  - Normalized `inner_fragment.tail = None` during XML serialization so rehydrated `.csmith.json` canvases emit byte-for-byte identical `.cdxml` even when folded superatoms (`NO₂`, `CF₃`, `OBn`) carry pretty-printed source XML tails.
+
 ## [0.5.2] - 2026-12-14
 
 ### Fixed
