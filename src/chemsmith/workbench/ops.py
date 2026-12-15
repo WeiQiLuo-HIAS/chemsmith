@@ -458,6 +458,14 @@ def run_workbench_ops(
                 all_matches=bool(step.get("all_matches", False)),
             )
 
+        elif op == "set_bond":
+            m = get_mol(step.get("mol") or step.get("target_mol"))
+            m.set_bond(
+                step.get("site") or step.get("bond") or step.get("pair") or "C1",
+                str(step.get("style") or step.get("display") or "wavy"),
+                target=step.get("target"),
+            )
+
         elif op == "flip_chair":
             m = get_mol(step.get("mol") or step.get("target"))
             m.flip_chair(conformer=step.get("conformer"))

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from rdkit import Chem
 from rdkit.Chem import rdDepictor
@@ -13,10 +13,58 @@ from rdkit.Chem import rdDepictor
 from ..core.ir import AtomIR, BondIR, ChemIR, _element_z, _perm_parity
 from ..packs import PackBundle, load_packs
 
-# Acyl protecting groups that are ONLY valid abbreviations on heteroatoms (N, O, S),
-# NEVER on carbon atoms (prevents carbon ketones like -CH2-C(=O)Ph / acetophenone folding to "-Bz" / "-Ac").
-_HETEROATOM_ONLY_ACYL_ABBRS: Set[str] = {"Bz", "Ac"}
+# Acyl / sulfonyl protecting groups that are ONLY valid abbreviations on heteroatoms (N, O, S),
+# NEVER on carbon atoms (prevents carbon ketones folding to "-Bz"/"-Ac" and carbon methyl sulfones
+# like Julia reagent BT-SO2Me folding to "-Ms").
+_HETEROATOM_ONLY_ACYL_ABBRS: Set[str] = {"Bz", "Ac", "Ms"}
 _ACYL_ALLOWED_PARENT_Z: Set[int] = {7, 8, 16}  # N, O, S
+
+# Friendly aliases for abbreviate_exclude / abbreviate.expand so users can write chemical formulas
+# (e.g. "SO2Me", "OAc", "OTES") without memorizing internal registry labels ("Ms", "Ac", "TES").
+_ABBREVIATE_EXCLUDE_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "SO2ME": ("SO2Me", "Ms"),
+    "MS": ("Ms", "SO2Me", "OMs"),
+    "OMS": ("OMs", "Ms"),
+    "SO2PH": ("SO2Ph",),
+    "SO2TOL": ("Ts", "SO2Tol"),
+    "OTS": ("OTs", "Ts"),
+    "OTF": ("OTf", "Tf"),
+    "OAC": ("OAc", "Ac"),
+    "OBZ": ("OBz", "Bz"),
+    "OBN": ("OBn", "Bn"),
+    "OPMB": ("OPMB", "PMB"),
+    "OTES": ("OTES", "TES"),
+    "OTBS": ("OTBS", "TBS"),
+    "OTBDMS": ("OTBS", "TBS", "OTBDMS", "TBDMS"),
+    "OTBDPS": ("OTBDPS", "TBDPS"),
+    "OTIPS": ("OTIPS", "TIPS"),
+    "OTMS": ("OTMS", "TMS"),
+    "OME": ("OMe",),
+    "OET": ("OEt",),
+    "OPIV": ("OPiv", "Piv"),
+    "STOL": ("STol",),
+    "SPH": ("SPh",),
+    "SME": ("SMe",),
+    "NHAC": ("NHAc", "Ac"),
+    "NAC2": ("NAc2", "Ac"),
+}
+
+
+def expand_abbreviate_exclude(items: Optional[Sequence[str]]) -> Set[str]:
+    """Expand user-supplied abbreviate_exclude / expand entries into exact registry label names."""
+    out: Set[str] = set()
+    for raw in items or ():
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        out.add(s)
+        mapped = _ABBREVIATE_EXCLUDE_ALIASES.get(s.upper())
+        if mapped:
+            out.update(mapped)
+        # Also handle generic O-prefixed protecting groups like "OAll" -> "All"
+        if len(s) >= 3 and s[0] in ("O", "S") and s[1].isupper():
+            out.add(s[1:])
+    return out
 
 
 @dataclass
@@ -59,6 +107,9 @@ class AbbreviationRegistry:
 
         # Higher priority, then larger heavy-atom count first
         self.entries.sort(key=lambda e: (-e.priority, -e.heavy_count, e.label))
+        for entry in self.entries:
+            setattr(entry, "_canon_smi", Chem.MolToSmiles(entry.frag_mol, isomericSmiles=True))
+            setattr(entry, "_plain_smi", Chem.MolToSmiles(entry.frag_mol, isomericSmiles=False))
 
     def get(self, label: str) -> Optional[AbbreviationEntry]:
         return self.by_label.get(label)
@@ -92,6 +143,31 @@ class AbbreviationRegistry:
             if canon == target_smi or (not has_stereo and getattr(entry, "_plain_smi") == target_smi_plain):
                 return entry
         return None
+
+
+_ABBR_REGISTRY_CACHE: Dict[Tuple[Tuple[str, str, int, bool], ...], AbbreviationRegistry] = {}
+
+
+def default_abbreviation_registry(bundle: Optional[PackBundle] = None) -> AbbreviationRegistry:
+    """Return a cached AbbreviationRegistry keyed by the bundle's exact abbreviation definitions."""
+    if bundle is None:
+        bundle = load_packs()
+    sig = tuple(
+        (
+            str(it.get("label", "")),
+            str(it.get("smiles", "")),
+            int(it.get("priority", 50)),
+            bool(it.get("default_collapse", True)),
+        )
+        for it in (bundle.abbreviations or ())
+    )
+    cached = _ABBR_REGISTRY_CACHE.get(sig)
+    if cached is None:
+        cached = AbbreviationRegistry(bundle)
+        if len(_ABBR_REGISTRY_CACHE) > 32:
+            _ABBR_REGISTRY_CACHE.clear()
+        _ABBR_REGISTRY_CACHE[sig] = cached
+    return cached
 
 
 @dataclass
@@ -382,6 +458,7 @@ def compute_superatom_text_layout(
     attach_xy: Tuple[float, float],
     parent_xy: Tuple[float, float],
     label_size: float = 14.0,
+    force_side: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute exact ChemDraw <t> justification and baseline anchor offset."""
     dx = parent_xy[0] - attach_xy[0]
@@ -389,7 +466,8 @@ def compute_superatom_text_layout(
     # Non-formula acronyms (UDP, GDP, CMP, Fmoc, etc. that don't start with an attachment-first O/S/N/H2N token)
     # should not be mirrored visually into "DPU"/"PDG"; use Right-justified normal display if on the left.
     preserve_ltr = label in {"UDP", "GDP", "CMP", "Dipp", "Mes", "All", "Bpin", "N3", "N2"}
-    if dx > 0.5:
+    want_right = (force_side == "Right") if force_side in ("Left", "Right") else (dx > 0.5)
+    if want_right:
         if preserve_ltr:
             return {
                 "justification": "Right",

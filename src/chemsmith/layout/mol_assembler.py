@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
+import json
 import math
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -12,7 +15,14 @@ from ..core.ir import AtomIR, BondIR, ChemIR, DisplayIntent, StereoIR, _element_
 from ..packs import PackBundle, load_packs
 from ..scaffolds import ExocyclicSite, LockedSubgraph, ScaffoldMatch, default_scaffold_registry
 from ..scaffolds.generic_coordgen import _enforce_sp_alkyne_collinearity, layout_subgraph_coordgen
-from ..superatom import AbbreviationRegistry, FoldedSuperatom, build_fragment_subgraph, fold_superatoms
+from ..superatom import (
+    AbbreviationRegistry,
+    FoldedSuperatom,
+    build_fragment_subgraph,
+    default_abbreviation_registry,
+    expand_abbreviate_exclude,
+    fold_superatoms,
+)
 from .energy import (
     BridgeSpec,
     ExoPrior,
@@ -2204,6 +2214,89 @@ def _is_quaternary_carbon_branch_atom(air: AtomIR) -> bool:
     return lbl.startswith(("Me", "Et", "Pr", "Bu", "Ph", "Bn", "Ar", "All", "Vinyl", "Alk", "Cy", "Bz"))
 
 
+_ASSEMBLE_MOL_CACHE: "OrderedDict[str, AssembledMolecule]" = OrderedDict()
+_ASSEMBLE_MOL_CACHE_MAX = 256
+
+
+def clear_assemble_cache() -> None:
+    """Clear the in-process molecule assembly cache."""
+    _ASSEMBLE_MOL_CACHE.clear()
+
+
+def _make_assemble_cache_key(
+    ir: ChemIR,
+    intent: DisplayIntent,
+    style: Dict[str, Any],
+    bundle: PackBundle,
+) -> Optional[str]:
+    """Build a strict canonical cache key covering full IR graph, layout intent, style, and abbreviations."""
+    try:
+        ir_sig = {
+            "atoms": [
+                (
+                    a.id,
+                    a.element,
+                    a.charge,
+                    a.radical,
+                    a.isotope,
+                    a.explicit_h,
+                    a.label,
+                    a.role,
+                    a.x,
+                    a.y,
+                )
+                for a in ir.atoms
+            ],
+            "bonds": [
+                (b.id, b.a, b.b, b.kind, b.order, b.double_position, b.display)
+                for b in ir.bonds
+            ],
+            "stereo": [
+                (s.kind, tuple(s.atoms), s.value, s.source, s.params)
+                for s in (ir.stereo or ())
+            ],
+            "groups": [
+                (g.kind, tuple(g.atom_ids), g.charge, g.repeat_label)
+                for g in (ir.groups or ())
+            ],
+            "motifs": [
+                (m.plugin, m.atom_map, m.params)
+                for m in (ir.motifs or ())
+            ],
+            "identity": {
+                k: v for k, v in (ir.identity or {}).items()
+                if k in ("id", "name", "smiles")
+            },
+        }
+        scene_dict_k = intent.scene if isinstance(intent.scene, dict) else {}
+        intent_sig = {
+            fname: getattr(intent, fname, None)
+            for fname in getattr(DisplayIntent, "__dataclass_fields__", ())
+            if fname not in ("scene", "_pose_seed")
+        }
+        intent_sig["_scene_mol_flags"] = {
+            sk: scene_dict_k.get(sk)
+            for sk in ("allow_halos", "suppress_decorations", "box_nodes", "minimal_thesis")
+            if sk in scene_dict_k
+        }
+        style_sig = {
+            k: style.get(k)
+            for k in sorted(style.keys())
+        }
+        abbr_sig = [
+            (it.get("label"), it.get("smiles"), it.get("priority", 50), it.get("default_collapse", True))
+            for it in (bundle.abbreviations or ())
+        ]
+        return json.dumps(
+            {"ir": ir_sig, "intent": intent_sig, "style": style_sig, "abbr": abbr_sig},
+            sort_keys=True,
+            default=str,
+            separators=(",", ":"),
+        )
+    except Exception:
+        return None
+
+
 def assemble_molecule(
     ir: ChemIR,
     intent: Optional[DisplayIntent] = None,
@@ -2227,9 +2320,14 @@ def assemble_molecule(
     if style_override:
         style.update(style_override)
 
+    cache_key = _make_assemble_cache_key(ir, intent, style, bundle)
+    if cache_key is not None and cache_key in _ASSEMBLE_MOL_CACHE:
+        _ASSEMBLE_MOL_CACHE.move_to_end(cache_key)
+        return copy.deepcopy(_ASSEMBLE_MOL_CACHE[cache_key])
+
     bond_len = float(style["bond_length"])
     label_size = float(style["label_size"])
-    abbr_registry = AbbreviationRegistry(bundle)
+    abbr_registry = default_abbreviation_registry(bundle)
     scaffold_registry = default_scaffold_registry()
 
     # Check if DisplayIntent.balls substitutes a subgraph!
@@ -2240,6 +2338,11 @@ def assemble_molecule(
         mol_asm = _assemble_core(ir, intent, style, abbr_registry, scaffold_registry, bond_len, label_size)
 
     _attach_sugar_spec_markush_pg(mol_asm, ir, intent, style)
+    if cache_key is not None:
+        _ASSEMBLE_MOL_CACHE[cache_key] = copy.deepcopy(mol_asm)
+        _ASSEMBLE_MOL_CACHE.move_to_end(cache_key)
+        while len(_ASSEMBLE_MOL_CACHE) > _ASSEMBLE_MOL_CACHE_MAX:
+            _ASSEMBLE_MOL_CACHE.popitem(last=False)
     return mol_asm
 
 
@@ -3222,6 +3325,27 @@ def _chair_has_c4_eq_sphere(
     return False
 
 
+def _resolve_terminal_carbons_mode(intent: DisplayIntent, style: Dict[str, Any]) -> str:
+    """Resolve unified terminal_carbons display policy across intent, style_overrides, and style pack."""
+    so_dict = intent.style_overrides or {}
+    raw_tc = (
+        getattr(intent, "terminal_carbons", None)
+        or so_dict.get("terminal_carbons")
+        or style.get("terminal_carbons")
+    )
+    if raw_tc:
+        return str(raw_tc).strip().lower()
+    if getattr(intent, "explicit_methyl", None) or so_dict.get("explicit_methyl") or style.get("explicit_methyl"):
+        return "all_me"
+    if (
+        getattr(intent, "explicit_heteroatom_me", None)
+        or so_dict.get("explicit_heteroatom_me")
+        or style.get("explicit_heteroatom_me")
+    ):
+        return "hetero_me"
+    return "skeletal"
+
+
 def _assemble_core(
     ir: ChemIR,
     intent: DisplayIntent,
@@ -3275,15 +3399,27 @@ def _assemble_core(
         if anh_asm is not None:
             return anh_asm
 
+    tc_mode_eff = _resolve_terminal_carbons_mode(intent, style)
     diagnostics: List[Dict[str, Any]] = []
     highlights = list(intent.highlights or [])
 
     # 1. Match all scaffolds (excluding any residue explicitly requested as flat 'mills' projection,
     #    and excluding furanoses residing inside foldable nucleotide superatoms like UDP/GDP/CMP)
     raw_hits = [] if skip_scaffolds else scaffold_registry.match_all(ir, intent=intent)
-    expand_atoms = _expand_subgraph_selector(list(intent.abbreviate.get("expand", [])), ir)
+    raw_expand_list = list(intent.abbreviate.get("expand", []) or [])
+    if getattr(intent, "abbreviate_exclude", None):
+        for _ex_it in intent.abbreviate_exclude:
+            if _ex_it not in raw_expand_list:
+                raw_expand_list.append(_ex_it)
+    expand_atoms = _expand_subgraph_selector(raw_expand_list, ir)
     auto_fold = False if has_explicit_coords else bool(intent.abbreviate.get("auto_fold", True))
     force_abbr = {} if has_explicit_coords else dict(intent.abbreviate.get("force_abbreviate", {}))
+    # Map any group names in abbreviate_exclude / abbreviate.expand (e.g. "SO2Me", "Ms", "OAc")
+    # directly into force_abbr[label] = False so superatom folding skips them reliably.
+    if raw_expand_list:
+        for _ex_lbl in expand_abbreviate_exclude(raw_expand_list):
+            if _ex_lbl not in force_abbr:
+                force_abbr[_ex_lbl] = False
     if alkyne_dir_norm in ("up", "down") and force_abbr.get("OABz") is not True:
         force_abbr["OABz"] = False
     if fold_hint_norm == "pseudo_ring_6":
@@ -3869,6 +4005,7 @@ def _assemble_core(
                 bond_len=bond_len,
                 label_size=label_size,
                 scaffold_meta=sc_meta_loc,
+                terminal_carbons=tc_mode_eff,
             )
             if unplaced_loc:
                 _relax_stitched_rotamers(
@@ -3898,6 +4035,7 @@ def _assemble_core(
                     bond_len=bond_len,
                     label_size=label_size,
                     scaffold_meta=sc_meta_loc,
+                    terminal_carbons=tc_mode_eff,
                 )
             return lk_loc, rep_loc, c_loc, bs_loc, cp_loc, zo_loc, eh_loc, adj_loc, bp_loc, unplaced_loc
 
@@ -4533,11 +4671,100 @@ def _assemble_core(
             _pid = _h_info["parent"]
             extra_h_counts[_pid] = extra_h_counts.get(_pid, 0) + 1
 
-    want_explicit_het_me = bool(
-        getattr(intent, "explicit_heteroatom_me", None)
-        or (intent.style_overrides or {}).get("explicit_heteroatom_me")
-        or style.get("explicit_heteroatom_me")
-    )
+    # Resolve unified orthogonal terminal_carbons display policy:
+    # "skeletal" | "hetero_me" | "all_me" | "alkene_ch2" | "all"
+    so_dict = intent.style_overrides or {}
+    tc_mode = tc_mode_eff
+
+    # Precompute explicit terminal carbon labels so label_bond_compensation also accounts for them
+    explicit_term_labels: Dict[str, str] = {}
+    if tc_mode != "skeletal":
+        for aid in sorted(kept_ids):
+            if aid not in coords or aid in superatoms:
+                continue
+            air = ir.atom_by_id(aid)
+            if (
+                _element_z(air.element) != 6
+                or air.charge
+                or air.radical
+                or air.isotope is not None
+                or air.label
+                or aid in explicit_ph_parents
+                or extra_h_counts.get(aid, 0) > 0
+                or len(adj.get(aid, ())) != 1
+            ):
+                continue
+            nb_tc = adj[aid][0]
+            if nb_tc not in kept_ids:
+                continue
+            b_tc = next(
+                (
+                    b_m for b_m in ir.bonds
+                    if b_m.kind == "covalent"
+                    and ((b_m.a == aid and b_m.b == nb_tc) or (b_m.b == aid and b_m.a == nb_tc))
+                ),
+                None,
+            )
+            if b_tc is None:
+                continue
+            ord_tc = float(b_tc.order or 1.0)
+            if 0.8 <= ord_tc <= 1.25:
+                if tc_mode in ("all_me", "all"):
+                    explicit_term_labels[aid] = "Me"
+                elif tc_mode == "hetero_me" and ir.atom_by_id(nb_tc).element in ("N", "O", "S", "P", "Si", "Se", "B"):
+                    explicit_term_labels[aid] = "Me"
+            elif 1.8 <= ord_tc <= 2.3 and tc_mode in ("alkene_ch2", "all"):
+                explicit_term_labels[aid] = "CH2"
+
+    # Optional uniform optical bond-length compensation for degree-1 terminal labeled bonds
+    # (compensates for ~8-9 pt glyph halo trimming at 14 pt while preserving exact 0.00 deg bond angles).
+    raw_lbc = getattr(intent, "label_bond_compensation", None)
+    if raw_lbc is None:
+        raw_lbc = so_dict.get("label_bond_compensation")
+    if raw_lbc is None:
+        raw_lbc = style.get("label_bond_compensation")
+    comp_bl = 0.0
+    if isinstance(raw_lbc, bool):
+        comp_bl = 0.12 if raw_lbc else 0.0
+    elif isinstance(raw_lbc, (int, float)):
+        comp_bl = max(0.0, min(0.25, float(raw_lbc)))
+    if comp_bl > 1e-4 and not has_explicit_coords:
+        core_atom_set_lbc: Set[str] = {
+            cid for _, sm_l in scaffold_hits for cid in sm_l.core_atom_ids
+        }
+        for aid in sorted(kept_ids):
+            if aid not in coords or aid in core_atom_set_lbc:
+                continue
+            nbs_lbc = [n for n in adj.get(aid, ()) if n in coords]
+            if len(nbs_lbc) != 1:
+                continue
+            par_id = nbs_lbc[0]
+            air_l = ir.atom_by_id(aid)
+            is_labeled_term = (
+                aid in superatoms
+                or aid in explicit_term_labels
+                or _element_z(air_l.element) != 6
+                or bool(air_l.label)
+                or bool(air_l.charge)
+            )
+            if not is_labeled_term:
+                continue
+            px_l, py_l = coords[par_id]
+            ax_l, ay_l = coords[aid]
+            cur_len_l = math.hypot(ax_l - px_l, ay_l - py_l)
+            if cur_len_l < 0.4 * bond_len or cur_len_l >= 1.22 * bond_len:
+                continue
+            target_len_l = min(cur_len_l + comp_bl * bond_len, 1.24 * bond_len)
+            scale_l = target_len_l / cur_len_l
+            cand_xy = (px_l + (ax_l - px_l) * scale_l, py_l + (ay_l - py_l) * scale_l)
+            # Only apply compensation when the slightly extended terminal clears all non-bonded atoms cleanly
+            if all(
+                math.hypot(cand_xy[0] - ox, cand_xy[1] - oy) >= 0.64 * bond_len
+                for oid, (ox, oy) in coords.items()
+                if oid not in (aid, par_id)
+            ):
+                coords[aid] = cand_xy
+
     nodes_out: Dict[str, Dict[str, Any]] = {}
     for aid in sorted(kept_ids):
         if aid not in coords:
@@ -4592,27 +4819,8 @@ def _assemble_core(
                 "color_idx": atom_color_ov.get(aid, base_mol_col),
                 "num_h": eff_num_h,
             }
-            if (
-                want_explicit_het_me
-                and znum == 6
-                and not air.charge
-                and not air.radical
-                and air.isotope is None
-                and not air.label
-                and aid not in explicit_ph_parents
-                and h_emitted == 0
-                and len(adj.get(aid, ())) == 1
-            ):
-                nb_me = adj[aid][0]
-                if nb_me in kept_ids and ir.atom_by_id(nb_me).element in ("N", "O", "S", "P", "Si"):
-                    is_single_me = any(
-                        b_m.kind == "covalent"
-                        and abs(float(b_m.order or 1.0) - 1.0) <= 1e-3
-                        and ((b_m.a == aid and b_m.b == nb_me) or (b_m.b == aid and b_m.a == nb_me))
-                        for b_m in ir.bonds
-                    )
-                    if is_single_me:
-                        node_dict["explicit_label"] = "Me"
+            if aid in explicit_term_labels:
+                node_dict["explicit_label"] = explicit_term_labels[aid]
             nodes_out[aid] = node_dict
 
     for h_id, h_info in sorted(extra_display_h.items()):
@@ -4653,8 +4861,38 @@ def _assemble_core(
         "wedge": "WedgeBegin",
         "hash": "WedgedHashBegin",
         "plain": "",
+        "solid": "",
         "bold": "Bold",
+        "dashed": "Dash",
+        "dash": "Dash",
     }
+    # Apply declarative site-level bond_styles / wavy_anomeric overrides (e.g. {"C1": "wavy"})
+    intent_bond_styles = dict(getattr(intent, "bond_styles", None) or {})
+    if getattr(intent, "wavy_anomeric", None):
+        intent_bond_styles.setdefault("C1", "wavy")
+    if intent_bond_styles:
+        for site_k, st_raw in intent_bond_styles.items():
+            disp_target = _BOND_DISPLAY_MAP.get(str(st_raw).strip().lower())
+            if disp_target is None:
+                continue
+            sk_u = str(site_k).strip()
+            if "-" in sk_u:
+                pa_s, pb_s = [x.strip() for x in sk_u.split("-", 1)]
+                bond_disp_ov[(pa_s, pb_s)] = disp_target
+                bond_disp_ov[(pb_s, pa_s)] = disp_target
+                continue
+            role_key = "C1" if sk_u.lower() in ("c1", "anomeric") else sk_u
+            for _, sm_bs in scaffold_hits:
+                if role_key in sm_bs.atom_map:
+                    core_a = sm_bs.atom_map[role_key]
+                    core_s = set(sm_bs.core_atom_ids)
+                    for b_bs in ir.bonds:
+                        if abs(float(b_bs.order or 1.0) - 1.0) > 0.15:
+                            continue
+                        other_bs = b_bs.b if b_bs.a == core_a else (b_bs.a if b_bs.b == core_a else None)
+                        if other_bs and other_bs not in core_s and other_bs in nodes_out:
+                            bond_disp_ov[(core_a, other_bs)] = disp_target
+                            bond_disp_ov[(other_bs, core_a)] = disp_target
     bonds_out: List[Dict[str, Any]] = []
     for b in ir.bonds:
         if b.a not in nodes_out or b.b not in nodes_out:
@@ -4994,10 +5232,20 @@ def _resolve_vertical_label_collisions(
         nh = int(nh)
         nbs = adj_n.get(nid, [])
         if nh <= 0:
+            res_e = resolve_chem_label(sym, font_size=label_size, explicit_align="Center", auto_flip_left=False)
+            gbox = measure_label_runs_box((res_e.display_runs,), res_e.justification, nx, ny + 0.35 * label_size, default_size=label_size)
+            if gbox is not None:
+                return gbox
             sp = parse_atom_label(sym, default_size=label_size, style=style)
             return estimate_spans_bbox(sp, nx, ny + 0.35 * label_size, "Center", label_size)
         h_part = "H" if nh == 1 else f"H{nh}"
-        left_face = bool(nbs) and (sum(float(nodes_out[x]["x"]) for x in nbs) / len(nbs) > nx + 0.5)
+        lj_ov = str((tl_override or {}).get("justification") or nd.get("label_justification") or "").strip().lower()
+        if lj_ov == "right":
+            left_face = True
+        elif lj_ov == "left":
+            left_face = False
+        else:
+            left_face = bool(nbs) and (sum(float(nodes_out[x]["x"]) for x in nbs) / len(nbs) > nx + 0.5)
         if left_face:
             lbl_e = f"{h_part}{sym}"
             just_e = "Right"
@@ -5006,6 +5254,10 @@ def _resolve_vertical_label_collisions(
             lbl_e = f"{sym}{h_part}"
             just_e = "Left"
             tx_e = nx - 0.36 * label_size
+        res_e = resolve_chem_label(lbl_e, font_size=label_size, explicit_align=just_e, auto_flip_left=False)
+        gbox = measure_label_runs_box((res_e.display_runs,), res_e.justification, tx_e, ny + 0.39 * label_size, default_size=label_size)
+        if gbox is not None:
+            return gbox
         sp = parse_atom_label(lbl_e, default_size=label_size, style=style)
         return estimate_spans_bbox(sp, tx_e, ny + 0.39 * label_size, just_e, label_size)
 
@@ -5037,7 +5289,16 @@ def _resolve_vertical_label_collisions(
                 or len(str(nd["custom_text"]).strip()) >= 3
             )
         )
-        if not (is_frag or is_gen):
+        is_protic_el = (
+            nd.get("node_type", "Element") == "Element"
+            and int(nd.get("element", 6) or 0) in (7, 8, 16)
+            and not nd.get("charge")
+            and not nd.get("radical")
+            and not nd.get("suppress_label")
+            and not nd.get("custom_text")
+            and bo_sum.get(nid, 1.0) <= 1.25
+        )
+        if not (is_frag or is_gen or is_protic_el):
             continue
         if is_frag and nd["fragment_data"]["text_layout"].get("preserve_ltr"):
             continue
@@ -5103,7 +5364,7 @@ def _resolve_vertical_label_collisions(
                     fd["text_layout"] = alt_tl
                     rects_now[nid] = alt_rect
                     changed = True
-            else:
+            elif nd.get("node_type") == "GenericNickname" and nd.get("custom_text"):
                 orig_lbl = str(nd.get("custom_text") or "")
                 flipped_lbl = flip_left_chem_label(orig_lbl)
                 alt_gen = {
@@ -5122,6 +5383,22 @@ def _resolve_vertical_label_collisions(
                 ):
                     nd["custom_text"] = flipped_lbl
                     nd["label_justification"] = "Right"
+                    rects_now[nid] = alt_rect
+                    changed = True
+            else:
+                # Strictly vertical protic heteroatom (OH <-> HO, NH2 <-> H2N, SH <-> HS):
+                # resolve label crowding via discrete LabelJustification flip rather than bending a 90 deg bond!
+                cur_lj = str(nd.get("label_justification") or "").strip().capitalize()
+                alt_lj = "Left" if cur_lj == "Right" else "Right"
+                alt_rect = _node_rect(nid, tl_override={"justification": alt_lj})
+                if alt_rect is None:
+                    continue
+                alt_score = _score_rect(nid, alt_rect, rects_now)
+                if (alt_score[0], alt_score[1]) < (cur_score[0], cur_score[1]) or (
+                    (alt_score[0], alt_score[1]) == (cur_score[0], cur_score[1])
+                    and (-alt_score[2]) > (-cur_score[2]) + 1.5
+                ):
+                    nd["label_justification"] = alt_lj
                     rects_now[nid] = alt_rect
                     changed = True
         if not changed:
@@ -6475,10 +6752,10 @@ def _assemble_multi_scaffolds(
                 elif is_carb_mov:
                     if relief_mode:
                         rot_candidates = [0.0, -25.0, +25.0]
-                    elif horizontal_only:
-                        rot_candidates = [0.0]
                     else:
-                        rot_candidates = [0.0, -15.0, +15.0, -25.0, +25.0]
+                        # Strictly keep carbohydrate chairs/Haworth rings upright (0.0 deg) in normal assembly;
+                        # resolve bulky protecting-group clashes via discrete C6 flip / bridge spacing first.
+                        rot_candidates = [0.0]
                 elif relief_mode:
                     rot_candidates = [-30.0, 30.0, -55.0, 55.0, -90.0, 90.0, 150.0, -150.0, 0.0, 180.0]
                 elif horizontal_only:
@@ -6493,19 +6770,29 @@ def _assemble_multi_scaffolds(
                 fixed_cx = sum(c_coords[a][0] for a in fixed_lk.match.core_atom_ids if a in c_coords) / max(1, len(fixed_lk.match.core_atom_ids))
                 bridge_el = ir.atom_by_id(bridge_id).element
 
-                # Allow movable non-bridge C6-OR on fixed acceptor to flip left<->right cleanly during bridge placement
+                # Allow movable non-bridge C6-OR on fixed acceptor to flip left<->right cleanly during bridge placement.
+                # For classic 1->4 / 1->3 disaccharides where the donor approaches from the left of a 4C1 acceptor,
+                # gently prefer flipping the right ring's C6-OR outward (up-right over O5) to clear the inter-ring cleft.
                 fixed_c6_states: List[Tuple[Optional[str], Optional[Tuple[float, float]], float]] = [(None, None, 0.0)]
                 f_meta = fixed_lk.meta or {}
                 if not f_meta.get("c6_rotamer_opt"):
                     f_conf, f_view = _effective_conf_view(fixed_lk)
                     is_f_1c4 = f_conf in ("1C4", "2C5")
                     is_f_xf = f_view == "x_flip"
+                    f_is_right_acc_c4 = (
+                        moving_is_donor
+                        and fixed_lk.match.plugin_name == "pyranose"
+                        and not is_f_1c4
+                        and not is_f_xf
+                        and fixed_c in (fixed_lk.match.atom_map.get("C4"), fixed_lk.match.atom_map.get("C3"))
+                    )
                     for c6_id, c6_sub in f_meta.get("c6_rotamer_atoms", []):
                         if c6_sub != bridge_id and c6_id in c_coords and c6_sub in c_coords:
                             r_ang = ((+30.0 if is_f_xf else -30.0) if not is_f_1c4 else (-120.0 if is_f_xf else +120.0)) + math.degrees(fixed_rot_rad)
                             p_c6 = c_coords[c6_id]
                             r_xy = (p_c6[0] + math.cos(math.radians(r_ang)) * bond_len, p_c6[1] + math.sin(math.radians(r_ang)) * bond_len)
-                            fixed_c6_states.append((c6_sub, r_xy, 0.10))
+                            c6_out_cost = -0.35 if f_is_right_acc_c4 else 0.10
+                            fixed_c6_states.append((c6_sub, r_xy, c6_out_cost))
 
                 # Allow movable non-bridge leaf C6-OR on moving scaffold to flip left<->right cleanly during disaccharide bridge placement
                 moving_c6_states: List[Tuple[Optional[str], Optional[Tuple[float, float]], float]] = [(None, None, 0.0)]
@@ -6514,6 +6801,13 @@ def _assemble_multi_scaffolds(
                     m_conf, m_view = _effective_conf_view(moving_lk)
                     is_m_1c4 = m_conf in ("1C4", "2C5")
                     is_m_xf = m_view == "x_flip"
+                    m_is_right_acc_c4 = (
+                        (not moving_is_donor)
+                        and moving_lk.match.plugin_name == "pyranose"
+                        and not is_m_1c4
+                        and not is_m_xf
+                        and moving_c in (moving_lk.match.atom_map.get("C4"), moving_lk.match.atom_map.get("C3"))
+                    )
                     for mc6_id, mc6_sub in m_meta.get("c6_rotamer_atoms", []):
                         if (
                             mc6_sub != bridge_id
@@ -6527,7 +6821,8 @@ def _assemble_multi_scaffolds(
                                 mp_c6[0] + math.cos(math.radians(mr_ang)) * bond_len,
                                 mp_c6[1] + math.sin(math.radians(mr_ang)) * bond_len,
                             )
-                            moving_c6_states.append((mc6_sub, mr_xy, 0.10))
+                            mc6_out_cost = -0.35 if m_is_right_acc_c4 else 0.10
+                            moving_c6_states.append((mc6_sub, mr_xy, mc6_out_cost))
 
                 is_multi_edge = len(edges) >= 2
                 if relief_mode:
@@ -7106,6 +7401,25 @@ def _assemble_multi_scaffolds(
         all_core_ids: Set[str] = set()
         frozen_tail_ids: Set[str] = set()
         sc_meta: List[Dict[str, Any]] = []
+        ring_cx_by_idx: Dict[int, float] = {
+            idx_c: sum(c_coords[a][0] for a in lk_c.match.core_atom_ids if a in c_coords) / max(1, len(lk_c.match.core_atom_ids))
+            for idx_c, lk_c in enumerate(locked_list)
+        }
+        left_bridged_acc_indices: Set[int] = set()
+        for br_p in placed_bridges:
+            for acc_idx_b, acc_c_b, other_idx_b in (
+                (br_p.a_scaffold_idx, br_p.a_id, br_p.b_scaffold_idx),
+                (br_p.b_scaffold_idx, br_p.b_id, br_p.a_scaffold_idx),
+            ):
+                if 0 <= acc_idx_b < len(locked_list) and 0 <= other_idx_b < len(locked_list):
+                    lk_acc = locked_list[acc_idx_b]
+                    if (
+                        lk_acc.match.plugin_name == "pyranose"
+                        and acc_c_b in (lk_acc.match.atom_map.get("C4"), lk_acc.match.atom_map.get("C3"))
+                        and ring_cx_by_idx.get(other_idx_b, 0.0) < ring_cx_by_idx.get(acc_idx_b, 0.0) - 0.5 * bond_len
+                    ):
+                        left_bridged_acc_indices.add(acc_idx_b)
+
         for s_idx, lk in enumerate(locked_list):
             all_core_ids |= set(lk.match.core_atom_ids)
             frozen_tail_ids |= set((lk.meta or {}).get("protected_tail_ids", ()))
@@ -7116,6 +7430,18 @@ def _assemble_multi_scaffolds(
             s_rot = placed_rot.get(s_idx, 0.0)
             s_priors = build_priors_for_locked(lk, ir, s_rot, set(lk.match.core_atom_ids))
             _postprocess_chair_priors(s_priors, lk, s_rot, ir)
+            if s_idx in left_bridged_acc_indices and not (lk.meta or {}).get("c6_rotamer_opt"):
+                s_conf, s_view = _effective_conf_view(lk)
+                if s_conf not in ("1C4", "2C5") and s_view != "x_flip":
+                    s_rot_deg = math.degrees(s_rot)
+                    out_degs = (-30.0 + s_rot_deg, 180.0 + s_rot_deg, 0.0 + s_rot_deg)
+                    for pr_c6 in s_priors:
+                        if pr_c6.is_c6_rotamer:
+                            pr_c6.c6_rotamer_degs = out_degs
+                            pr_c6.lobe_vecs = tuple(
+                                (math.cos(math.radians(a_d)), math.sin(math.radians(a_d)))
+                                for a_d in out_degs
+                            )
             all_priors.extend(s_priors)
             sc_meta.append({
                 "idx": s_idx,
@@ -7178,6 +7504,7 @@ def _assemble_multi_scaffolds(
                 bond_len=bond_len,
                 label_size=label_size,
                 scaffold_meta=sc_meta,
+                terminal_carbons=_resolve_terminal_carbons_mode(intent, {}),
             )
 
         oxo_meta_out: Dict[str, Tuple[str, str, float]] = {}
@@ -7204,7 +7531,8 @@ def _assemble_multi_scaffolds(
     elif root_pref.get("auto_rotate") is False:
         root_rot_list = [0.0]
     elif is_carb_root:
-        root_rot_list = [0.0] if horizontal_only else [0.0, -15.0, +15.0, -25.0, +25.0]
+        # Never tilt carbohydrate root rings in normal assembly; relief_plans handles extreme steric fallback.
+        root_rot_list = [0.0]
     elif horizontal_only:
         root_rot_list = [0.0, 180.0]
     else:
@@ -7381,6 +7709,7 @@ def _assemble_multi_scaffolds(
             bond_len=bond_len,
             label_size=label_size,
             scaffold_meta=w_sc_meta,
+            terminal_carbons=_resolve_terminal_carbons_mode(intent, {}),
         )
         chosen_ok = not any(float(h.get("energy", 0.0)) >= 45.0 for h in final_rep.hotspots)
     coords.update(c_coords)

@@ -479,6 +479,7 @@ def _validate_geometry_page(
                     "radical": rad_v,
                     "num_h": nh_v,
                     "node_type": nt,
+                    "node_label_just": child.attrib.get("LabelJustification", ""),
                     "z": int(child.attrib.get("Z", "1")),
                 }
                 adj[nid] = set()
@@ -567,7 +568,13 @@ def _validate_geometry_page(
                 if num_h > 0:
                     nbr_xs = [nodes[x]["x"] for x in adj[nid] if x in nodes]
                     nbr_pts = [(nodes[x]["x"], nodes[x]["y"]) for x in adj[nid] if x in nodes]
-                    h_on_left = _heteroatom_h_on_left(nd["x"], nd["y"], nbr_xs, nbr_pts=nbr_pts)
+                    explicit_nlj = str(nd.get("node_label_just") or "").strip().lower()
+                    if explicit_nlj == "right":
+                        h_on_left = True
+                    elif explicit_nlj == "left":
+                        h_on_left = False
+                    else:
+                        h_on_left = _heteroatom_h_on_left(nd["x"], nd["y"], nbr_xs, nbr_pts=nbr_pts)
                     h_txt = "H" if num_h == 1 else f"H{num_h}"
                     lbl_txt = f"{h_txt}{sym}" if h_on_left else f"{sym}{h_txt}"
                     if el in (8, 16) and deg == 1 and bo_sum.get(nid, 1.0) <= 1.1 and chg_n == 0:
@@ -1000,11 +1007,7 @@ def _validate_geometry_page(
                     )
                     if role == "C1" and is_wavy_exo:
                         bis_a = 0.5 * (up_lobes[0] + dn_lobes[0])
-                        wavy_refs = (
-                            (bis_a, up_lobes[0], dn_lobes[0], 0.0)
-                            if len(adj[cid] - rset) >= 2
-                            else (bis_a, up_lobes[0], 0.0)
-                        )
+                        wavy_refs = (bis_a, up_lobes[0], dn_lobes[0], 0.0)
                         chosen_dot = max(-1.0, min(1.0, max(cx_u * math.cos(math.radians(a)) + cy_u * math.sin(math.radians(a)) for a in wavy_refs)))
                         dev_deg = math.degrees(math.acos(chosen_dot))
                         is_ax = False

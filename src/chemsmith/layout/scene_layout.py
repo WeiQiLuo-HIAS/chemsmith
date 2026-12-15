@@ -790,15 +790,7 @@ def _slice_orientations_for_subset(
 ) -> Tuple[Dict[str, Any], int, int]:
     """Map scene-level sequential scaffold & molecule-prefixed orientations into a subset's local namespace."""
     if not parent_orients:
-        # Still advance offsets accurately across subblocks
-        g_fur, g_pyr = fur_offset, pyr_offset
-        for ir_i in irs_sub:
-            for _, m in scaffold_registry.match_all(ir_i):
-                if m.plugin_name == "furanose":
-                    g_fur += 1
-                elif m.plugin_name == "pyranose":
-                    g_pyr += 1
-        return {}, g_fur, g_pyr
+        return {}, fur_offset, pyr_offset
 
     sliced: Dict[str, Any] = {}
     if isinstance(parent_orients.get("__molecule__"), dict):
@@ -1002,6 +994,13 @@ def _build_display_intent(
     hero_bond: Optional[Any] = None,
     inherit_pose: Optional[bool] = None,
     flip_label: Optional[Any] = None,
+    explicit_heteroatom_me: Optional[bool] = None,
+    explicit_methyl: Optional[bool] = None,
+    terminal_carbons: Optional[str] = None,
+    label_bond_compensation: Optional[float] = None,
+    abbreviate_exclude: Optional[List[str]] = None,
+    bond_styles: Optional[Dict[str, str]] = None,
+    wavy_anomeric: Optional[bool] = None,
     edits: Optional[Any] = None,
     pose_seed: Optional[Any] = None,
     cloned_from_id: Optional[str] = None,
@@ -1041,6 +1040,13 @@ def _build_display_intent(
         "hero_bond": hero_bond,
         "inherit_pose": inherit_pose,
         "flip_label": flip_label,
+        "explicit_heteroatom_me": explicit_heteroatom_me,
+        "explicit_methyl": explicit_methyl,
+        "terminal_carbons": terminal_carbons,
+        "label_bond_compensation": label_bond_compensation,
+        "abbreviate_exclude": abbreviate_exclude,
+        "bond_styles": bond_styles,
+        "wavy_anomeric": wavy_anomeric,
         "edits": edits,
         "pose_seed": pose_seed,
         "_pose_seed": pose_seed,
@@ -1089,6 +1095,20 @@ def _sub_intent(
     eff_hero_bond = override.get("hero_bond", getattr(parent, "hero_bond", None))
     eff_inherit_pose = override.get("inherit_pose", getattr(parent, "inherit_pose", None))
     eff_flip_label = override.get("flip_label", getattr(parent, "flip_label", None))
+    eff_exp_het_me = override.get("explicit_heteroatom_me", getattr(parent, "explicit_heteroatom_me", None))
+    eff_exp_me = override.get("explicit_methyl", getattr(parent, "explicit_methyl", None))
+    eff_term_c = override.get("terminal_carbons", getattr(parent, "terminal_carbons", None))
+    eff_lbc = override.get("label_bond_compensation", getattr(parent, "label_bond_compensation", None))
+    if isinstance(eff_lbc, bool):
+        eff_lbc = 0.12 if eff_lbc else 0.0
+    eff_abbr_ex = list(getattr(parent, "abbreviate_exclude", None) or [])
+    for _ex_o in (override.get("abbreviate_exclude") or ()):
+        if _ex_o not in eff_abbr_ex:
+            eff_abbr_ex.append(_ex_o)
+    eff_bond_styles = dict(getattr(parent, "bond_styles", None) or {})
+    if isinstance(override.get("bond_styles"), dict):
+        eff_bond_styles.update(override["bond_styles"])
+    eff_wavy_anom = override.get("wavy_anomeric", getattr(parent, "wavy_anomeric", None))
     eff_edits = override.get("edits", getattr(parent, "edits", None))
     eff_pose_seed = (
         override.get("_pose_seed")
@@ -1142,6 +1162,13 @@ def _sub_intent(
         hero_bond=eff_hero_bond,
         inherit_pose=eff_inherit_pose,
         flip_label=eff_flip_label,
+        explicit_heteroatom_me=eff_exp_het_me,
+        explicit_methyl=eff_exp_me,
+        terminal_carbons=eff_term_c,
+        label_bond_compensation=eff_lbc,
+        abbreviate_exclude=eff_abbr_ex or None,
+        bond_styles=eff_bond_styles or None,
+        wavy_anomeric=eff_wavy_anom,
         edits=eff_edits,
         pose_seed=eff_pose_seed,
         cloned_from_id=eff_cloned_from,
@@ -2302,6 +2329,13 @@ def _assemble_nested_mol_list(
             hero_bond=getattr(intent, "hero_bond", None),
             inherit_pose=getattr(intent, "inherit_pose", None),
             flip_label=getattr(intent, "flip_label", None),
+            explicit_heteroatom_me=getattr(intent, "explicit_heteroatom_me", None),
+            explicit_methyl=getattr(intent, "explicit_methyl", None),
+            terminal_carbons=getattr(intent, "terminal_carbons", None),
+            label_bond_compensation=getattr(intent, "label_bond_compensation", None),
+            abbreviate_exclude=getattr(intent, "abbreviate_exclude", None),
+            bond_styles=getattr(intent, "bond_styles", None),
+            wavy_anomeric=getattr(intent, "wavy_anomeric", None),
             edits=getattr(intent, "edits", None),
         )
         item_ov = _extract_item_style_overrides(sp)
@@ -4488,6 +4522,13 @@ def _assemble_scene_impl(
             hero_bond=blk_ov.get("hero_bond", getattr(intent, "hero_bond", None)),
             inherit_pose=blk_ov.get("inherit_pose", getattr(intent, "inherit_pose", None)),
             flip_label=blk_ov.get("flip_label", getattr(intent, "flip_label", None)),
+            explicit_heteroatom_me=blk_ov.get("explicit_heteroatom_me", getattr(intent, "explicit_heteroatom_me", None)),
+            explicit_methyl=blk_ov.get("explicit_methyl", getattr(intent, "explicit_methyl", None)),
+            terminal_carbons=blk_ov.get("terminal_carbons", getattr(intent, "terminal_carbons", None)),
+            label_bond_compensation=blk_ov.get("label_bond_compensation", getattr(intent, "label_bond_compensation", None)),
+            abbreviate_exclude=blk_ov.get("abbreviate_exclude", getattr(intent, "abbreviate_exclude", None)),
+            bond_styles=blk_ov.get("bond_styles", getattr(intent, "bond_styles", None)),
+            wavy_anomeric=blk_ov.get("wavy_anomeric", getattr(intent, "wavy_anomeric", None)),
             edits=blk_ov.get("edits", getattr(intent, "edits", None)),
             pose_seed=(
                 blk_ov.get("_pose_seed")
@@ -4618,6 +4659,13 @@ def _assemble_scene_impl(
                     hero_bond=blk_ov_c.get("hero_bond", getattr(intent, "hero_bond", None)),
                     inherit_pose=blk_ov_c.get("inherit_pose", getattr(intent, "inherit_pose", None)),
                     flip_label=blk_ov_c.get("flip_label", getattr(intent, "flip_label", None)),
+                    explicit_heteroatom_me=blk_ov_c.get("explicit_heteroatom_me", getattr(intent, "explicit_heteroatom_me", None)),
+                    explicit_methyl=blk_ov_c.get("explicit_methyl", getattr(intent, "explicit_methyl", None)),
+                    terminal_carbons=blk_ov_c.get("terminal_carbons", getattr(intent, "terminal_carbons", None)),
+                    label_bond_compensation=blk_ov_c.get("label_bond_compensation", getattr(intent, "label_bond_compensation", None)),
+                    abbreviate_exclude=blk_ov_c.get("abbreviate_exclude", getattr(intent, "abbreviate_exclude", None)),
+                    bond_styles=blk_ov_c.get("bond_styles", getattr(intent, "bond_styles", None)),
+                    wavy_anomeric=blk_ov_c.get("wavy_anomeric", getattr(intent, "wavy_anomeric", None)),
                     edits=blk_ov_c.get("edits", getattr(intent, "edits", None)),
                     pose_seed=(
                         blk_ov_c.get("_pose_seed")
@@ -5787,6 +5835,13 @@ def _assemble_scene_impl(
             hero_bond=getattr(intent, "hero_bond", None),
             inherit_pose=getattr(intent, "inherit_pose", None),
             flip_label=getattr(intent, "flip_label", None),
+            explicit_heteroatom_me=getattr(intent, "explicit_heteroatom_me", None),
+            explicit_methyl=getattr(intent, "explicit_methyl", None),
+            terminal_carbons=getattr(intent, "terminal_carbons", None),
+            label_bond_compensation=getattr(intent, "label_bond_compensation", None),
+            abbreviate_exclude=getattr(intent, "abbreviate_exclude", None),
+            bond_styles=getattr(intent, "bond_styles", None),
+            wavy_anomeric=getattr(intent, "wavy_anomeric", None),
             edits=getattr(intent, "edits", None),
             pose_seed=getattr(intent, "_pose_seed", getattr(intent, "pose_seed", None)),
             cloned_from_id=getattr(intent, "_cloned_from_id", getattr(intent, "cloned_from_id", None)),

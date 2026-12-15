@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from rdkit import Chem
 
-from ..core.ir import INTENT_KEYS, DisplayIntent, ir_from_generic_haworth, ir_from_smiles
+from ..core.ir import INTENT_KEYS, DisplayIntent, ir_apply_protect_oh, ir_from_generic_haworth, ir_from_smiles
 from ..core.label_truth import estimate_char_width, flip_left_chem_label
 from ..core.rich_text import _ALREADY_REVERSED_CHEM_LABELS, _LEFT_CHEM_LABEL_FLIPS
 from ..core.sugar_truth import SUGAR_TRUTH_TABLE, compile_sugar_spec, parse_sugar_name
@@ -800,6 +800,17 @@ class Mol:
             if not raw_smi:
                 raise ValueError("Mol.stamp requires a SMILES string, named template, or sugar_spec.")
             ir = ir_from_smiles(str(raw_smi))
+            if (
+                tpl_spec is None
+                and protect is not None
+                and str(protect).strip()
+                and not _is_markush_protect_pattern(str(protect).strip())
+                and keep == ("C1",)
+            ):
+                ir_prot = ir_apply_protect_oh(ir, str(protect).strip())
+                if ir_prot is not ir:
+                    ir = ir_prot
+                    sugar_pg_applied = True
         rich_dummy_reformat: Dict[str, str] = {}
         if dummy_labels is not None:
             dummies = [a for a in ir.atoms if a.element == "*"]
@@ -843,6 +854,8 @@ class Mol:
             intent_dict["oxocarbenium_conformer"] = eff_oxo_conf
         if transform:
             intent_dict["transform"] = transform
+        if explicit_heteroatom_me:
+            intent_dict["explicit_heteroatom_me"] = True
         for k, v in kwargs.items():
             if k in INTENT_KEYS and v is not None:
                 if k == "abbreviate" and isinstance(v, dict):
@@ -2554,6 +2567,71 @@ class Mol:
             )
             nd["label_size"] = sz
             nd["label_offset"] = _label_anchor_offset(just, sz)
+        return self
+
+    def set_bond(
+        self,
+        site_or_pair: Union[str, Tuple[str, str]],
+        style: str = "wavy",
+        *,
+        target: Optional[str] = None,
+    ) -> "Mol":
+        """Change visual bond style on a semantic site (e.g. 'C1', 'anomeric') or explicit atom pair.
+
+        Styles: 'wavy' | 'wedge' | 'hash' | 'bold' | 'dashed' | 'solid' (or 'plain').
+        """
+        disp_map = {
+            "wavy": "Wavy",
+            "wedge": "WedgeBegin",
+            "hash": "WedgedHashBegin",
+            "bold": "Bold",
+            "dashed": "Dash",
+            "dash": "Dash",
+            "solid": "",
+            "plain": "",
+        }
+        st_key = str(style or "").strip().lower()
+        if st_key not in disp_map:
+            raise ValueError(f"Unknown bond style {style!r}; expected one of {sorted(disp_map.keys())}.")
+        disp_val = disp_map[st_key]
+        self._record_edit("set_bond", (site_or_pair, style), {"target": target})
+
+        adj = self._adj_map()
+        matched_bonds: List[Dict[str, Any]] = []
+        if isinstance(site_or_pair, (tuple, list)) and len(site_or_pair) == 2:
+            a1 = self._resolve_site_id(str(site_or_pair[0]))
+            a2 = self._resolve_site_id(str(site_or_pair[1]))
+            for bd in self._bonds:
+                if (bd["b"] == a1 and bd["e"] == a2) or (bd["b"] == a2 and bd["e"] == a1):
+                    matched_bonds.append(bd)
+        else:
+            raw_s = str(site_or_pair).strip()
+            if "-" in raw_s:
+                s1, s2 = [x.strip() for x in raw_s.split("-", 1)]
+                a1 = self._resolve_site_id(s1)
+                a2 = self._resolve_site_id(s2)
+                for bd in self._bonds:
+                    if (bd["b"] == a1 and bd["e"] == a2) or (bd["b"] == a2 and bd["e"] == a1):
+                        matched_bonds.append(bd)
+            else:
+                site_name = "C1" if raw_s.lower() == "anomeric" else raw_s
+                cid = self._resolve_site_id(site_name)
+                ring_ids = set(self._role_ids.values())
+                tgt_id = self._resolve_site_id(str(target)) if target is not None else None
+                for nb_id, bd in adj.get(cid, []):
+                    if tgt_id is not None:
+                        if nb_id == tgt_id:
+                            matched_bonds.append(bd)
+                        continue
+                    try:
+                        ord_v = float(bd.get("order", "1"))
+                    except (TypeError, ValueError):
+                        ord_v = 1.0
+                    if abs(ord_v - 1.0) <= 0.15 and nb_id not in ring_ids:
+                        matched_bonds.append(bd)
+
+        for bd in matched_bonds:
+            bd["display"] = disp_val
         return self
 
     def _widest_exterior_dir(self, nid: str) -> Tuple[float, float]:

@@ -4,6 +4,27 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.10] - 2026-12-15
+
+### Added
+- **Unified Terminal Carbon Policy & Optical Bond-Length Compensation (`core/ir.py`, `layout/mol_assembler.py`, `layout/energy.py`, `recipe.py`, `workbench/mol.py`)**:
+  - Unified `terminal_carbons="skeletal" | "hetero_me" | "all_me" | "alkene_ch2" | "all"` (with aliases `explicit_methyl=True` -> `"all_me"` and `explicit_heteroatom_me=True` -> `"hetero_me"`) across `Mol.stamp`, `render_recipe`, `style_overrides`, and layout collision detection—supporting explicit `Me` labels on isolated methyls (6-deoxy sugars, acetonides, steroids, heteroatom methyls) and subscripted `CH₂` on terminal exo-glycal alkenes.
+  - Added `label_bond_compensation` (`bool` or `0.0..0.25` BL; `True` defaults to `0.12` BL) to extend degree-1 labeled terminal single bonds along their exact bond vector (`0.00°` angle drift) to compensate for glyph-box halo trimming at large label sizes.
+- **Universal Site Bond Styling & Generic Hydroxyl Protection (`workbench/mol.py`, `workbench/ops.py`, `core/ir.py`, `recipe.py`)**:
+  - Added `Mol.set_bond(site_or_pair, style="wavy"|"wedge"|"hash"|"bold"|"dashed"|"solid")`, JSON op `set_bond`, and declarative `bond_styles` / `wavy_anomeric=True` across both Workbench and `render_recipe`.
+  - Added `ir_apply_protect_oh(ir, pg)` and `protect` support on `render_recipe` items and bare-SMILES `Mol.stamp` so generic or concrete protection (`protect="R"|"PG"|"TES"|"Ac"`) folds directly via native reversible `O-[*]` fragments with full layout collision awareness on monomers and oligosaccharides.
+- **Unified Abbreviation Exclusion & Sulfone Context Guard (`superatom/fragment_engine.py`, `layout/mol_assembler.py`)**:
+  - Added `abbreviate_exclude` (e.g. `["SO2Me"]`, `["SO2Ph"]`) with chemical formula alias expansion across `Mol.stamp`, `DisplayIntent`, and `render_recipe`.
+  - Restricted `Ms` superatom folding to heteroatom parents (`N`/`O`/`S`) so carbon-attached methyl sulfones (e.g. Julia reagent `BT-SO2Me`) remain expanded while `OMs`/`NMs` continue folding normally.
+
+### Changed & Fixed
+- **100x+ Single-Molecule & Disaccharide Speedup (`scaffolds/pyranose_chair.py`, `layout/mol_assembler.py`, `layout/scene_layout.py`, `superatom/fragment_engine.py`)**:
+  - Replaced full-molecule RDKit 3D ETKDG embedding in ring face detection with an `O(1)` deterministic topological tetrahedral parity solver (falling back only to a bounded `<=14`-atom ring crop for unspecified stereocenters), cutting bulky silyl disaccharides (e.g. hepta-TES lactose) from `~22s` to `<0.1s` cold and `~0.01s` cached.
+  - Added canonical in-process LRU caching in `assemble_molecule` and `default_abbreviation_registry`, and eliminated redundant `match_all` scans when `orientations` is empty.
+- **Strict Zero-Tilt Carbohydrate Disaccharides & Discrete Vertical Label Flips (`layout/mol_assembler.py`, `layout/energy.py`, `gates/geometry_gate.py`)**:
+  - Removed non-zero carbohydrate ring rotations (`±15°/±25°`) from normal multi-scaffold assembly, defaulted right-acceptor `C6–OPG` on `1→4`/`1→3` disaccharides to flip cleanly outward (`-30.0°` over `O5`), locked all axial scaffold shafts strictly vertical (`±90.0°`), and skipped blind continuous angle sweeping when zero collision hotspots exist.
+  - Synchronized vertical 2-state label flipping (`OTES ↔ TESO`, `OAc ↔ AcO`, `OH ↔ HO`) across `energy.py`, `mol_assembler.py` (using real font metrics), and `geometry_gate.py` (`LabelJustification` on `Element` nodes), and allowed downward wavy anomeric bonds in Gate 2 without angle warnings.
+
 ## [0.5.9] - 2026-12-15
 
 ### Added

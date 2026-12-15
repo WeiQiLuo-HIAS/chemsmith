@@ -124,6 +124,8 @@ def collect_label_rects(
     adj: Dict[str, List[str]],
     superatoms: Dict[str, FoldedSuperatom],
     label_size: float = 14.0,
+    bond_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    terminal_carbons: str = "skeletal",
 ) -> List[Tuple[str, str, Tuple[float, float, float, float]]]:
     rects: List[Tuple[str, str, Tuple[float, float, float, float]]] = []
     bo_sum: Dict[str, float] = {}
@@ -134,13 +136,48 @@ def collect_label_rects(
         bo_sum[bd.a] = bo_sum.get(bd.a, 0.0) + bo
         bo_sum[bd.b] = bo_sum.get(bd.b, 0.0) + bo
 
+    active_b: Optional[List[Tuple[str, str]]] = None
+
+    def _get_active_bonds() -> List[Tuple[str, str]]:
+        nonlocal active_b
+        if active_b is None:
+            if bond_pairs is not None:
+                active_b = [(u, v) for u, v in bond_pairs if u in pts and v in pts]
+            else:
+                seen_b: Set[Tuple[str, str]] = set()
+                tmp_b: List[Tuple[str, str]] = []
+                for u_k, nbs_k in adj.items():
+                    if u_k not in pts:
+                        continue
+                    for v_k in nbs_k:
+                        if v_k not in pts:
+                            continue
+                        pair_k = (u_k, v_k) if u_k < v_k else (v_k, u_k)
+                        if pair_k not in seen_b:
+                            seen_b.add(pair_k)
+                            tmp_b.append(pair_k)
+                active_b = tmp_b
+        return active_b
+
     for k, (kx, ky) in pts.items():
         if k in superatoms:
             sa = superatoms[k]
             par_xy = pts.get(sa.parent_atom_id)
             if par_xy:
                 tl = compute_superatom_text_layout(sa.label, (kx, ky), par_xy, label_size)
-                rects.append((k, sa.label, estimate_label_rect(sa.label, tl["x"], tl["y"], tl["justification"], label_size)))
+                rect_k = estimate_label_rect(sa.label, tl["x"], tl["y"], tl["justification"], label_size)
+                # Discrete 2-state label flip ({OAc/AcO, OTES/TESO}) for strictly vertical superatoms:
+                # matches the final label side-flip pass so energy evaluation never hallucinates a clash
+                # on vertical axial bonds (e.g. D-Gal C4 axial-up) that cleanly flip left into open space.
+                if abs(par_xy[0] - kx) <= 0.6 and len(sa.label) >= 2:
+                    ab_list = _get_active_bonds()
+                    if label_hits_graph(rect_k, k, pts, ab_list, pad=2.5):
+                        alt_side = "Right" if tl["justification"] == "Left" else "Left"
+                        tl_alt = compute_superatom_text_layout(sa.label, (kx, ky), par_xy, label_size, force_side=alt_side)
+                        rect_alt = estimate_label_rect(sa.label, tl_alt["x"], tl_alt["y"], tl_alt["justification"], label_size)
+                        if not label_hits_graph(rect_alt, k, pts, ab_list, pad=2.5):
+                            rect_k = rect_alt
+                rects.append((k, sa.label, rect_k))
         else:
             try:
                 air = ir.atom_by_id(k)
@@ -156,6 +193,27 @@ def collect_label_rects(
                 exp_h = None
                 exp_lbl = None
             nbs_k = [n for n in adj.get(k, []) if n in pts]
+            if (
+                not exp_lbl
+                and terminal_carbons != "skeletal"
+                and el == "C"
+                and chg_k == 0
+                and rad_k == 0
+                and len(nbs_k) == 1
+            ):
+                nb_tc = nbs_k[0]
+                bo_tc = bo_sum.get(k, 1.0)
+                if 0.8 <= bo_tc <= 1.25:
+                    if terminal_carbons in ("all_me", "all"):
+                        exp_lbl = "Me"
+                    elif terminal_carbons == "hetero_me":
+                        try:
+                            if ir.atom_by_id(nb_tc).element in ("N", "O", "S", "P", "Si", "Se", "B"):
+                                exp_lbl = "Me"
+                        except KeyError:
+                            pass
+                elif 1.8 <= bo_tc <= 2.3 and terminal_carbons in ("alkene_ch2", "all"):
+                    exp_lbl = "CH2"
             if exp_lbl:
                 dx_nbs = [kx - pts[n][0] for n in nbs_k]
                 mean_dx = (sum(dx_nbs) / len(dx_nbs)) if dx_nbs else 0.0
@@ -447,6 +505,7 @@ def evaluate_layout_energy(
     label_size: float,
     scaffold_meta: Optional[Sequence[Dict[str, Any]]] = None,
     record_hotspots: bool = True,
+    terminal_carbons: str = "skeletal",
 ) -> EnergyReport:
     """Evaluate unified 5-term aesthetic energy E = E_prior + E_corner + E_ether + E_clearance + E_flow."""
     e_prior = 0.0
@@ -592,7 +651,10 @@ def evaluate_layout_energy(
                         "suggested_knobs": ["view='x_flip'", "balls"],
                     })
 
-    rects_full = collect_label_rects(coords, ir, adj, superatoms, label_size=label_size)
+    active_bonds = [(u, v) for u, v in bond_pairs if u in coords and v in coords]
+    rects_full = collect_label_rects(
+        coords, ir, adj, superatoms, label_size=label_size, bond_pairs=active_bonds, terminal_carbons=terminal_carbons
+    )
     for i in range(len(rects_full)):
         id1, t1, r1 = rects_full[i]
         for j in range(i + 1, len(rects_full)):
@@ -615,7 +677,6 @@ def evaluate_layout_energy(
                         "suggested_knobs": ["view='x_flip'", "c6_rotamer", "abbreviate.expand"],
                     })
 
-    active_bonds = [(u, v) for u, v in bond_pairs if u in coords and v in coords]
     for oid, otxt, obx in rects_full:
         if len(otxt) >= 2 or oid.startswith("__h_"):
             pad_lbl = 2.5 if oid in superatoms else 1.0
@@ -703,6 +764,7 @@ def relax_peripheral_energy(
     bond_len: float,
     label_size: float,
     scaffold_meta: Optional[Sequence[Dict[str, Any]]] = None,
+    terminal_carbons: str = "skeletal",
 ) -> EnergyReport:
     """Minimize unified 5-term energy over discrete lobes/C6 rotamers and fine peripheral angles."""
     prior_map: Dict[Tuple[str, str], ExoPrior] = {(ep.core_id, ep.sub_id): ep for ep in exo_priors}
@@ -727,7 +789,7 @@ def relax_peripheral_energy(
         ep = prior_map.get((par, aid))
         leaves.append((aid, par, ep))
 
-    def _cur_energy() -> float:
+    def _cur_report(record_hotspots: bool = False) -> EnergyReport:
         return evaluate_layout_energy(
             coords=coords,
             ir=ir,
@@ -740,10 +802,15 @@ def relax_peripheral_energy(
             bond_len=bond_len,
             label_size=label_size,
             scaffold_meta=scaffold_meta,
-            record_hotspots=False,
-        ).total
+            record_hotspots=record_hotspots,
+            terminal_carbons=terminal_carbons,
+        )
 
-    best_e = _cur_energy()
+    def _cur_energy() -> float:
+        return _cur_report(record_hotspots=False).total
+
+    init_rep = _cur_report(record_hotspots=True)
+    best_e = init_rep.total
 
     def _violates_x_sign(ep_chk: Optional[ExoPrior], ang_deg_w: float) -> bool:
         if ep_chk is None or ep_chk.strict_x_sign == 0:
@@ -751,7 +818,7 @@ def relax_peripheral_energy(
         loc_rad = math.radians(ang_deg_w) - ep_chk.rot_rad
         return (math.cos(loc_rad) * ep_chk.strict_x_sign) < 0.17
 
-    # Pass 1: Discrete lobe & C6 rotamer global search
+    # Pass 1: Strictly discrete lobe & C6 rotamer global search (zero arbitrary angle skewing)
     for aid, par, ep in leaves:
         if ep is None or ep.lock_angle:
             continue
@@ -768,7 +835,7 @@ def relax_peripheral_energy(
         cur_len = dist_pt((px, py), orig_xy) or bond_len
         best_xy = orig_xy
         p1_lens = (cur_len, 0.92 * bond_len, 0.86 * bond_len) if best_e >= 40.0 else (cur_len,)
-        p1_deltas = (0.0, -10.0, +10.0, -18.0, +18.0) if best_e >= 40.0 else (0.0,)
+        p1_deltas = (0.0,) if best_e < 80.0 else (0.0, -10.0, +10.0)
         for cd in cands_deg:
             for p1_d in p1_deltas:
                 ang_try = cd + p1_d
@@ -785,40 +852,55 @@ def relax_peripheral_energy(
                         best_xy = coords[aid]
         coords[aid] = best_xy
 
-    # Pass 2: Continuous coordinate-descent polish (sweeps 1-2)
+    # Fast exit when clean: never distort textbook scaffold bond angles when zero hotspots exist!
+    post_p1_rep = _cur_report(record_hotspots=True)
+    best_e = post_p1_rep.total
+    if not post_p1_rep.hotspots:
+        return post_p1_rep
+
+    def _collect_hotspot_atoms(rep_h: EnergyReport) -> Set[str]:
+        hs_atoms: Set[str] = set()
+        for h in rep_h.hotspots:
+            for a in h.get("atoms", ()) or ():
+                hs_atoms.add(str(a))
+            for bp in h.get("bonds", ()) or ():
+                for a in bp:
+                    hs_atoms.add(str(a))
+        # Expand 1 hop so a leaf sharing a ring carbon with a clashing neighbor can cooperate
+        expanded = set(hs_atoms)
+        for a in hs_atoms:
+            for nb in adj.get(a, ()):
+                expanded.add(nb)
+        return expanded
+
+    # Pass 2: Hotspot-targeted relief ONLY on leaves involved in real clashes.
+    # All axial scaffold bonds (C1/C2/C3/C4) remain strictly vertical (+-90.0 deg); only vertical elongation is allowed.
+    hot_atoms = _collect_hotspot_atoms(post_p1_rep)
     for _ in range(2):
         improved = False
         for aid, par, ep in leaves:
+            if aid not in hot_atoms and par not in hot_atoms:
+                continue
             px, py = coords[par]
             orig_xy = coords[aid]
             dx, dy = orig_xy[0] - px, orig_xy[1] - py
             cur_len = math.hypot(dx, dy) or bond_len
             base_deg = math.degrees(math.atan2(dy, dx))
-            if ep is not None and ep.lock_angle:
-                # Strictly preserve vertical C1 axial angle (dx=0); only allow strictly vertical elongation if needed
+            if ep is not None and (ep.lock_angle or ep.is_axial):
+                # Strictly preserve vertical axial shaft angle (dx=0); only allow strictly vertical elongation if needed
                 deltas = (0.0,)
-                len_choices = (ep.base_len_bl * bond_len, 1.08 * bond_len, 1.14 * bond_len, 1.20 * bond_len)
-            elif ep is not None and ep.is_axial:
-                deltas = (-3.0, +3.0, -6.0, +6.0, -10.0, +10.0, -14.0, +14.0)
-                len_choices = (ep.base_len_bl * bond_len, 1.08 * bond_len, 1.14 * bond_len)
+                len_choices = (ep.base_len_bl * bond_len, 1.08 * bond_len, 1.15 * bond_len, 1.22 * bond_len)
             else:
                 deltas = (
-                    (0.0, -2.0, +2.0, -4.0, +4.0, -8.0, +8.0, -14.0, +14.0, -18.0, +18.0, -22.0, +22.0, -26.0, +26.0, -32.0, +32.0)
-                    if best_e >= 15.0
-                    else (-14.0, +14.0, -8.0, +8.0, -4.0, +4.0, -18.0, +18.0, -26.0, +26.0, -32.0, +32.0)
+                    (0.0, -6.0, +6.0, -12.0, +12.0, -18.0, +18.0, -26.0, +26.0)
+                    if best_e >= 40.0
+                    else (0.0, -6.0, +6.0, -12.0, +12.0)
                 )
-                len_choices = (cur_len, bond_len, 1.08 * bond_len, 0.92 * bond_len, 0.86 * bond_len) if (ep is None or abs(cur_len - bond_len) < 0.16 * bond_len) else (cur_len,)
+                len_choices = (cur_len, bond_len, 1.08 * bond_len, 0.92 * bond_len) if (ep is None or abs(cur_len - bond_len) < 0.16 * bond_len) else (cur_len,)
 
             best_xy = orig_xy
-            ax_ref_deg = (
-                math.degrees(math.atan2(ep.lobe_vecs[0][1], ep.lobe_vecs[0][0]))
-                if (ep is not None and ep.is_axial and ep.lobe_vecs)
-                else None
-            )
             for dd in deltas:
                 ca_deg = base_deg + dd
-                if ax_ref_deg is not None and abs(((ca_deg - ax_ref_deg + 180.0) % 360.0) - 180.0) > 16.5:
-                    continue
                 if _violates_x_sign(ep, ca_deg):
                     continue
                 ux, uy = _uvec(ca_deg)
@@ -835,9 +917,13 @@ def relax_peripheral_energy(
             coords[aid] = best_xy
         if not improved:
             break
+        mid_rep = _cur_report(record_hotspots=True)
+        best_e = mid_rep.total
+        if not mid_rep.hotspots:
+            return mid_rep
+        hot_atoms = _collect_hotspot_atoms(mid_rep)
 
-    # Pass 3 (only if a hard label/clearance clash >= 80 remains): coupled 2-leaf relief on adjacent pyranose ring sites
-    # (e.g. D-All/D-Gul C3 axial-down + C2 equatorial-down where moving either leaf alone cannot clear the overlap).
+    # Pass 3 (only if a hard label/clearance clash >= 80 remains): coupled 2-leaf relief on clashing adjacent pyranose ring sites
     if best_e >= 80.0 and len(leaves) >= 2:
         adj_sets = {k: set(v) for k, v in adj.items()}
         for i_l in range(len(leaves)):
@@ -845,6 +931,8 @@ def relax_peripheral_energy(
                 break
             aid1, par1, ep1 = leaves[i_l]
             if ep1 is None or ep1.lock_angle or not ep1.ring_ext_degs:
+                continue
+            if aid1 not in hot_atoms and par1 not in hot_atoms:
                 continue
             for j_l in range(i_l + 1, len(leaves)):
                 if best_e < 40.0:
@@ -861,10 +949,11 @@ def relax_peripheral_energy(
                 cand_best_e = best_e
                 b1 = math.degrees(math.atan2(ep1.lobe_vecs[0][1], ep1.lobe_vecs[0][0])) if ep1.lobe_vecs else math.degrees(math.atan2(orig1[1] - p1y, orig1[0] - p1x))
                 b2 = math.degrees(math.atan2(ep2.lobe_vecs[0][1], ep2.lobe_vecs[0][0])) if ep2.lobe_vecs else math.degrees(math.atan2(orig2[1] - p2y, orig2[0] - p2x))
-                d1s = (0.0, +6.0, +10.0, +14.0, +16.0, -6.0, -10.0, -14.0) if ep1.is_axial else (0.0, -8.0, -14.0, -17.5, +8.0, +14.0)
-                d2s = (0.0, +6.0, +10.0, +14.0, +16.0, -6.0, -10.0, -14.0) if ep2.is_axial else (0.0, -8.0, -14.0, -17.5, +8.0, +14.0)
-                l1_opts = (ep1.base_len_bl * bond_len, 1.14 * bond_len, 1.22 * bond_len) if ep1.is_axial else (bond_len, 1.12 * bond_len, 0.92 * bond_len, 0.86 * bond_len)
-                l2_opts = (ep2.base_len_bl * bond_len, 1.14 * bond_len, 1.22 * bond_len) if ep2.is_axial else (bond_len, 1.12 * bond_len, 0.92 * bond_len, 0.86 * bond_len)
+                # Keep axial bonds strictly vertical even in coupled relief; only elongate vertically!
+                d1s = (0.0,) if ep1.is_axial else (0.0, -8.0, -14.0, -17.5, +8.0, +14.0)
+                d2s = (0.0,) if ep2.is_axial else (0.0, -8.0, -14.0, -17.5, +8.0, +14.0)
+                l1_opts = (ep1.base_len_bl * bond_len, 1.14 * bond_len, 1.24 * bond_len) if ep1.is_axial else (bond_len, 1.12 * bond_len, 0.92 * bond_len)
+                l2_opts = (ep2.base_len_bl * bond_len, 1.14 * bond_len, 1.24 * bond_len) if ep2.is_axial else (bond_len, 1.12 * bond_len, 0.92 * bond_len)
                 best_pair = (orig1, orig2)
                 for dd1 in d1s:
                     a1 = b1 + dd1
@@ -894,17 +983,4 @@ def relax_peripheral_energy(
                 else:
                     coords[aid1], coords[aid2] = orig1, orig2
 
-    return evaluate_layout_energy(
-        coords=coords,
-        ir=ir,
-        adj=adj,
-        bond_pairs=bond_pairs,
-        superatoms=superatoms,
-        exo_priors=exo_priors,
-        bridges=bridges,
-        known_crossings=known_crossings,
-        bond_len=bond_len,
-        label_size=label_size,
-        scaffold_meta=scaffold_meta,
-        record_hotspots=True,
-    )
+    return _cur_report(record_hotspots=True)

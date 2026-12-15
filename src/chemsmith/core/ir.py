@@ -391,7 +391,13 @@ _STYLE_OVERRIDE_ALLOWED_KEYS = frozenset({
     "cycle_show_center_title",
     "suppress_decorations",
     "explicit_heteroatom_me",
+    "explicit_methyl",
+    "terminal_carbons",
+    "label_bond_compensation",
 })
+
+_ALLOWED_TERMINAL_CARBONS = frozenset({"skeletal", "hetero_me", "all_me", "alkene_ch2", "all"})
+_ALLOWED_INTENT_BOND_STYLES = frozenset({"wavy", "wedge", "hash", "bold", "dashed", "dash", "solid", "plain"})
 
 _INTENT_ALLOWED_KEYS = frozenset({
     "style_pack",
@@ -399,6 +405,7 @@ _INTENT_ALLOWED_KEYS = frozenset({
     "style_role",
     "color",
     "abbreviate",
+    "abbreviate_exclude",
     "balls",
     "substituent_spheres",
     "markush_protect",
@@ -414,6 +421,11 @@ _INTENT_ALLOWED_KEYS = frozenset({
     "transform",
     "fold_hint",
     "explicit_heteroatom_me",
+    "explicit_methyl",
+    "terminal_carbons",
+    "label_bond_compensation",
+    "bond_styles",
+    "wavy_anomeric",
     "layout_policy",
     "highlights",
     "highlight_atoms",
@@ -669,7 +681,7 @@ _CYCLE_NODE_ALLOWED_KEYS = frozenset({
     "style_role", "balls", "substituent_spheres", "markush_protect", "oxocarbenium_conformer", "conformer",
     "bracketed", "bracket", "bracket_charge", "bracket_style",
     "style_overrides", "scaffolds", "alkyne_dir",
-    "transform", "fold_hint", "explicit_heteroatom_me", "face_toward", "highlight_atoms", "highlight_rings", "flip_label",
+    "transform", "fold_hint", "explicit_heteroatom_me", "explicit_methyl", "terminal_carbons", "label_bond_compensation", "abbreviate_exclude", "bond_styles", "wavy_anomeric", "face_toward", "highlight_atoms", "highlight_rings", "flip_label",
     "inherit_pose", "hero_bond",
     "intent", "display_intent", "angle_deg",
 })
@@ -679,7 +691,7 @@ _SUBBLOCK_ALLOWED_KEYS = frozenset({
     "bracketed", "bracket", "bracket_charge", "bracket_style",
     "highlights", "highlight_atoms", "highlight_rings", "hero_bond", "flip_label",
     "annotations", "face_toward", "orientations", "children",
-    "transform", "fold_hint", "explicit_heteroatom_me",
+    "transform", "fold_hint", "explicit_heteroatom_me", "explicit_methyl", "terminal_carbons", "label_bond_compensation", "abbreviate_exclude", "bond_styles", "wavy_anomeric",
     "align_rules", "align_groups", "distribute_rules", "distribute_groups",
     "style_role", "style_overrides", "scaffolds", "alkyne_dir",
     "color", "intent", "display_intent", "panel_label", "panel_header", "label", "title", "max_box_width_bl",
@@ -770,7 +782,7 @@ _SCOPE_NESTED_ITEM_ALLOWED_KEYS = frozenset({
     "balls", "substituent_spheres", "markush_protect", "oxocarbenium_conformer", "conformer",
     "bracketed", "bracket", "bracket_charge", "bracket_style",
     "style_overrides", "scaffolds", "alkyne_dir",
-    "transform", "fold_hint", "explicit_heteroatom_me", "face_toward", "highlight_atoms", "highlight_rings", "flip_label",
+    "transform", "fold_hint", "explicit_heteroatom_me", "explicit_methyl", "terminal_carbons", "label_bond_compensation", "abbreviate_exclude", "bond_styles", "wavy_anomeric", "protect", "face_toward", "highlight_atoms", "highlight_rings", "flip_label",
     "inherit_pose", "hero_bond",
     "intent", "display_intent", "panel_label", "panel_header", "label", "max_box_width_bl",
 })
@@ -849,10 +861,25 @@ def _validate_style_overrides(raw: Any, *, path: str = "style_overrides") -> Opt
             if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0.0:
                 raise ValueError(f"Field '{path}.{k}' must be a positive number.")
             out[k] = float(v)
-        elif k in ("tight_canvas", "minimal_thesis", "cycle_box_nodes", "cycle_show_center_title", "suppress_decorations", "explicit_heteroatom_me"):
+        elif k in ("tight_canvas", "minimal_thesis", "cycle_box_nodes", "cycle_show_center_title", "suppress_decorations", "explicit_heteroatom_me", "explicit_methyl"):
             if not isinstance(v, bool):
                 raise ValueError(f"Field '{path}.{k}' must be a bool.")
             out[k] = v
+        elif k == "terminal_carbons":
+            tc = str(v).strip().lower()
+            if tc not in _ALLOWED_TERMINAL_CARBONS:
+                raise ValueError(
+                    f"Invalid terminal_carbons {v!r} in '{path}.terminal_carbons'; "
+                    f"expected one of {sorted(_ALLOWED_TERMINAL_CARBONS)}."
+                )
+            out[k] = tc
+        elif k == "label_bond_compensation":
+            if isinstance(v, bool):
+                out[k] = 0.12 if v else 0.0
+            elif isinstance(v, (int, float)) and 0.0 <= float(v) <= 0.25:
+                out[k] = float(v)
+            else:
+                raise ValueError(f"Field '{path}.{k}' must be a bool or float in [0.0, 0.25].")
         elif k in ("label_font_name", "caption_font_name"):
             if not isinstance(v, str) or not v.strip():
                 raise ValueError(f"Field '{path}.{k}' must be a non-empty string.")
@@ -1876,6 +1903,63 @@ def normalize_and_validate_intent(data: Optional[Dict[str, Any]], *, path: str =
     if "explicit_heteroatom_me" in out and out["explicit_heteroatom_me"] is not None:
         if not isinstance(out["explicit_heteroatom_me"], bool):
             raise ValueError(f"Field '{path}.explicit_heteroatom_me' must be a bool.")
+    if "explicit_methyl" in out and out["explicit_methyl"] is not None:
+        if not isinstance(out["explicit_methyl"], bool):
+            raise ValueError(f"Field '{path}.explicit_methyl' must be a bool.")
+        if out["explicit_methyl"] and not out.get("terminal_carbons"):
+            out["terminal_carbons"] = "all_me"
+    if "terminal_carbons" in out and out["terminal_carbons"] is not None:
+        tc_val = str(out["terminal_carbons"]).strip().lower()
+        if tc_val not in _ALLOWED_TERMINAL_CARBONS:
+            raise ValueError(
+                f"Invalid terminal_carbons {out['terminal_carbons']!r} in '{path}.terminal_carbons'; "
+                f"expected one of {sorted(_ALLOWED_TERMINAL_CARBONS)}."
+            )
+        out["terminal_carbons"] = tc_val
+    if "label_bond_compensation" in out and out["label_bond_compensation"] is not None:
+        lbc_raw = out["label_bond_compensation"]
+        if isinstance(lbc_raw, bool):
+            out["label_bond_compensation"] = 0.12 if lbc_raw else 0.0
+        elif isinstance(lbc_raw, (int, float)) and 0.0 <= float(lbc_raw) <= 0.25:
+            out["label_bond_compensation"] = float(lbc_raw)
+        else:
+            raise ValueError(f"Field '{path}.label_bond_compensation' must be a bool or float in [0.0, 0.25].")
+    if "abbreviate_exclude" in out and out["abbreviate_exclude"] is not None:
+        raw_ex = out["abbreviate_exclude"]
+        if isinstance(raw_ex, str):
+            ex_list = [raw_ex]
+        elif isinstance(raw_ex, (list, tuple, set)):
+            ex_list = [str(x).strip() for x in raw_ex if str(x).strip()]
+        else:
+            raise ValueError(f"Field '{path}.abbreviate_exclude' must be a list of group names.")
+        out["abbreviate_exclude"] = ex_list
+        abbr_cur = dict(out.get("abbreviate") or {"auto_fold": True, "expand": [], "force_abbreviate": {}})
+        exp_cur = list(abbr_cur.get("expand") or [])
+        for x_ex in ex_list:
+            if x_ex not in exp_cur:
+                exp_cur.append(x_ex)
+        abbr_cur["expand"] = exp_cur
+        out["abbreviate"] = abbr_cur
+    if "bond_styles" in out and out["bond_styles"] is not None:
+        if not isinstance(out["bond_styles"], dict):
+            raise ValueError(f"Field '{path}.bond_styles' must be a dict mapping site -> style.")
+        bs_clean: Dict[str, str] = {}
+        for bk_s, bv_s in out["bond_styles"].items():
+            st_l = str(bv_s).strip().lower()
+            if st_l not in _ALLOWED_INTENT_BOND_STYLES:
+                raise ValueError(
+                    f"Invalid bond style {bv_s!r} for '{path}.bond_styles.{bk_s}'; "
+                    f"expected one of {sorted(_ALLOWED_INTENT_BOND_STYLES)}."
+                )
+            bs_clean[str(bk_s).strip()] = st_l
+        out["bond_styles"] = bs_clean
+    if "wavy_anomeric" in out and out["wavy_anomeric"] is not None:
+        if not isinstance(out["wavy_anomeric"], bool):
+            raise ValueError(f"Field '{path}.wavy_anomeric' must be a bool.")
+        if out["wavy_anomeric"]:
+            bs_m = dict(out.get("bond_styles") or {})
+            bs_m.setdefault("C1", "wavy")
+            out["bond_styles"] = bs_m
     if "face_toward" in out and out["face_toward"] is not None:
         out["face_toward"] = _validate_face_toward_value(out["face_toward"], path=f"{path}.face_toward")
     if "highlight_atoms" in out and out["highlight_atoms"] is not None:
@@ -1946,6 +2030,12 @@ class DisplayIntent:
     transform: Optional[str] = None
     fold_hint: Optional[str] = None
     explicit_heteroatom_me: Optional[bool] = None
+    explicit_methyl: Optional[bool] = None
+    terminal_carbons: Optional[str] = None
+    label_bond_compensation: Optional[float] = None
+    abbreviate_exclude: Optional[List[str]] = None
+    bond_styles: Optional[Dict[str, str]] = None
+    wavy_anomeric: Optional[bool] = None
     layout_policy: Optional[str] = None
     highlights: List[Dict[str, Any]] = field(default_factory=list)
     highlight_atoms: Optional[Any] = None
@@ -1962,9 +2052,33 @@ class DisplayIntent:
     def __post_init__(self) -> None:
         if self.conformer is None and self.oxocarbenium_conformer is not None:
             self.conformer = self.oxocarbenium_conformer
+        if self.explicit_methyl and not self.terminal_carbons:
+            self.terminal_carbons = "all_me"
+        elif self.explicit_heteroatom_me and not self.terminal_carbons:
+            self.terminal_carbons = "hetero_me"
+        if self.wavy_anomeric:
+            bs = dict(self.bond_styles or {})
+            bs.setdefault("C1", "wavy")
+            self.bond_styles = bs
+        if self.abbreviate_exclude:
+            abbr = dict(self.abbreviate or {"auto_fold": True, "expand": [], "force_abbreviate": {}})
+            exp_l = list(abbr.get("expand") or [])
+            for item_ex in self.abbreviate_exclude:
+                if item_ex not in exp_l:
+                    exp_l.append(item_ex)
+            abbr["expand"] = exp_l
+            self.abbreviate = abbr
         if self.explicit_heteroatom_me is not None:
             so = dict(self.style_overrides or {})
             so.setdefault("explicit_heteroatom_me", bool(self.explicit_heteroatom_me))
+            self.style_overrides = so
+        if self.terminal_carbons is not None:
+            so = dict(self.style_overrides or {})
+            so.setdefault("terminal_carbons", str(self.terminal_carbons))
+            self.style_overrides = so
+        if self.label_bond_compensation is not None:
+            so = dict(self.style_overrides or {})
+            so.setdefault("label_bond_compensation", float(self.label_bond_compensation))
             self.style_overrides = so
 
     @classmethod
@@ -2005,6 +2119,12 @@ class DisplayIntent:
             transform=clean.get("transform"),
             fold_hint=clean.get("fold_hint"),
             explicit_heteroatom_me=clean.get("explicit_heteroatom_me"),
+            explicit_methyl=clean.get("explicit_methyl"),
+            terminal_carbons=clean.get("terminal_carbons"),
+            label_bond_compensation=clean.get("label_bond_compensation"),
+            abbreviate_exclude=list(clean["abbreviate_exclude"]) if clean.get("abbreviate_exclude") is not None else None,
+            bond_styles=dict(clean["bond_styles"]) if isinstance(clean.get("bond_styles"), dict) else None,
+            wavy_anomeric=clean.get("wavy_anomeric"),
             layout_policy=clean.get("layout_policy"),
             highlights=list(clean.get("highlights", [])),
             highlight_atoms=ha_val,
@@ -2487,3 +2607,146 @@ def verify_ir(ir: ChemIR) -> Dict[str, Any]:
         "chiral_table": chiral_table,
         "issues": issues,
     }
+
+
+def ir_apply_protect_oh(
+    ir: ChemIR,
+    pg: str,
+    *,
+    keep_atom_ids: Optional[Set[str]] = None,
+) -> ChemIR:
+    """Cap all terminal free -OH groups in a ChemIR with a protecting group or generic symbol (e.g. 'R', 'PG', 'TES').
+
+    Attaches a dummy atom `[* label=core_pg]` to each degree-1 neutral single-bonded hydroxyl oxygen on carbon.
+    Native `fold_superatoms` then folds `O-[* label=X]` into reversible `OX`/`XO` fragments (e.g. `OR`/`RO`,
+    `OPG`/`PGO`, `OTES`/`TESO`) with full layout collision awareness and Gate 1 compatibility on monomers and oligosaccharides.
+    """
+    raw_pg = str(pg or "").strip()
+    if not raw_pg:
+        return ir
+    core_pg = raw_pg[1:] if (len(raw_pg) >= 2 and raw_pg[0] == "O" and raw_pg[1].isupper()) else raw_pg
+    if not core_pg:
+        return ir
+
+    keep_set = set(keep_atom_ids or ())
+    amap = {a.id: a for a in ir.atoms}
+    adj_b: Dict[str, List[Tuple[str, BondIR]]] = {a.id: [] for a in ir.atoms}
+    for b in ir.bonds:
+        if b.a in adj_b and b.b in adj_b:
+            adj_b[b.a].append((b.b, b))
+            adj_b[b.b].append((b.a, b))
+
+    new_atoms = list(ir.atoms)
+    new_bonds = list(ir.bonds)
+    existing_aids = {a.id for a in new_atoms}
+    existing_bids = {b.id for b in new_bonds}
+    next_a_idx = len(new_atoms) + 1
+    next_b_idx = len(new_bonds) + 1
+    capped = 0
+
+    for a in ir.atoms:
+        if (
+            a.element != "O"
+            or a.charge != 0
+            or a.radical != 0
+            or a.label
+            or a.id in keep_set
+        ):
+            continue
+        inc = adj_b.get(a.id, [])
+        if len(inc) != 1:
+            continue
+        par_id, bd = inc[0]
+        if par_id in keep_set:
+            continue
+        if bd.kind != "covalent" or abs(float(bd.order or 1.0) - 1.0) > 0.15:
+            continue
+        par_a = amap.get(par_id)
+        if par_a is None or par_a.element != "C":
+            continue
+        while f"a_pg_{next_a_idx}" in existing_aids:
+            next_a_idx += 1
+        while f"b_pg_{next_b_idx}" in existing_bids:
+            next_b_idx += 1
+        dum_id = f"a_pg_{next_a_idx}"
+        bnd_id = f"b_pg_{next_b_idx}"
+        existing_aids.add(dum_id)
+        existing_bids.add(bnd_id)
+        next_a_idx += 1
+        next_b_idx += 1
+        new_atoms.append(AtomIR(id=dum_id, element="*", label=core_pg))
+        new_bonds.append(BondIR(id=bnd_id, a=a.id, b=dum_id, order=1.0))
+        capped += 1
+
+    if capped == 0:
+        return ir
+
+    # Clear explicit_h on newly etherified oxygens and drop stale closed-shell SMILES/InChIKey
+    ether_o_ids = {b.a for b in new_bonds[len(ir.bonds):]}
+    clean_atoms = [
+        AtomIR(
+            id=a.id,
+            element=a.element,
+            charge=a.charge,
+            radical=a.radical,
+            isotope=a.isotope,
+            explicit_h=(0 if a.id in ether_o_ids else a.explicit_h),
+            label=a.label,
+            role=a.role,
+            x=a.x,
+            y=a.y,
+        )
+        for a in new_atoms
+    ]
+    new_ident = {k: v for k, v in (ir.identity or {}).items() if k in ("id", "name")}
+    out_ir = ChemIR(
+        atoms=clean_atoms,
+        bonds=new_bonds,
+        stereo=list(ir.stereo),
+        groups=list(ir.groups),
+        motifs=list(ir.motifs),
+        identity=new_ident,
+        issues=list(ir.issues),
+        provenance=dict(ir.provenance),
+    )
+    verify_ir(out_ir)
+    return out_ir
+
+
+def ir_clear_anomeric_stereo(ir: ChemIR) -> ChemIR:
+    """Clear tetrahedral stereochemistry on pyranose/furanose C1 anomeric center(s) for α/β wavy mixtures.
+
+    Preserves all other ring stereocenters (C2–C5) and recomputes canonical IR identity so Gate 1,
+    scaffold layout, and CDXML Wavy output remain 100% chemically truthful and consistent.
+    """
+    try:
+        from ..scaffolds import default_scaffold_registry
+        hits = default_scaffold_registry().match_all(ir)
+    except Exception:
+        hits = []
+    c1_ids: Set[str] = {
+        sm.atom_map["C1"]
+        for _, sm in hits
+        if sm.plugin_name in ("pyranose", "furanose") and "C1" in sm.atom_map
+    }
+    if not c1_ids:
+        return ir
+    new_stereo = [
+        s for s in (ir.stereo or ())
+        if not (s.kind == "tetrahedral" and s.atoms and s.atoms[0] in c1_ids)
+    ]
+    if len(new_stereo) == len(ir.stereo or ()):
+        return ir
+    new_ident = {k: v for k, v in (ir.identity or {}).items() if k in ("id", "name")}
+    out_ir = ChemIR(
+        atoms=list(ir.atoms),
+        bonds=list(ir.bonds),
+        stereo=new_stereo,
+        groups=list(ir.groups),
+        motifs=list(ir.motifs),
+        identity=new_ident,
+        issues=list(ir.issues),
+        provenance=dict(ir.provenance),
+    )
+    verify_ir(out_ir)
+    return out_ir

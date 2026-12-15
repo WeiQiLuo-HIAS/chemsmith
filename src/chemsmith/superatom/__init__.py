@@ -6,6 +6,8 @@ from .fragment_engine import (
     FoldedResult,
     build_fragment_subgraph,
     compute_superatom_text_layout,
+    default_abbreviation_registry,
+    expand_abbreviate_exclude,
     fold_superatoms,
 )
 
@@ -15,5 +17,7 @@ __all__ = [
     "FoldedResult",
     "build_fragment_subgraph",
     "compute_superatom_text_layout",
+    "default_abbreviation_registry",
+    "expand_abbreviate_exclude",
     "fold_superatoms",
 ]

@@ -15,6 +15,8 @@ from .core.ir import (
     INTENT_KEYS,
     SCENE_TOPLEVEL_OVERRIDE_KEYS,
     ZERO_MOLECULE_SCENE_KINDS,
+    ir_apply_protect_oh,
+    ir_clear_anomeric_stereo,
     ir_from_generic_haworth,
     ir_from_smiles,
     reject_unknown_keys,
@@ -87,6 +89,15 @@ _ITEM_ALLOWED_KEYS = frozenset({
     "alkyne_dir",
     "transform",
     "fold_hint",
+    "explicit_heteroatom_me",
+    "explicit_methyl",
+    "terminal_carbons",
+    "label_bond_compensation",
+    "abbreviate",
+    "abbreviate_exclude",
+    "bond_styles",
+    "wavy_anomeric",
+    "protect",
     "face_toward",
     "highlight_atoms",
     "highlight_rings",
@@ -135,10 +146,25 @@ def resolve_item_ir(
         raw = spec["ir"]
         return raw if isinstance(raw, ChemIR) else ir_from_dict(raw)
     if "sugar_spec" in spec and spec["sugar_spec"] is not None:
-        return compile_sugar_spec(spec["sugar_spec"])
-    if "smiles" in spec and spec["smiles"]:
-        return ir_from_smiles(str(spec["smiles"]))
-    raise ValueError("Item must specify one of 'smiles', 'sugar_spec', 'ir', 'generic_haworth', or 'clone'.")
+        out_ir = compile_sugar_spec(spec["sugar_spec"])
+    elif "smiles" in spec and spec["smiles"]:
+        out_ir = ir_from_smiles(str(spec["smiles"]))
+    else:
+        raise ValueError("Item must specify one of 'smiles', 'sugar_spec', 'ir', 'generic_haworth', or 'clone'.")
+    prot_spec = spec.get("protect")
+    if prot_spec is not None and str(prot_spec).strip():
+        p_s = str(prot_spec).strip()
+        # Only cap free -OH when not a Markush "(OPG)n" crossing pattern
+        if "(" not in p_s and ")" not in p_s:
+            out_ir = ir_apply_protect_oh(out_ir, p_s)
+    bs_spec = spec.get("bond_styles") if isinstance(spec.get("bond_styles"), dict) else {}
+    want_wavy_c1 = bool(spec.get("wavy_anomeric")) or any(
+        str(k).strip().lower() in ("c1", "anomeric") and str(v).strip().lower() == "wavy"
+        for k, v in bs_spec.items()
+    )
+    if want_wavy_c1:
+        out_ir = ir_clear_anomeric_stereo(out_ir)
+    return out_ir
 
 
 def _parse_text_payload(raw_text: str) -> Dict[str, Any]:
@@ -252,6 +278,14 @@ def normalize_item_captions(
                 "alkyne_dir",
                 "transform",
                 "fold_hint",
+                "explicit_heteroatom_me",
+                "explicit_methyl",
+                "terminal_carbons",
+                "label_bond_compensation",
+                "abbreviate",
+                "abbreviate_exclude",
+                "bond_styles",
+                "wavy_anomeric",
                 "face_toward",
                 "highlight_atoms",
                 "highlight_rings",

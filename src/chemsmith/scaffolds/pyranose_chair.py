@@ -519,35 +519,161 @@ def _dist(a: Tuple[float, float], b: Tuple[float, float]) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
+def _detect_up_down_analytic(
+    mol: Chem.Mol,
+    ring_ordered: List[int],  # [O5/O4, C1, C2, ...] clockwise viewed from UP
+) -> Tuple[Dict[int, List[Tuple[int, bool]]], List[int]]:
+    """O(1) deterministic topological tetrahedral parity for UP/DOWN of ring substituents.
+
+    Returns (resolved_map, unresolved_ring_carbons) where unresolved_ring_carbons are ring
+    atoms that have heavy exocyclic substituents but no explicit tetrahedral chiral tag.
+    """
+    ring_len = len(ring_ordered)
+    ring_set = set(ring_ordered)
+    res: Dict[int, List[Tuple[int, bool]]] = {}
+    unresolved: List[int] = []
+    for k in range(1, ring_len):
+        c = ring_ordered[k]
+        atom = mol.GetAtomWithIdx(c)
+        nbrs = [b.GetOtherAtomIdx(c) for b in atom.GetBonds()]
+        heavy_exos = [
+            nb for nb in nbrs
+            if nb not in ring_set and mol.GetAtomWithIdx(nb).GetAtomicNum() > 1
+        ]
+        if not heavy_exos:
+            res[c] = []
+            continue
+        tag = atom.GetChiralTag()
+        if tag not in (Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW):
+            unresolved.append(c)
+            continue
+        prev_idx = ring_ordered[(k - 1) % ring_len]
+        next_idx = ring_ordered[(k + 1) % ring_len]
+        if len(nbrs) == 3 and atom.GetTotalNumHs() >= 1:
+            nbrs4 = [nbrs[0], -1, nbrs[1], nbrs[2]]
+        elif len(nbrs) == 4:
+            nbrs4 = list(nbrs)
+        else:
+            unresolved.append(c)
+            continue
+        exo_all = [x for x in nbrs4 if x not in ring_set]
+        if len(exo_all) != 2 or prev_idx not in nbrs4 or next_idx not in nbrs4:
+            unresolved.append(c)
+            continue
+        e0, e1 = exo_all[0], exo_all[1]
+        target = [prev_idx, next_idx, e0, e1]
+        pos = {v: i for i, v in enumerate(nbrs4)}
+        perm = [pos[v] for v in target]
+        inversions = (
+            (1 if perm[0] > perm[1] else 0)
+            + (1 if perm[0] > perm[2] else 0)
+            + (1 if perm[0] > perm[3] else 0)
+            + (1 if perm[1] > perm[2] else 0)
+            + (1 if perm[1] > perm[3] else 0)
+            + (1 if perm[2] > perm[3] else 0)
+        )
+        is_cw_on_target = (tag == Chem.ChiralType.CHI_TETRAHEDRAL_CW) ^ ((inversions & 1) == 1)
+        e0_is_up = not is_cw_on_target
+        exo_list: List[Tuple[int, bool]] = []
+        for idx_e, is_up in ((e0, e0_is_up), (e1, not e0_is_up)):
+            if idx_e == -1 or mol.GetAtomWithIdx(idx_e).GetAtomicNum() == 1:
+                continue
+            exo_list.append((idx_e, is_up))
+        res[c] = exo_list
+    return res, unresolved
+
+
+def _build_local_ring_crop(
+    mol: Chem.Mol,
+    ring_ordered: List[int],
+) -> Tuple[Optional[Chem.Mol], Dict[int, int]]:
+    """Extract only the ring atoms + direct 1-hop exocyclic neighbors (<= 14 atoms) for fast 3D fallback."""
+    ring_set = set(ring_ordered)
+    keep_old: List[int] = list(ring_ordered)
+    keep_set = set(keep_old)
+    for r_ix in ring_ordered:
+        a = mol.GetAtomWithIdx(r_ix)
+        for b in a.GetBonds():
+            nb = b.GetOtherAtomIdx(r_ix)
+            if nb not in keep_set and mol.GetAtomWithIdx(nb).GetAtomicNum() > 1:
+                keep_set.add(nb)
+                keep_old.append(nb)
+    old_to_new: Dict[int, int] = {}
+    rw = Chem.RWMol()
+    for old_ix in keep_old:
+        oa = mol.GetAtomWithIdx(old_ix)
+        na = Chem.Atom(oa.GetAtomicNum() if oa.GetAtomicNum() > 0 else 6)
+        na.SetFormalCharge(oa.GetFormalCharge())
+        if old_ix in ring_set:
+            na.SetNoImplicit(oa.GetNoImplicit())
+            na.SetNumExplicitHs(oa.GetNumExplicitHs())
+        old_to_new[old_ix] = rw.AddAtom(na)
+    added_bonds: Set[Tuple[int, int]] = set()
+    for old_ix in ring_ordered:
+        oa = mol.GetAtomWithIdx(old_ix)
+        for b in oa.GetBonds():
+            nb = b.GetOtherAtomIdx(old_ix)
+            if nb not in old_to_new:
+                continue
+            key = (min(old_ix, nb), max(old_ix, nb))
+            if key in added_bonds:
+                continue
+            added_bonds.add(key)
+            rw.AddBond(old_to_new[old_ix], old_to_new[nb], b.GetBondType())
+    # Preserve chiral tags on ring carbons matching exact original bond order
+    for old_ix in ring_ordered:
+        oa = mol.GetAtomWithIdx(old_ix)
+        tag = oa.GetChiralTag()
+        if tag not in (Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW):
+            continue
+        na = rw.GetAtomWithIdx(old_to_new[old_ix])
+        old_nbrs = [b.GetOtherAtomIdx(old_ix) for b in oa.GetBonds() if b.GetOtherAtomIdx(old_ix) in old_to_new]
+        new_nbrs = [b.GetOtherAtomIdx(old_to_new[old_ix]) for b in na.GetBonds()]
+        mapped_old = [old_to_new[x] for x in old_nbrs]
+        if len(mapped_old) == len(new_nbrs) and set(mapped_old) == set(new_nbrs):
+            pos = {v: i for i, v in enumerate(mapped_old)}
+            perm = [pos[v] for v in new_nbrs]
+            inv = sum(1 for i in range(len(perm)) for j in range(i + 1, len(perm)) if perm[i] > perm[j])
+            eff_tag = (
+                (Chem.ChiralType.CHI_TETRAHEDRAL_CCW if tag == Chem.ChiralType.CHI_TETRAHEDRAL_CW else Chem.ChiralType.CHI_TETRAHEDRAL_CW)
+                if (inv & 1) else tag
+            )
+            na.SetChiralTag(eff_tag)
+    sub = rw.GetMol()
+    try:
+        Chem.SanitizeMol(sub)
+        return sub, old_to_new
+    except Exception:
+        return None, {}
+
+
 def _detect_up_down_via_3d_embed(
     mol: Chem.Mol,
     ring_ordered: List[int],  # [O5, C1, C2, C3, C4, C5]
     id_to_idx: Dict[str, int],
 ) -> Dict[int, List[Tuple[int, bool]]]:
-    """Use one bounded 3D embed + ring surface normal to read exact UP/DOWN per ring carbon."""
-    ring_set = set(ring_ordered)
-    m3 = Chem.AddHs(Chem.Mol(mol))
+    """Read exact UP/DOWN per ring carbon in O(1) via tetrahedral parity, with bounded <=14-atom local 3D fallback."""
+    res, unresolved = _detect_up_down_analytic(mol, ring_ordered)
+    if not unresolved:
+        return res
+
+    # Only ring carbons lacking explicit chiral tags need a geometric fallback.
+    # Run 3D embed strictly on the <=14-atom cropped ring (NEVER on full 200-atom TES/oligosaccharide molecules!).
+    sub, old_to_new = _build_local_ring_crop(mol, ring_ordered)
+    embed_mol = sub if sub is not None else mol
+    idx_map = old_to_new if sub is not None else {i: i for i in range(mol.GetNumAtoms())}
+
+    m3 = Chem.AddHs(Chem.Mol(embed_mol))
     params = AllChem.ETKDGv3()
     params.randomSeed = 42
-    params.maxIterations = 50
+    params.maxIterations = 40
     rc = AllChem.EmbedMolecule(m3, params)
     if rc != 0:
-        # Fallback: strip external non-ring chiral tags (ring UP/DOWN parity depends strictly on ring chiral tags)
-        m_local = Chem.Mol(mol)
-        for atom_l in m_local.GetAtoms():
-            if atom_l.GetIdx() not in ring_set and atom_l.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED:
-                atom_l.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
-        m3 = Chem.AddHs(m_local)
-        p_loc = AllChem.ETKDGv3()
-        p_loc.randomSeed = 42
-        p_loc.maxIterations = 50
-        rc = AllChem.EmbedMolecule(m3, p_loc)
-        if rc != 0:
-            p_loc.useRandomCoords = True
-            p_loc.maxIterations = 50
-            rc = AllChem.EmbedMolecule(m3, p_loc)
+        params.useRandomCoords = True
+        params.maxIterations = 40
+        rc = AllChem.EmbedMolecule(m3, params)
     if rc != 0:
-        return {}
+        return res
     conf = m3.GetConformer()
 
     def p3(ix: int) -> Tuple[float, float, float]:
@@ -560,30 +686,29 @@ def _detect_up_down_via_3d_embed(
     def dot(a, b):
         return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
-    def sub(a, b):
+    def sub_v(a, b):
         return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
     ring_len = len(ring_ordered)
     ring_set = set(ring_ordered)
-    res: Dict[int, List[Tuple[int, bool]]] = {}
+    unresolved_set = set(unresolved)
     for k in range(1, ring_len):
         c = ring_ordered[k]
-        p_prev = p3(ring_ordered[(k - 1) % ring_len])
-        p_c = p3(c)
-        p_next = p3(ring_ordered[(k + 1) % ring_len])
-        # For clockwise order viewed from UP (O5 -> C1 -> C2 -> C3 -> C4 -> C5),
-        # v_prev x u_next points UP (+normal).
-        normal = cross(sub(p_prev, p_c), sub(p_next, p_c))
+        if c not in unresolved_set:
+            continue
+        p_prev = p3(idx_map[ring_ordered[(k - 1) % ring_len]])
+        p_c = p3(idx_map[c])
+        p_next = p3(idx_map[ring_ordered[(k + 1) % ring_len]])
+        normal = cross(sub_v(p_prev, p_c), sub_v(p_next, p_c))
         exo_list: List[Tuple[int, bool]] = []
-        atom = m3.GetAtomWithIdx(c)
+        atom = mol.GetAtomWithIdx(c)
         for b in atom.GetBonds():
             nb = b.GetOtherAtom(atom).GetIdx()
-            if nb in ring_set:
+            if nb in ring_set or mol.GetAtomWithIdx(nb).GetAtomicNum() == 1:
                 continue
-            if m3.GetAtomWithIdx(nb).GetAtomicNum() == 1:
-                continue
-            d = dot(sub(p3(nb), p_c), normal)
-            exo_list.append((nb, d > 0.0))
+            if nb in idx_map:
+                d = dot(sub_v(p3(idx_map[nb]), p_c), normal)
+                exo_list.append((nb, d > 0.0))
         res[c] = exo_list
     return res
 
