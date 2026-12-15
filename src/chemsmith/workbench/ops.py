@@ -9,15 +9,100 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from .canvas import Canvas, GroupHandle, HandleLike, ItemHandle
 from .mol import Mol
 
-_KNOWN_OPS: Tuple[str, ...] = (
-    "stamp", "clone", "markush", "protect_oh", "swap_group", "clear_site", "clear_charge",
-    "attach", "set_label", "set_label_just", "recolor", "dim", "show_terminal_me", "decorate",
-    "truncate",
-    "flip_h", "flip_v", "flip_chair", "rotate", "place", "move", "set_text", "set_style",
-    "set_role", "remove", "align", "distribute", "group", "bracket", "arrow", "step",
-    "curved_arrow", "arc_arrow", "branch_at", "branch_from", "text", "divider", "box",
-    "sphere", "fragment_badge", "table",
+WORKBENCH_OP_GROUPS: Dict[str, Tuple[str, ...]] = {
+    "mol_build": ("stamp", "clone"),
+    "mol_edit": (
+        "markush",
+        "protect_oh",
+        "swap_group",
+        "clear_site",
+        "clear_charge",
+        "attach",
+        "set_label",
+        "set_label_just",
+        "set_bond",
+        "recolor",
+        "dim",
+        "show_terminal_me",
+        "decorate",
+        "truncate",
+    ),
+    "mol_pose": ("flip_h", "flip_v", "flip_chair", "rotate"),
+    "canvas_layout": (
+        "place",
+        "move",
+        "align",
+        "distribute",
+        "group",
+        "set_text",
+        "set_style",
+        "set_role",
+        "remove",
+    ),
+    "canvas_draw": (
+        "step",
+        "arrow",
+        "curved_arrow",
+        "arc_arrow",
+        "branch_at",
+        "branch_from",
+        "bracket",
+        "text",
+        "divider",
+        "box",
+        "sphere",
+        "fragment_badge",
+        "table",
+    ),
+}
+
+WORKBENCH_OPS: Tuple[str, ...] = tuple(
+    op_name for group in WORKBENCH_OP_GROUPS.values() for op_name in group
 )
+_KNOWN_OPS: Tuple[str, ...] = WORKBENCH_OPS
+
+
+def get_workbench_catalog() -> Dict[str, Any]:
+    """Return on-demand catalog of Workbench ops and composable Python Canvas/Mol primitives."""
+    return {
+        "python_import": "from chemsmith.workbench import Canvas, Mol, get_builtin_gallery_paths",
+        "presets": {
+            "paper": "Default publication scale (bond_length=25.2 pt, no fixed width frame)",
+            "thesis_a4": "Word/A4 manuscript preset with 1300 pt invisible white locking frame",
+            "slide_16_9": "16:9 presentation slide preset (1056x594 pt, larger 17 pt captions)",
+            "custom": "Custom canvas metrics and explicit frame_width_pt",
+        },
+        "ops": list(WORKBENCH_OPS),
+        "ops_by_group": {k: list(v) for k, v in WORKBENCH_OP_GROUPS.items()},
+        "python_primitives": {
+            "Mol": [
+                "Mol.stamp(source, *, subs=None, conformer=None, protect=None, terminal_carbons=None, label_bond_compensation=None, wavy_anomeric=False, bond_styles=None, abbreviate_exclude=None, ...)",
+                "Mol.clone() / .inspect() / .sites() / .site(name)",
+                "Mol.attach(site, group, dir='eq'|'ax_down'|'ax_up'|'wavy'|deg, ...) / .swap_group(old, new) / .clear_site(site) / .clear_charge(site)",
+                "Mol.set_label(target, text) / .set_label_just(site, side) / .set_bond(site_or_pair, style)",
+                "Mol.protect_oh(pg) / .markush(label) / .truncate(...) / .decorate(...) / .show_terminal_me(...)",
+                "Mol.flip_h() / .flip_v() / .flip_chair(conformer=None) / .rotate(deg) / .recolor(color) / .dim()",
+            ],
+            "Canvas": [
+                "Canvas(preset='paper'|'thesis_a4'|'slide_16_9', frame_width_pt=None, white_frame=True) / Canvas.for_slide(...) / Canvas.from_cdxml(path) / Canvas.from_doc(path)",
+                "Canvas.place(mol, *, name=None, at=..., right_of=..., align_ring_y=..., ...) / .move(h, dx, dy) / .align(handles, mode) / .distribute(handles, axis) / .group(items)",
+                "Canvas.step(src, next_mol, *, above=None, below=None, ...) / .arrow(src, dst, style=...) / .curved_arrow(...) / .arc_arrow(...) / .branch_at(arc, t, ...)",
+                "Canvas.bracket(targets, ...) / .text(...) / .divider(...) / .box(...) / .sphere(...) / .fragment_badge(...) / .table(...)",
+                "Canvas.save(out_cdxml, emit_cdx=True, emit_png=True, emit_svg=False, emit_doc=False)",
+            ],
+        },
+        "minimal_ops_example": {
+            "preset": "thesis_a4",
+            "ops": [
+                {"op": "stamp", "as": "m1", "template": "alpha-D-Glcp", "subs": {"C1": "OMe", "C2": "OBn", "C3": "OBn", "C4": "OBn", "C6": "OBn"}},
+                {"op": "clone", "from": "m1", "as": "m2"},
+                {"op": "clear_site", "mol": "m2", "site": "C1"},
+                {"op": "attach", "mol": "m2", "site": "C1", "group": "OEt", "dir": "eq"},
+                {"op": "place", "mol": "m1", "as": "h1"},
+                {"op": "step", "from": "h1", "mol": "m2", "as": "h2", "above": "Cat. (5 mol%)", "below": "CH2Cl2, rt"},
+            ],
+        },
+    }
 
 
 def _resolve_handle(ref: Any, handles: Dict[str, HandleLike]) -> HandleLike:

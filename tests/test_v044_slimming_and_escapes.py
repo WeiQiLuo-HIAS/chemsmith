@@ -834,10 +834,13 @@ class TestV044RendererAndGeometryPrecision(unittest.TestCase):
             self.assertGreater(dy_dn, 0.0, f"alkyne_dir='down' should place C#C below phenyl centroid (dy={dy_dn:.2f})")
 
     def test_skill_md_slimmed_word_count(self) -> None:
-        """Slimmed SKILL.md stays concise (<= 1,300 words)."""
-        words = (ROOT / "SKILL.md").read_text(encoding="utf-8").split()
-        self.assertGreaterEqual(len(words), 400)
-        self.assertLessEqual(len(words), 1300, f"SKILL.md bloated to {len(words)} words (limit 1,300)")
+        """Progressive-disclosure SKILL.md stays a concise navigation card (<= 450 words, <= 50 lines)."""
+        text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        words = text.split()
+        lines = text.splitlines()
+        self.assertGreaterEqual(len(words), 180)
+        self.assertLessEqual(len(words), 450, f"SKILL.md bloated to {len(words)} words (limit 450)")
+        self.assertLessEqual(len(lines), 50, f"SKILL.md bloated to {len(lines)} lines (limit 50)")
 
 
 if __name__ == "__main__":

@@ -327,7 +327,8 @@ class TestUnifiedArchitecture(unittest.TestCase):
         self.assertIn("SKILL.md", readme)
         self.assertIn("thesis_clean", readme)
         self.assertIn("thesis_clean", readme_en)
-        self.assertIn("thesis_clean", skill_doc)
+        self.assertIn("chem_catalog", skill_doc)
+        self.assertIn("draw_workbench", skill_doc)
         self.assertIn("dsh-exoskeleton", readme)
         self.assertIn("dsh-exoskeleton", readme_en)
         self.assertIn("ShellMind", readme)
@@ -353,14 +354,14 @@ class TestUnifiedArchitecture(unittest.TestCase):
         pkg_meta = json.loads((ROOT / "dsh-bundle" / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_match.group(1), chemsmith.__version__)
         self.assertEqual(pkg_meta["version"], chemsmith.__version__)
-        self.assertEqual(chemsmith.__version__, "0.5.10")
+        self.assertEqual(chemsmith.__version__, "0.5.11")
         changelog_txt = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"## [{chemsmith.__version__}]", changelog_txt)
 
         # Dynamic abbreviation count sync across user/agent docs
         abbr_rows = json.loads((ROOT / "src" / "chemsmith" / "assets" / "standard" / "abbreviations.json").read_text(encoding="utf-8"))
         abbr_count = len(abbr_rows)
-        for rel in ("README.md", "README_EN.md", "AI_SETUP.md", "SKILL.md", "docs/BEGINNER_GUIDE_ZH.md"):
+        for rel in ("README.md", "README_EN.md", "AI_SETUP.md", "docs/BEGINNER_GUIDE_ZH.md"):
             doc_txt = (ROOT / rel).read_text(encoding="utf-8")
             self.assertIn(str(abbr_count), doc_txt, f"expected abbr count {abbr_count} in {rel}")
             for stale in ("60 个标准缩写", "68 built-in", "68 种"):

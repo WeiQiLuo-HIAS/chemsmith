@@ -36,6 +36,7 @@ from .playbooks import PLAYBOOK_GENRES, get_playbooks
 from .recipe import normalize_item_captions, render_recipe, resolve_item_ir
 from .scaffolds import RING_TEMPLATES
 from .stoich import compute_stoichiometry
+from .workbench.ops import WORKBENCH_OPS, get_workbench_catalog
 
 
 _CHEM_DRAW_KEYS = frozenset({
@@ -138,6 +139,7 @@ _DRAW_WORKBENCH_KEYS = frozenset({
 
 _CHEM_CATALOG_SECTIONS = frozenset({
     "all",
+    "workbench",
     "styles",
     "abbreviations",
     "templates",
@@ -300,38 +302,7 @@ _MCP_WORKBENCH_PRESET_ENUM: List[str] = [
     "custom",
 ]
 
-_MCP_WORKBENCH_OP_ENUM: List[str] = [
-    "stamp",
-    "clone",
-    "markush",
-    "clear_site",
-    "clear_charge",
-    "attach",
-    "set_label",
-    "recolor",
-    "dim",
-    "show_terminal_me",
-    "decorate",
-    "flip_h",
-    "flip_v",
-    "rotate",
-    "place",
-    "move",
-    "set_text",
-    "set_style",
-    "set_role",
-    "remove",
-    "step",
-    "bracket",
-    "arrow",
-    "curved_arrow",
-    "text",
-    "divider",
-    "table",
-    "align",
-    "distribute",
-    "group",
-]
+_MCP_WORKBENCH_OP_ENUM: List[str] = list(WORKBENCH_OPS)
 
 
 STARTER_CARDS: Dict[str, Dict[str, Any]] = {
@@ -766,6 +737,8 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                     f"Allowed sections: {', '.join(sorted(_CHEM_CATALOG_SECTIONS))}"
                 ),
             }
+        if sec == "workbench":
+            return {"ok": True, "workbench": get_workbench_catalog()}
         if sec == "playbooks":
             try:
                 return {"ok": True, "playbooks": get_playbooks(str(args.get("genre", "all")))}
@@ -847,6 +820,8 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
 
             out["playbook_genres"] = list(PLAYBOOK_GENRES)
             out["starter_names"] = list(STARTER_CARDS.keys())
+            out["workbench_op_count"] = len(WORKBENCH_OPS)
+            out["workbench_ops"] = list(WORKBENCH_OPS)
             prefs = load_preferences()
             out["learned_preference_count"] = len(prefs.get("rules") or [])
             if prefs.get("rules") or prefs.get("guidance"):
@@ -1242,6 +1217,7 @@ def selftest() -> Dict[str, Any]:
         cdxml_p = Path(tmp) / "selftest_glc.cdxml"
         wb_cdxml_p = Path(tmp) / "selftest_wb.cdxml"
         cat_res = dispatch_tool("chem_catalog", {"section": "all"})
+        wb_cat_res = dispatch_tool("chem_catalog", {"section": "workbench"})
         pb_res = dispatch_tool("chem_catalog", {"section": "playbooks", "genre": "all"})
         starters_res = dispatch_tool("chem_catalog", {"section": "starters"})
         stoich_res = dispatch_tool(
@@ -1340,8 +1316,10 @@ def selftest() -> Dict[str, Any]:
             and wb_cdxml_p.with_suffix(".cdx").is_file()
             and wb_cdxml_p.with_suffix(".png").is_file()
         )
+        wb_cat_ok = bool(wb_cat_res.get("ok") and (wb_cat_res.get("workbench") or {}).get("ops"))
         tools_ok = bool(
             cat_res.get("ok")
+            and wb_cat_ok
             and pb_ok
             and starters_ok
             and stoich_ok
@@ -1354,6 +1332,7 @@ def selftest() -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "ok": tools_ok,
             "catalog_styles": sorted((cat_res.get("styles") or {}).keys()),
+            "workbench_catalog_ok": wb_cat_ok,
             "playbook_genres": list(cat_res.get("playbook_genres") or []),
             "starter_names": list(starters_res.get("starter_names") or []),
             "playbooks_ok": pb_ok,
@@ -1384,15 +1363,10 @@ def create_server():
         Tool(
             name="chem_draw",
             description=(
-                "Quick declarative chemistry drawing tool for single molecules, textbook starter cards "
-                "(via chem_catalog(section='starters')), and standard one-step reactions/scope tables. "
-                "NEVER hand-write raw CDXML/SVG/matplotlib/RDKit-Draw scripts. "
-                "Tool selection: use `chem_draw` for quick single molecules or textbook starter cards; "
-                "use **`draw_workbench`** for custom multi-step schemes, forked mechanisms, parallel dual paths, "
-                "multi-panel reviews, group-meeting slides, or whenever you want exact ChemDraw site editing & "
-                "object alignment. Renders SMILES, sugar_spec, ChemIR(s), reactants/products, or a declarative "
-                "YAML/JSON recipe into verified CDXML/CDX/SVG/PNG with chemical identity (Gate 1) and "
-                "geometry/hygiene (Gate 2) checks."
+                "Declarative chemistry renderer for single molecules and standard one-step reactions/tables "
+                "(SMILES, sugar_spec, ChemIR, reactants/products, or YAML/JSON recipe -> verified CDXML/CDX/SVG/PNG). "
+                "Built-in Gate 1 (identity) + Gate 2 (geometry) run automatically—no need to call chem_verify again when ok=true. "
+                "For multi-step mechanisms, catalytic cycles, multi-panel figures, or exact site/alignment edits, prefer draw_workbench or Python Canvas+Mol."
             ),
             inputSchema={
                 "type": "object",
@@ -1570,16 +1544,10 @@ def create_server():
         Tool(
             name="draw_workbench",
             description=(
-                "Agent-Native ChemDraw Workbench — build ANY publication-grade chemistry figure "
-                "(mechanisms, multi-panel reviews, forked pathways, parallel dual paths, group-meeting slides) "
-                "by composing ~10 atomic ChemDraw operations (`stamp`, `clone`, `markush`, `clear_site`, "
-                "`attach`, `set_label`, `recolor`, `dim`, `show_terminal_me`, `decorate`, `flip_h`, `flip_v`, "
-                "`rotate`, `place`, `step`, `bracket`, `arrow`, `curved_arrow`, `text`, `divider`, `table`, `align`, "
-                "`distribute`) on a live canvas with exact `ring_cy` alignment, optional fixed-width invisible "
-                "white locking frame (`frame_width_pt`), and native `.cdxml` + `.cdx` + `.png` export. "
-                "Zero XML hacking. Tool selection: use `draw_workbench` for custom multi-step schemes, forked "
-                "mechanisms, multi-panel reviews, or whenever you want exact ChemDraw site editing & object "
-                "alignment; use `chem_draw` for quick single molecules or textbook starter cards."
+                "Composable Agent-Native ChemDraw workbench for multi-step mechanisms, catalytic cycles, "
+                "multi-panel figures, slides, and exact site/alignment control (presets: paper, thesis_a4, slide_16_9; "
+                "optional fixed frame_width_pt & reversible .csmith.json; exports .cdxml/.cdx/.png/.svg with built-in Gate 2 checks). "
+                "Call chem_catalog(section='workbench') for the full grouped op list and Python Canvas/Mol primitives."
             ),
             inputSchema={
                 "type": "object",
@@ -1694,7 +1662,10 @@ def create_server():
         ),
         Tool(
             name="chem_verify",
-            description="Verify a CDXML file (Gate 2 + optional Gate 1) or verify a SMILES / sugar_spec / ChemIR before drawing.",
+            description=(
+                "Verify an external CDXML file (Gate 2 + optional Gate 1) or pre-validate SMILES/sugar_spec/ChemIR before drawing. "
+                "Not needed after chem_draw/draw_workbench already returns ok=true."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1730,16 +1701,16 @@ def create_server():
         Tool(
             name="chem_catalog",
             description=(
-                "List available ChemSmith styles, ring templates, superatom abbreviations, "
-                "visual template gallery PNGs (section='gallery' or 'templates'), "
-                "scene layouts, packs, literature figure design playbooks, and copy-paste starter recipes (section='starters')."
+                "On-demand catalog of ChemSmith workbench ops & Python Canvas/Mol primitives (section='workbench'), "
+                "styles, ring/sugar templates, visual template gallery PNGs (section='gallery'), "
+                "abbreviations, scene layouts, packs, playbooks, copy-paste starters, and learned local preferences."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "section": {
                         "type": "string",
-                        "enum": ["all", "starters", "styles", "abbreviations", "templates", "gallery", "scenes", "packs", "playbooks", "preferences"],
+                        "enum": ["all", "workbench", "starters", "styles", "abbreviations", "templates", "gallery", "scenes", "packs", "playbooks", "preferences"],
                         "default": "all",
                     },
                     "genre": {

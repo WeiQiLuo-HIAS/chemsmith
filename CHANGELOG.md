@@ -4,6 +4,22 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.11] - 2026-12-15
+
+### Added
+- **On-Demand Workbench Catalog (`workbench/ops.py`, `mcp_server.py`)**:
+  - Exported single-source-of-truth `WORKBENCH_OPS`, `WORKBENCH_OP_GROUPS`, and `get_workbench_catalog()` from `workbench/ops.py` (including previously missing `set_bond`, `arc_arrow`, `branch_at`, `protect_oh`, `swap_group`, `set_label_just`, `flip_chair`, `truncate`, `box`, `sphere`, `fragment_badge` in the MCP tool schema).
+  - Added `chem_catalog(section="workbench")` returning grouped Workbench ops, composable Python `Canvas`/`Mol` primitive signatures, canvas presets, and an executable minimal example.
+
+### Changed & Fixed
+- **Progressive Disclosure & Agent Surface Slimming (`SKILL.md`, `AI_SETUP.md`, `mcp_server.py`, `dsh-bundle/README.md`)**:
+  - Slimmed `SKILL.md` from a dense parameter dump down to a concise navigation guide (~30-line body, <400 words) delegating template/style/abbreviation/op lookups to `chem_catalog`, with an executable Python `Canvas` + `Mol` starter example.
+  - Trimmed bloated MCP tool descriptions (`chem_draw`, `draw_workbench`, `chem_verify`, `chem_catalog`) and the 600-word trailing summary paragraph in `AI_SETUP.md`.
+  - Wired `mcp_server._MCP_WORKBENCH_OP_ENUM` directly from `WORKBENCH_OPS` so the MCP schema can never drift behind implemented Workbench operations.
+- **Scoped Anti-Bypass Rule & Zero Redundant Verification Ritual (`dsh-bundle/rules/chemsmith-anti-bypass.md`, `dsh-bundle/chemsmith-exoskeleton.mjs`)**:
+  - Clarified that the anti-bypass discipline applies specifically to chemical structures, reaction schemes, mechanisms, and CDX/CDXML drawings while leaving ordinary experimental data charts (line/bar/spectra plots) unrestricted.
+  - Removed redundant post-draw `chem_verify` calls from `SKILL.md`, `chemsmith-anti-bypass.md`, and `worker.chem` in `chemsmith-exoskeleton.mjs`: `chem_draw` and `draw_workbench` already execute Gate 1 + Gate 2 internally, so `ok: true` proceeds directly to visual PNG inspection (`chem_verify` / `wb_chem_verify` remain available for external `.cdxml` checks, pre-draw validation, QA audits, or mounting `/preview`).
+
 ## [0.5.10] - 2026-12-15
 
 ### Added
