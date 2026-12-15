@@ -5477,9 +5477,22 @@ def _stitch_external_subgraphs(
 
                 u_l0, u_l1 = _norm(v_lock_0), _norm(v_lock_1)
                 u_e0, u_e1 = _norm(v_ext_0), _norm(v_ext_1)
-                ang_lock = math.atan2(u_l0[1] + u_l1[1], u_l0[0] + u_l1[0])
-                ang_ext = math.atan2(u_e0[1] + u_e1[1], u_e0[0] + u_e1[0])
-                dtheta = ang_lock - ang_ext
+                # Preserve strictly vertical axial spiro bonds (e.g. [4.5]-spiroketal C1-O at exact +-90.00 deg)
+                # instead of splitting the small 3 deg pentagon-vs-chair mismatch onto the vertical axis!
+                is_vert_0 = abs(u_l0[0]) < 0.03 and abs(u_l0[1]) > 0.99
+                is_vert_1 = abs(u_l1[0]) < 0.03 and abs(u_l1[1]) > 0.99
+                dot_l = max(-1.0, min(1.0, u_l0[0] * u_l1[0] + u_l0[1] * u_l1[1]))
+                dot_e = max(-1.0, min(1.0, u_e0[0] * u_e1[0] + u_e0[1] * u_e1[1]))
+                ang_mismatch = abs(math.degrees(math.acos(dot_l)) - math.degrees(math.acos(dot_e)))
+                if (is_vert_0 ^ is_vert_1) and ang_mismatch < 15.0:
+                    if is_vert_0:
+                        dtheta = math.atan2(u_l0[1], u_l0[0]) - math.atan2(u_e0[1], u_e0[0])
+                    else:
+                        dtheta = math.atan2(u_l1[1], u_l1[0]) - math.atan2(u_e1[1], u_e1[0])
+                else:
+                    ang_lock = math.atan2(u_l0[1] + u_l1[1], u_l0[0] + u_l1[0])
+                    ang_ext = math.atan2(u_e0[1] + u_e1[1], u_e0[0] + u_e1[0])
+                    dtheta = ang_lock - ang_ext
 
                 for k in list(ext_coords.keys()):
                     rx, ry = _rot_xy(ext_coords[k], dtheta, pivot=p_anchor_ext)

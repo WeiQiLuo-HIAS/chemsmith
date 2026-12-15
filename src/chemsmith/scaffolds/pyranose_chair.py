@@ -2078,37 +2078,107 @@ class PyranoseChairPlugin:
                             internal_ids.add(g_chain[0])
                             protected_tail_ids.add(g_chain[0])
 
-                            # 1. Place all glycerol carbon backbone atoms in canonical 120-deg zigzag
-                            for k_g in range(len(g_chain) - 1):
-                                g_cur_id = g_chain[k_g]
-                                g_nxt_id = g_chain[k_g + 1]
-                                u_step = _unit_vec(_backbone_step_deg(k_g))
-                                p_cur_g = coords[g_cur_id]
-                                coords[g_nxt_id] = (
-                                    p_cur_g[0] + u_step[0] * bond_len,
-                                    p_cur_g[1] + u_step[1] * bond_len,
-                                )
-                                internal_ids.add(g_nxt_id)
-                                protected_tail_ids.add(g_nxt_id)
-
-                            # 2. Place internal & terminal heteroatom substituents and assign exact wedge/hash stereo
+                            # 1 & 2. Evaluate canonical 0-deg glycerol layout first; if an internal/terminal
+                            # glycerol substituent collides with an axial-UP ring substituent (e.g. 5C2 D-Kdo
+                            # with axial C3-SMe/STol + C5-OAc), rigidly rotate the C7+ glycerol subtree around
+                            # g_chain[0] to the smallest collision-free angle and recompute exact RDKit stereo wedges.
                             g_chain_set = set(g_chain)
-                            for k_g, g_id in enumerate(g_chain):
-                                p_g = coords[g_id]
-                                g_prev_id = cid if k_g == 0 else g_chain[k_g - 1]
-                                g_next_id = g_chain[k_g + 1] if k_g + 1 < len(g_chain) else None
-                                o_cands = [
-                                    x for x in ir.neighbor_ids(g_id)
-                                    if x != g_prev_id and x != g_next_id and x not in g_chain_set
-                                ]
-                                if not o_cands:
-                                    continue
-                                o_id = o_cands[0]
-                                if g_next_id is not None:
-                                    u_o = _unit_vec(_het_sub_deg(k_g))
-                                else:
-                                    u_o = _unit_vec(_backbone_step_deg(k_g))
-                                p_o = (p_g[0] + u_o[0] * bond_len, p_g[1] + u_o[1] * bond_len)
+                            obs_rects: List[Tuple[float, float, float, float]] = []
+                            obs_pts: List[Tuple[float, float]] = []
+                            ring_cx_g = sum(coords[amap[rk]][0] for rk in ("O5", "C1", "C2", "C3", "C4", "C5")) / 6.0
+                            for r_chk in ("C1", "C2", "C3", "C4"):
+                                r_cid = amap[r_chk]
+                                for r_nb in ir.neighbor_ids(r_cid):
+                                    if r_nb in ring_ids or r_nb not in coords:
+                                        continue
+                                    px_o, py_o = coords[r_nb]
+                                    obs_pts.append((px_o, py_o))
+                                    # Estimate visual label footprint of non-carbon / multi-atom substituent
+                                    at_o = ir.atom_by_id(r_nb)
+                                    is_heavy_lbl = at_o.element != "C" or len(ir.neighbor_ids(r_nb)) >= 2
+                                    if is_heavy_lbl:
+                                        if px_o < ring_cx_g - 0.15 * bond_len:
+                                            # Left-facing label (e.g. AcO on C4-UP)
+                                            obs_rects.append((px_o - 1.15 * bond_len, py_o - 0.34 * bond_len, px_o + 0.28 * bond_len, py_o + 0.34 * bond_len))
+                                        else:
+                                            # Right-facing or central axial label (e.g. SMe/STol/OAc on C2-UP)
+                                            obs_rects.append((px_o - 0.28 * bond_len, py_o - 0.34 * bond_len, px_o + 1.18 * bond_len, py_o + 0.34 * bond_len))
+
+                            def _rect_overlap(r1: Tuple[float, float, float, float], r2: Tuple[float, float, float, float]) -> float:
+                                ox = min(r1[2], r2[2]) - max(r1[0], r2[0])
+                                oy = min(r1[3], r2[3]) - max(r1[1], r2[1])
+                                return max(0.0, ox) * max(0.0, oy)
+
+                            def _build_glycerol_candidate(rot_deg: float) -> Tuple[Dict[str, Tuple[float, float]], List[Tuple[str, str, Tuple[float, float], Tuple[float, float], Tuple[float, float]]], float]:
+                                cand_coords: Dict[str, Tuple[float, float]] = {g_chain[0]: sxy}
+                                for k_g in range(len(g_chain) - 1):
+                                    g_cur_id = g_chain[k_g]
+                                    g_nxt_id = g_chain[k_g + 1]
+                                    u_step = _unit_vec(_backbone_step_deg(k_g) + sgn * rot_deg)
+                                    p_cur_g = cand_coords[g_cur_id]
+                                    cand_coords[g_nxt_id] = (
+                                        p_cur_g[0] + u_step[0] * bond_len,
+                                        p_cur_g[1] + u_step[1] * bond_len,
+                                    )
+                                het_placements: List[Tuple[str, str, Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+                                pen = 0.0
+                                for k_g, g_id in enumerate(g_chain):
+                                    p_g = cand_coords[g_id]
+                                    g_prev_id = cid if k_g == 0 else g_chain[k_g - 1]
+                                    g_next_id = g_chain[k_g + 1] if k_g + 1 < len(g_chain) else None
+                                    o_cands = [
+                                        x for x in ir.neighbor_ids(g_id)
+                                        if x != g_prev_id and x != g_next_id and x not in g_chain_set
+                                    ]
+                                    if not o_cands:
+                                        continue
+                                    o_id = o_cands[0]
+                                    base_o_deg = _het_sub_deg(k_g) if g_next_id is not None else _backbone_step_deg(k_g)
+                                    u_o = _unit_vec(base_o_deg + sgn * rot_deg)
+                                    p_o = (p_g[0] + u_o[0] * bond_len, p_g[1] + u_o[1] * bond_len)
+                                    cand_coords[o_id] = p_o
+                                    het_placements.append((g_id, o_id, p_g, p_o, u_o))
+
+                                    # Score atom clearance & label box overlap against ring obstacles
+                                    if u_o[0] < -0.20:
+                                        o_rect = (p_o[0] - 1.15 * bond_len, p_o[1] - 0.34 * bond_len, p_o[0] + 0.25 * bond_len, p_o[1] + 0.34 * bond_len)
+                                    else:
+                                        o_rect = (p_o[0] - 0.25 * bond_len, p_o[1] - 0.34 * bond_len, p_o[0] + 1.18 * bond_len, p_o[1] + 0.34 * bond_len)
+                                    for ob_r in obs_rects:
+                                        ov = _rect_overlap(o_rect, ob_r)
+                                        if ov > 0.0:
+                                            pen += 100.0 + ov
+                                    for ob_p in obs_pts:
+                                        d_bl_o = math.hypot(p_o[0] - ob_p[0], p_o[1] - ob_p[1]) / max(bond_len, 1.0)
+                                        if d_bl_o < 0.85:
+                                            pen += 200.0 * (0.85 - d_bl_o)
+                                for g_id_chk in g_chain[1:]:
+                                    pg_c = cand_coords[g_id_chk]
+                                    for ob_p in obs_pts:
+                                        d_bl_g = math.hypot(pg_c[0] - ob_p[0], pg_c[1] - ob_p[1]) / max(bond_len, 1.0)
+                                        if d_bl_g < 0.72:
+                                            pen += 150.0 * (0.72 - d_bl_g)
+                                return cand_coords, het_placements, pen
+
+                            best_cand = _build_glycerol_candidate(0.0)
+                            if best_cand[2] > 1e-6:
+                                best_pen = best_cand[2]
+                                for rot_try in (-30.0, -40.0, -20.0, -50.0, +25.0):
+                                    cand_try = _build_glycerol_candidate(rot_try)
+                                    # Tie-break toward smaller rotation magnitudes once collision-free
+                                    if cand_try[2] + 1e-6 < best_pen:
+                                        best_cand = cand_try
+                                        best_pen = cand_try[2]
+                                        if best_pen <= 1e-6:
+                                            break
+
+                            win_coords, win_hets, _ = best_cand
+                            for gid_w in g_chain[1:]:
+                                coords[gid_w] = win_coords[gid_w]
+                                internal_ids.add(gid_w)
+                                protected_tail_ids.add(gid_w)
+
+                            for g_id, o_id, p_g, p_o, u_o in win_hets:
                                 coords[o_id] = p_o
                                 internal_ids.add(o_id)
                                 protected_tail_ids.add(o_id)

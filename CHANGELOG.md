@@ -4,6 +4,24 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-15
+
+### Added
+- **Analytic Catalytic-Cycle Arc Arrows & 0.00 pt Coincident Branching (`workbench/canvas.py`, `workbench/ops.py`)**:
+  - Added `Canvas.arc_arrow(src, dst, sagitta|bulge, cw, label=...)` and `Canvas.branch_at(arc, t, to|from_pt, ...)` (alias `branch_from`), plus JSON ops `arc_arrow` / `branch_at` / `branch_from` and `[arc_name, t]` anchor notation.
+  - Every arc handle exposes `.point(t)`, `.tangent(t)`, `.normal(t)`, and `.offset_point(t, dist)` so exiting/entering catalytic-cycle branches meet the parent arc with exact 0.00 pt coincidence, automatic tangent-aligned curvature, optional headless smooth merge (`arrowhead="None"`), dashed arc support, and lossless `.csmith.json` round-trip.
+- **New First-Class Generic Templates & Double-Bond Shorthand (`workbench/mol.py`, `workbench/gallery.py`)**:
+  - Added one-line `generic_lactone` (`C1=O`), `generic_spiroketal` (strictly vertical 90.0° axial `C1-O`), `generic_singlet_carbene` (vertical empty p-lobes + horizontal shaded sp2 cloud + centered `LonePair`), and `generic_radical_orbital` (upper empty p-lobe + axial shaded lower lobe + centered `Electron`), refreshed in both built-in Visual Template Gallery PNG sheets.
+  - `Mol.attach()` and `Mol.stamp(..., c1="=O"|"=CH2")` now recognize leading `=` / `#` prefixes as genuine double/triple bonds rather than single-bond text strings.
+
+### Fixed
+- **Automatic Glycerol Sidechain Collision Avoidance on Axial-Substituted Ketoses (`scaffolds/pyranose_chair.py`)**:
+  - Added rigid subtree rotation search around C7 (with exact RDKit 2D wedge/hash stereo recomputation) whenever a glycerol sidechain (e.g. `5C2` D-Kdo C7–OAc) would collide with an axial-UP ring substituent such as `C3–SMe`/`C3–STol`, keeping both Gate 1 stereochemical identity and Gate 2 zero-error/zero-warning clearance intact.
+- **Strictly Vertical Axial `C1–O` on `[4.5]`-Spiroketals (`layout/mol_assembler.py`)**:
+  - Anchored spiro rigid-body alignment to any strictly vertical axial lock vector (`±90.0°`) when joining 5/6/7-membered spiro rings, eliminating the ~1.67° inward tilt caused by splitting pentagon-vs-chair angle differences onto vertical bonds.
+- **Tighter Carbene/Radical Orbital Electron Centering & Bold Table Column Widths (`workbench/mol.py`, `workbench/rich.py`)**:
+  - Refined carbene `LonePair` placement to the orbital lobe visual belly (`0.62 * orb_len`) with snug interior dot spacing, and increased bold span width compensation (`1.06 -> 1.12`) so highlighted bold rows in `Canvas.table` keep comfortable column breathing room under default padding.
+
 ## [0.5.7] - 2026-12-15
 
 ### Added

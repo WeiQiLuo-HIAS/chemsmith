@@ -49,24 +49,24 @@ def _sugar_intermediates_specs() -> List[Dict[str, Any]]:
             "build": lambda: Mol.stamp("generic_endo_glycal"),
         },
         {
-            "title": "4. 4H3 Half-Chair Oxocarbenium",
+            "title": "4. Generic Sugar Lactone (C1=O)",
+            "code": 'Mol.stamp("generic_lactone")',
+            "build": lambda: Mol.stamp("generic_lactone"),
+        },
+        {
+            "title": "5. 4H3 Half-Chair Oxocarbenium",
             "code": 'Mol.stamp("generic_4h3_oxo")',
             "build": lambda: Mol.stamp("generic_4h3_oxo"),
         },
         {
-            "title": "5. Tertiary 4H3 Oxo (C1-CH2E)",
+            "title": "6. Tertiary 4H3 Oxo (C1-CH2E)",
             "code": 'Mol.stamp("generic_4h3_oxo", c1="CH2E")',
             "build": lambda: Mol.stamp("generic_4h3_oxo", c1="CH2E"),
         },
         {
-            "title": "6. L-Series 3H4 Oxocarbenium",
+            "title": "7. L-Series 3H4 Oxocarbenium",
             "code": 'Mol.stamp("generic_3h4_oxo")',
             "build": lambda: Mol.stamp("generic_3h4_oxo"),
-        },
-        {
-            "title": "7. Side-on 4H3 (Woerpel)",
-            "code": 'Mol.stamp("generic_4h3_sideon_oxo")',
-            "build": lambda: Mol.stamp("generic_4h3_sideon_oxo"),
         },
         {
             "title": "8. Furanose 3E Oxocarbenium",
@@ -74,9 +74,9 @@ def _sugar_intermediates_specs() -> List[Dict[str, Any]]:
             "build": lambda: Mol.stamp("generic_furanose_oxo"),
         },
         {
-            "title": "9. Anomeric C1 Radical",
-            "code": 'Mol.stamp("generic_c1_radical")',
-            "build": lambda: Mol.stamp("generic_c1_radical"),
+            "title": "9. [4.5]-Spiroketal (90 deg C1-O)",
+            "code": 'Mol.stamp("generic_spiroketal")',
+            "build": lambda: Mol.stamp("generic_spiroketal"),
         },
         {
             "title": "10. Tertiary C1 Radical (CH2E)",
@@ -129,14 +129,14 @@ def _templates_and_decorations_specs() -> List[Dict[str, Any]]:
             "build": lambda: Mol.stamp("oxo_chair_4c1", pg="Bn"),
         },
         {
-            "title": "7. 1,2-Orthoester (4C1)",
-            "code": 'Mol.stamp("1,2_orthoester")',
-            "build": lambda: Mol.stamp("1,2_orthoester"),
+            "title": "7. Side-on 4H3 (Woerpel)",
+            "code": 'Mol.stamp("generic_4h3_sideon_oxo")',
+            "build": lambda: Mol.stamp("generic_4h3_sideon_oxo"),
         },
         {
-            "title": "8. 4,6-O-Benzylidene Sugar",
-            "code": 'Mol.stamp("4,6_benzylidene")',
-            "build": lambda: Mol.stamp("4,6_benzylidene"),
+            "title": "8. 1,2-Orthoester (4C1)",
+            "code": 'Mol.stamp("1,2_orthoester")',
+            "build": lambda: Mol.stamp("1,2_orthoester"),
         },
         {
             "title": "9. Estrane (Steroid Core)",
@@ -149,18 +149,14 @@ def _templates_and_decorations_specs() -> List[Dict[str, Any]]:
             "build": lambda: Mol.stamp("adamantane"),
         },
         {
-            "title": "11. Double-Lobe pShaded + Radical",
-            "code": 'mol.decorate("C1", "p_shaded").decorate("C1", "radical")',
-            "build": lambda: Mol.stamp("generic_pyranose_4c1")
-            .decorate("C1", "p_shaded", pos="down_right")
-            .decorate("C1", "radical", pos="right"),
+            "title": "11. Anomeric Radical Orbital",
+            "code": 'Mol.stamp("generic_radical_orbital")',
+            "build": lambda: Mol.stamp("generic_radical_orbital"),
         },
         {
-            "title": "12. Empty Orbital + LonePair",
-            "code": 'mol.decorate("C1", "lobe").decorate("C1", "lone_pair")',
-            "build": lambda: Mol.stamp("generic_pyranose_4c1")
-            .decorate("C1", "lobe", pos="right")
-            .decorate("C1", "lone_pair", pos="down"),
+            "title": "12. Singlet Carbene Orbitals",
+            "code": 'Mol.stamp("generic_singlet_carbene")',
+            "build": lambda: Mol.stamp("generic_singlet_carbene"),
         },
     ]
 

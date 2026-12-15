@@ -360,6 +360,9 @@ class _CurvedArrowItem(_CanvasItem):
         angular_size: float,
         *,
         head_type: str = "Full",
+        tail_type: str = "",
+        dashed: bool = False,
+        labels: Optional[List[_TextItem]] = None,
         color: str = "#000000",
         line_width: float = 1.35,
         head_size: int = 800,
@@ -375,34 +378,77 @@ class _CurvedArrowItem(_CanvasItem):
         self.radius = float(radius)
         self.angular_size = float(angular_size)
         self.head_type = head_type
+        self.tail_type = str(tail_type or "")
+        self.dashed = bool(dashed)
+        self.labels: List[_TextItem] = list(labels or [])
         self.color = normalize_hex_color(color)
         self.line_width = float(line_width)
         self.head_size = int(head_size)
 
-    def _sample_points(self, n_pts: int = 24) -> List[Tuple[float, float]]:
+    def _arc_angles(self) -> Tuple[float, float]:
+        """Return (t0_rad, signed_sweep_rad) matching ChemDraw/VectorDoc exact screen y-down convention."""
         cx, cy = self.center
         tx, ty = self.tail
         hx, hy = self.head
         t0 = math.atan2(ty - cy, tx - cx)
         t1 = math.atan2(hy - cy, hx - cx)
-        is_cw = self.angular_size < 0.0
-        sweep = ((t1 - t0) % (2.0 * math.pi)) if is_cw else ((t0 - t1) % (2.0 * math.pi))
-        signed = sweep if is_cw else -sweep
-        return [
-            (cx + self.radius * math.cos(t0 + signed * (k / float(n_pts))), cy + self.radius * math.sin(t0 + signed * (k / float(n_pts))))
-            for k in range(n_pts + 1)
-        ]
+        want_signed = math.radians(-self.angular_size)
+        d_pos = (t1 - t0) % (2.0 * math.pi)
+        d_neg = d_pos - 2.0 * math.pi
+        dt = d_pos if abs(d_pos - want_signed) <= abs(d_neg - want_signed) else d_neg
+        return t0, dt
+
+    def point(self, t: float) -> Tuple[float, float]:
+        """Exact point along the circular arc at parameter t in [0, 1] (0=tail, 1=head)."""
+        tf = float(t)
+        cx, cy = self.center
+        t0, dt = self._arc_angles()
+        a = t0 + tf * dt
+        return (cx + self.radius * math.cos(a), cy + self.radius * math.sin(a))
+
+    def tangent(self, t: float) -> Tuple[float, float]:
+        """Unit forward tangent vector (dx, dy) along the arc at parameter t in [0, 1]."""
+        tf = float(t)
+        t0, dt = self._arc_angles()
+        a = t0 + tf * dt
+        if dt >= 0.0:
+            return (-math.sin(a), math.cos(a))
+        return (math.sin(a), -math.cos(a))
+
+    def normal(self, t: float) -> Tuple[float, float]:
+        """Unit outward normal vector (pointing radially away from circle center) at parameter t."""
+        tf = float(t)
+        t0, dt = self._arc_angles()
+        a = t0 + tf * dt
+        return (math.cos(a), math.sin(a))
+
+    def offset_point(self, t: float, dist: float = 14.0, *, side: str = "outside") -> Tuple[float, float]:
+        """Point offset by `dist` pt along the arc's outward (or inward) normal at parameter t."""
+        px, py = self.point(t)
+        nx, ny = self.normal(t)
+        sgn = -1.0 if str(side or "outside").strip().lower() in ("inside", "in", "inner") else 1.0
+        return (px + sgn * float(dist) * nx, py + sgn * float(dist) * ny)
+
+    def _sample_points(self, n_pts: int = 24) -> List[Tuple[float, float]]:
+        return [self.point(k / float(n_pts)) for k in range(n_pts + 1)]
 
     def bbox(self) -> Tuple[float, float, float, float]:
-        pts = self._sample_points(20)
+        pts = self._sample_points(24)
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
-        return (min(xs) - 3.0, min(ys) - 3.0, max(xs) + 3.0, max(ys) + 3.0)
+        x0, y0, x1, y1 = min(xs) - 3.0, min(ys) - 3.0, max(xs) + 3.0, max(ys) + 3.0
+        for lb in self.labels:
+            bx0, by0, bx1, by1 = lb.bbox()
+            x0, y0 = min(x0, bx0), min(y0, by0)
+            x1, y1 = max(x1, bx1), max(y1, by1)
+        return (x0, y0, x1, y1)
 
     def translate(self, dx: float, dy: float) -> None:
         self.tail = (self.tail[0] + dx, self.tail[1] + dy)
         self.head = (self.head[0] + dx, self.head[1] + dy)
         self.center = (self.center[0] + dx, self.center[1] + dy)
+        for lb in self.labels:
+            lb.translate(dx, dy)
 
 
 class _DividerItem(_CanvasItem):
@@ -742,6 +788,30 @@ class ItemHandle:
     def ring_cy(self) -> float:
         return self._item.ring_cy()
 
+    def point(self, t: float) -> Tuple[float, float]:
+        """Exact point on an arc/curved arrow at parameter t in [0, 1] (0=tail, 1=head)."""
+        if isinstance(self._item, _CurvedArrowItem):
+            return self._item.point(t)
+        raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not support arc sampling .point(t).")
+
+    def tangent(self, t: float) -> Tuple[float, float]:
+        """Unit forward tangent vector (dx, dy) on an arc/curved arrow at parameter t in [0, 1]."""
+        if isinstance(self._item, _CurvedArrowItem):
+            return self._item.tangent(t)
+        raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not support .tangent(t).")
+
+    def normal(self, t: float) -> Tuple[float, float]:
+        """Unit outward normal vector on an arc/curved arrow at parameter t in [0, 1]."""
+        if isinstance(self._item, _CurvedArrowItem):
+            return self._item.normal(t)
+        raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not support .normal(t).")
+
+    def offset_point(self, t: float, dist: float = 14.0, *, side: str = "outside") -> Tuple[float, float]:
+        """Point offset by `dist` pt along the arc's outward/inward normal at parameter t."""
+        if isinstance(self._item, _CurvedArrowItem):
+            return self._item.offset_point(t, dist=dist, side=side)
+        raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not support .offset_point(t, dist).")
+
     def site(self, name: str) -> Tuple[float, float]:
         """Return live canvas (x, y) coordinates of a chemical site on this molecule."""
         if isinstance(self._item, _MolItem):
@@ -1054,18 +1124,28 @@ class Canvas:
             return (float(h.cx), float(h.cy))
         if isinstance(at, (list, tuple)):
             if len(at) == 2:
+                if isinstance(at[0], (str, ItemHandle)) and isinstance(at[1], (int, float)):
+                    h = self.resolve(at[0])
+                    if isinstance(h, ItemHandle) and isinstance(h._item, _CurvedArrowItem):
+                        return h.point(float(at[1]))
                 if isinstance(at[0], (str, ItemHandle)) and isinstance(at[1], str):
                     h = self.resolve(at[0])
                     if isinstance(h, ItemHandle):
                         return h.site(at[1])
                     raise ValueError(f"Cannot resolve site {at[1]!r} on group handle {at[0]!r}.")
                 return (float(at[0]), float(at[1]))
-            if len(at) == 4 and isinstance(at[0], (str, ItemHandle)) and isinstance(at[1], str):
-                h = self.resolve(at[0])
-                if isinstance(h, ItemHandle):
-                    px, py = h.site(at[1])
-                    return (px + float(at[2]), py + float(at[3]))
-                raise ValueError(f"Cannot resolve site {at[1]!r} on group handle {at[0]!r}.")
+            if len(at) == 4 and isinstance(at[0], (str, ItemHandle)):
+                if isinstance(at[1], (int, float)):
+                    h = self.resolve(at[0])
+                    if isinstance(h, ItemHandle) and isinstance(h._item, _CurvedArrowItem):
+                        px, py = h.point(float(at[1]))
+                        return (px + float(at[2]), py + float(at[3]))
+                if isinstance(at[1], str):
+                    h = self.resolve(at[0])
+                    if isinstance(h, ItemHandle):
+                        px, py = h.site(at[1])
+                        return (px + float(at[2]), py + float(at[3]))
+                    raise ValueError(f"Cannot resolve site {at[1]!r} on group handle {at[0]!r}.")
         raise ValueError(
             f"Unsupported anchor {at!r}; pass (x, y), a handle/name (anchors to center), or (handle, site)."
         )
@@ -2151,6 +2231,311 @@ class Canvas:
         self._register_handle(handle, name)
         return handle
 
+    def _resolve_arc_endpoint(
+        self,
+        ep: Any,
+        other_xy: Tuple[float, float],
+        pad: float,
+    ) -> Tuple[float, float]:
+        """Resolve an arc_arrow endpoint: exact (x, y), (arc, t), (mol, site), or handle bbox boundary + pad."""
+        if _is_handle(ep) or isinstance(ep, str):
+            h = self.resolve(ep)
+            bx0, by0, bx1, by1 = h.bbox
+            cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+            dx, dy = other_xy[0] - cx, other_xy[1] - cy
+            ln = math.hypot(dx, dy)
+            if ln < 1e-4:
+                return (cx, cy)
+            ux, uy = dx / ln, dy / ln
+            hw = max(4.0, 0.5 * (bx1 - bx0)) + float(pad)
+            hh = max(4.0, 0.5 * (by1 - by0)) + float(pad)
+            tx = hw / abs(ux) if abs(ux) > 1e-6 else 1e9
+            ty = hh / abs(uy) if abs(uy) > 1e-6 else 1e9
+            t_hit = min(tx, ty)
+            return (cx + ux * t_hit, cy + uy * t_hit)
+        return self._resolve_anchor_xy(ep)
+
+    def arc_arrow(
+        self,
+        src: Any,
+        dst: Any,
+        *,
+        sagitta: Optional[float] = None,
+        bulge: Optional[float] = None,
+        cw: bool = True,
+        style: str = "full",
+        arrowhead: Optional[str] = None,
+        tail_head: str = "",
+        dashed: bool = False,
+        color: str = "black",
+        line_width: float = 1.45,
+        head_size: int = 850,
+        pad: float = 10.0,
+        label: Optional[str] = None,
+        label_t: float = 0.5,
+        label_offset: float = 14.0,
+        label_side: str = "outside",
+        label_color: Optional[str] = None,
+        label_size: Optional[float] = None,
+        label_bold: bool = False,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "cycle_arc",
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Draw an exact analytic circular catalytic-cycle arc arrow from `src` to `dst`.
+
+        Returns an ItemHandle supporting `.point(t)`, `.tangent(t)`, `.normal(t)`,
+        and `.offset_point(t, dist)` for 0.00 pt seamless branching via `Canvas.branch_at(...)`.
+        """
+        raw_src_xy = self._resolve_anchor_xy(src)
+        raw_dst_xy = self._resolve_anchor_xy(dst)
+        x1, y1 = self._resolve_arc_endpoint(src, raw_dst_xy, pad)
+        x2, y2 = self._resolve_arc_endpoint(dst, raw_src_xy, pad)
+
+        dx, dy = x2 - x1, y2 - y1
+        L = math.hypot(dx, dy)
+        if L < 1e-4:
+            raise ValueError("arc_arrow endpoints must be distinct.")
+
+        eff_cw = bool(cw)
+        if sagitta is not None:
+            s_val = float(sagitta)
+            if s_val < 0.0:
+                eff_cw = not eff_cw
+            h = max(1.0, abs(s_val))
+        elif bulge is not None:
+            b_val = float(bulge)
+            if b_val < 0.0:
+                eff_cw = not eff_cw
+            h = max(1.0, abs(b_val) * L)
+        else:
+            h = max(4.0, 0.18 * L)
+
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        R = (L * L / 4.0 + h * h) / (2.0 * h)
+        d = R - h
+        if eff_cw:
+            cx, cy = mx + (-dy / L) * d, my + (dx / L) * d
+        else:
+            cx, cy = mx + (dy / L) * d, my + (-dx / L) * d
+
+        ang1 = math.atan2(y1 - cy, x1 - cx)
+        ang2 = math.atan2(y2 - cy, x2 - cx)
+        if eff_cw:
+            sweep = (ang2 - ang1) % (2.0 * math.pi)
+            if sweep < 1e-6:
+                sweep = 2.0 * math.pi
+            cd_ang = -math.degrees(sweep)
+        else:
+            sweep = (ang1 - ang2) % (2.0 * math.pi)
+            if sweep < 1e-6:
+                sweep = 2.0 * math.pi
+            cd_ang = math.degrees(sweep)
+
+        st = str(style or "full").strip().lower()
+        if arrowhead is not None:
+            ah_low = str(arrowhead).strip().lower()
+            if ah_low in ("", "none", "off", "false"):
+                htype = "None"
+            elif ah_low in ("halfleft", "half_left", "fishhook_left"):
+                htype = "HalfLeft"
+            elif ah_low in ("halfright", "half_right", "fishhook_right"):
+                htype = "HalfRight"
+            else:
+                htype = "Full"
+        elif st in ("none", "plain", "no_head"):
+            htype = "None"
+        elif st in ("fishhook", "half", "1e"):
+            htype = "HalfLeft" if cd_ang < 0.0 else "HalfRight"
+        elif st in ("fishhook_left", "half_left", "halfleft"):
+            htype = "HalfLeft"
+        elif st in ("fishhook_right", "half_right", "halfright"):
+            htype = "HalfRight"
+        else:
+            htype = "Full"
+
+        eff_dashed = bool(dashed) or ("dash" in st)
+        item_id = self._alloc_item_id("arc_arrow", name)
+        item = _CurvedArrowItem(
+            tail=(x1, y1),
+            head=(x2, y2),
+            center=(cx, cy),
+            radius=R,
+            angular_size=cd_ang,
+            head_type=htype,
+            tail_type=str(tail_head or ""),
+            dashed=eff_dashed,
+            color=color,
+            line_width=line_width,
+            head_size=head_size,
+            name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+        )
+
+        if label is not None and str(label).strip():
+            lsz = float(label_size if label_size is not None else self._default_text_size())
+            lcol = normalize_hex_color(label_color if label_color is not None else color)
+            lspans = parse_workbench_text(
+                str(label),
+                default_color=lcol,
+                default_bold=bool(label_bold),
+                default_size=lsz,
+            )
+            lx, ly = item.offset_point(label_t, dist=label_offset, side=label_side)
+            nx, ny = item.normal(label_t)
+            sgn_n = -1.0 if str(label_side or "outside").strip().lower() in ("inside", "in", "inner") else 1.0
+            nx, ny = sgn_n * nx, sgn_n * ny
+            if nx > 0.35:
+                l_just = "Left"
+            elif nx < -0.35:
+                l_just = "Right"
+            else:
+                l_just = "Center"
+            ly_adj = ly + (0.34 * lsz if abs(ny) < 0.55 else (0.72 * lsz if ny > 0.0 else -0.10 * lsz))
+            item.labels.append(_TextItem(lspans, lx, ly_adj, just=l_just, size=lsz))
+
+        self._items.append(item)
+        handle = ItemHandle(item, self)
+        self._register_handle(handle, name)
+        return handle
+
+    def branch_at(
+        self,
+        arc: Union[ItemHandle, str],
+        t: float = 0.5,
+        *,
+        to: Any = None,
+        dst: Any = None,
+        from_pt: Any = None,
+        src: Any = None,
+        direction: str = "auto",
+        sagitta: Optional[float] = None,
+        bulge: Optional[float] = None,
+        cw: Optional[bool] = None,
+        style: str = "full",
+        arrowhead: Optional[str] = None,
+        dashed: bool = False,
+        color: Optional[str] = None,
+        line_width: Optional[float] = None,
+        head_size: Optional[int] = None,
+        pad: float = 10.0,
+        label: Optional[str] = None,
+        label_t: float = 0.5,
+        label_offset: float = 14.0,
+        label_side: str = "outside",
+        label_color: Optional[str] = None,
+        label_size: Optional[float] = None,
+        label_bold: bool = False,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "cycle_branch",
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Create a 0.00 pt coincident circular branch exiting from or entering `arc` at parameter `t` in [0, 1].
+
+        When `cw` is omitted, automatically picks the tangent-aligned curvature side so the branch peels
+        off or merges smoothly with the parent arc's tangent vector at `arc.point(t)`.
+        """
+        arc_h = self.resolve(arc)
+        if not isinstance(arc_h, ItemHandle) or not isinstance(arc_h._item, _CurvedArrowItem):
+            raise TypeError(f"Canvas.branch_at expects an arc_arrow/curved_arrow handle, got {arc!r}.")
+        parent_it: _CurvedArrowItem = arc_h._item
+        p_junc = parent_it.point(float(t))
+        tx, ty = parent_it.tangent(float(t))
+
+        eff_to = to if to is not None else dst
+        eff_from = from_pt if from_pt is not None else src
+        dir_low = str(direction or "auto").strip().lower()
+        if dir_low == "auto":
+            if eff_to is not None and eff_from is None:
+                is_exit = True
+            elif eff_from is not None and eff_to is None:
+                is_exit = False
+            else:
+                raise ValueError("Canvas.branch_at requires either `to`/`dst` (exit branch) or `from_pt`/`src` (enter branch).")
+        elif dir_low in ("exit", "out", "leave", "product"):
+            if eff_to is None:
+                raise ValueError("Canvas.branch_at(..., direction='exit') requires `to`/`dst`.")
+            is_exit = True
+        elif dir_low in ("enter", "in", "merge", "reactant", "substrate"):
+            if eff_from is None:
+                raise ValueError("Canvas.branch_at(..., direction='enter') requires `from_pt`/`src`.")
+            is_exit = False
+        else:
+            raise ValueError(f"Unsupported branch direction {direction!r}; use 'exit', 'enter', or 'auto'.")
+
+        eff_col = color if color is not None else parent_it.color
+        eff_lw = float(line_width if line_width is not None else parent_it.line_width)
+        eff_hs = int(head_size if head_size is not None else parent_it.head_size)
+
+        if is_exit:
+            target_xy = self._resolve_arc_endpoint(eff_to, p_junc, pad)
+            if cw is None:
+                dx, dy = target_xy[0] - p_junc[0], target_xy[1] - p_junc[1]
+                eff_cw = (tx * dy - ty * dx) >= 0.0
+            else:
+                eff_cw = bool(cw)
+            eff_ah = arrowhead if arrowhead is not None else "Full"
+            return self.arc_arrow(
+                p_junc,
+                target_xy,
+                sagitta=sagitta,
+                bulge=bulge,
+                cw=eff_cw,
+                style=style,
+                arrowhead=eff_ah,
+                dashed=dashed,
+                color=eff_col,
+                line_width=eff_lw,
+                head_size=eff_hs,
+                pad=0.0,
+                label=label,
+                label_t=label_t,
+                label_offset=label_offset,
+                label_side=label_side,
+                label_color=label_color,
+                label_size=label_size,
+                label_bold=label_bold,
+                name=name,
+                semantic_role=semantic_role,
+                tags=tags,
+            )
+
+        start_xy = self._resolve_arc_endpoint(eff_from, p_junc, pad)
+        if cw is None:
+            dx, dy = p_junc[0] - start_xy[0], p_junc[1] - start_xy[1]
+            eff_cw = (dx * ty - dy * tx) >= 0.0
+        else:
+            eff_cw = bool(cw)
+        eff_ah = arrowhead if arrowhead is not None else "None"
+        return self.arc_arrow(
+            start_xy,
+            p_junc,
+            sagitta=sagitta,
+            bulge=bulge,
+            cw=eff_cw,
+            style=style,
+            arrowhead=eff_ah,
+            dashed=dashed,
+            color=eff_col,
+            line_width=eff_lw,
+            head_size=eff_hs,
+            pad=0.0,
+            label=label,
+            label_t=label_t,
+            label_offset=label_offset,
+            label_side=label_side,
+            label_color=label_color,
+            label_size=label_size,
+            label_bold=label_bold,
+            name=name,
+            semantic_role=semantic_role,
+            tags=tags,
+        )
+
+    branch_from = branch_at
+
     # ------------------------------------------------------------------
     # 6. Rich Chemistry Text & Captions
     # ------------------------------------------------------------------
@@ -3078,6 +3463,9 @@ class Canvas:
                         "radius": float(it.radius),
                         "angular_size": float(it.angular_size),
                         "head_type": it.head_type,
+                        "tail_type": it.tail_type,
+                        "dashed": bool(it.dashed),
+                        "labels": [lb.to_dict() for lb in it.labels],
                         "color": it.color,
                         "line_width": float(it.line_width),
                         "head_size": int(it.head_size),
@@ -3284,6 +3672,9 @@ class Canvas:
                     radius=float(obj["radius"]),
                     angular_size=float(obj["angular_size"]),
                     head_type=str(obj.get("head_type", "Full")),
+                    tail_type=str(obj.get("tail_type", "")),
+                    dashed=bool(obj.get("dashed", False)),
+                    labels=[_TextItem.from_dict(ld) for ld in (obj.get("labels") or [])],
                     color=str(obj.get("color", "#000000")),
                     line_width=float(obj.get("line_width", 1.35)),
                     head_size=int(obj.get("head_size", 800)),
@@ -3851,7 +4242,13 @@ class Canvas:
                     "LineWidth": f"{it.line_width:.2f}",
                     "color": str(cidx),
                 }
+                if it.tail_type:
+                    a_attr["ArrowheadTail"] = it.tail_type
+                if it.dashed:
+                    a_attr["LineType"] = "Dashed"
                 page_mid.append(ET.Element("arrow", a_attr))
+                for lb in it.labels:
+                    page_fg.append(emit_text_elem(lb))
             elif isinstance(it, _TextItem):
                 page_fg.append(emit_text_elem(it))
             elif isinstance(it, _BoxItem):

@@ -672,7 +672,7 @@ def measure_rich_lines(
             sz = float(sp.size if sp.size is not None else default_size)
             max_sz = max(max_sz, sz)
             eff_sz = sz * (0.72 if sp.script in ("sub", "super") else 1.0)
-            bold_mul = 1.06 if sp.bold else 1.0
+            bold_mul = 1.12 if sp.bold else 1.0
             txt_m = symbol_ascii_to_unicode(sp.text) if sp.is_symbol else sp.text
             for ch in txt_m:
                 w += estimate_char_width(ch, eff_sz) * bold_mul

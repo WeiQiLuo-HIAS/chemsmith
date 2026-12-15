@@ -1,6 +1,6 @@
 {
   "name": "chemsmith",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "private": false,
   "description": "Clean-room chemistry vector drawing engine for DeepSeek Harness: general organic reaction schemes, mechanisms, catalytic cycles, condition screening tables, and substrate scopes alongside stereochemical and carbohydrate scaffolds, with strict dual-gate CDXML, SVG, and PNG export.",
   "type": "module",

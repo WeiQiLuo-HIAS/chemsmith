@@ -14,7 +14,7 @@ _KNOWN_OPS: Tuple[str, ...] = (
     "attach", "set_label", "set_label_just", "recolor", "dim", "show_terminal_me", "decorate",
     "flip_h", "flip_v", "flip_chair", "rotate", "place", "move", "set_text", "set_style",
     "set_role", "remove", "align", "distribute", "group", "bracket", "arrow", "step",
-    "curved_arrow", "text", "divider", "box", "table",
+    "curved_arrow", "arc_arrow", "branch_at", "branch_from", "text", "divider", "box", "table",
 )
 
 
@@ -130,30 +130,51 @@ def _resolve_point_or_handle(
     if isinstance(val, str):
         return _resolve_handle(val, handles)
     if isinstance(val, (list, tuple)) and len(val) == 2:
+        if isinstance(val[0], str) and isinstance(val[1], (int, float)):
+            h = _resolve_handle(val[0], handles)
+            if isinstance(h, ItemHandle) and h.kind == "curved_arrow":
+                return h.point(float(val[1]))
         if isinstance(val[0], str) and isinstance(val[1], str):
             h = _resolve_handle(val[0], handles)
             if isinstance(h, ItemHandle):
                 return h.site(val[1])
             raise ValueError(f"Cannot resolve site {val[1]!r} on group handle {val[0]!r}.")
         return (float(val[0]), float(val[1]))
+    if isinstance(val, (list, tuple)) and len(val) == 4 and isinstance(val[0], str):
+        h = _resolve_handle(val[0], handles)
+        if isinstance(h, ItemHandle):
+            if isinstance(val[1], (int, float)) and h.kind == "curved_arrow":
+                px, py = h.point(float(val[1]))
+                return (px + float(val[2]), py + float(val[3]))
+            if isinstance(val[1], str):
+                px, py = h.site(val[1])
+                return (px + float(val[2]), py + float(val[3]))
     raise ValueError(f"Unsupported endpoint reference: {val!r}")
 
 
 def _resolve_point(val: Any, handles: Dict[str, HandleLike]) -> Tuple[float, float]:
     if isinstance(val, (list, tuple)) and len(val) == 2:
+        if isinstance(val[0], str) and isinstance(val[1], (int, float)):
+            h = _resolve_handle(val[0], handles)
+            if isinstance(h, ItemHandle) and h.kind == "curved_arrow":
+                return h.point(float(val[1]))
         if isinstance(val[0], str) and isinstance(val[1], str):
             h = _resolve_handle(val[0], handles)
             if isinstance(h, ItemHandle):
                 return h.site(val[1])
             raise ValueError(f"Cannot resolve site {val[1]!r} on group handle {val[0]!r}.")
         return (float(val[0]), float(val[1]))
-    if isinstance(val, (list, tuple)) and len(val) == 4 and isinstance(val[0], str) and isinstance(val[1], str):
-        # [handle, site, dx, dy]
+    if isinstance(val, (list, tuple)) and len(val) == 4 and isinstance(val[0], str):
+        # [handle, site_or_t, dx, dy]
         h = _resolve_handle(val[0], handles)
         if not isinstance(h, ItemHandle):
             raise ValueError(f"Cannot resolve site on group handle {val[0]!r}.")
-        px, py = h.site(val[1])
-        return (px + float(val[2]), py + float(val[3]))
+        if isinstance(val[1], (int, float)) and h.kind == "curved_arrow":
+            px, py = h.point(float(val[1]))
+            return (px + float(val[2]), py + float(val[3]))
+        if isinstance(val[1], str):
+            px, py = h.site(val[1])
+            return (px + float(val[2]), py + float(val[3]))
     raise ValueError(f"Unsupported point specification: {val!r}")
 
 
@@ -675,6 +696,79 @@ def run_workbench_ops(
                 head_size=int(step.get("head_size", 800)),
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role") or "curved_arrow",
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "arc_arrow":
+            alias = step.get("as") or step.get("name")
+            ep_src, ep_dst = _resolve_endpoints(step, handles, op_name="arc_arrow", as_points=False)
+            h = cv.arc_arrow(
+                ep_src,
+                ep_dst,
+                sagitta=float(step["sagitta"]) if step.get("sagitta") is not None else None,
+                bulge=float(step["bulge"]) if step.get("bulge") is not None else None,
+                cw=bool(step.get("cw", True)),
+                style=str(step.get("style", "full")),
+                arrowhead=step.get("arrowhead"),
+                tail_head=str(step.get("tail_head", "")),
+                dashed=bool(step.get("dashed", False)),
+                color=str(step.get("color", "black")),
+                line_width=float(step.get("line_width", 1.45)),
+                head_size=int(step.get("head_size", 850)),
+                pad=float(step.get("pad", 10.0)),
+                label=step.get("label"),
+                label_t=float(step.get("label_t", 0.5)),
+                label_offset=float(step.get("label_offset", 14.0)),
+                label_side=str(step.get("label_side", "outside")),
+                label_color=step.get("label_color"),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                label_bold=bool(step.get("label_bold", False)),
+                name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "cycle_arc",
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op in ("branch_at", "branch_from"):
+            alias = step.get("as") or step.get("name")
+            arc_ref = step.get("arc") or step.get("parent") or step.get("on")
+            if arc_ref is None:
+                raise ValueError(f"{op} requires 'arc' naming an existing arc_arrow handle.")
+            arc_h = _resolve_handle(arc_ref, handles)
+            raw_to = step["to"] if step.get("to") is not None else step.get("dst")
+            raw_from = step["from"] if step.get("from") is not None else (step["from_pt"] if step.get("from_pt") is not None else step.get("src"))
+            ep_to = _resolve_point_or_handle(raw_to, handles) if raw_to is not None else None
+            ep_from = _resolve_point_or_handle(raw_from, handles) if raw_from is not None else None
+            h = cv.branch_at(
+                arc_h,
+                float(step.get("t", 0.5)),
+                to=ep_to,
+                from_pt=ep_from,
+                direction=str(step.get("direction", "auto")),
+                sagitta=float(step["sagitta"]) if step.get("sagitta") is not None else None,
+                bulge=float(step["bulge"]) if step.get("bulge") is not None else None,
+                cw=bool(step["cw"]) if step.get("cw") is not None else None,
+                style=str(step.get("style", "full")),
+                arrowhead=step.get("arrowhead"),
+                dashed=bool(step.get("dashed", False)),
+                color=step.get("color"),
+                line_width=float(step["line_width"]) if step.get("line_width") is not None else None,
+                head_size=int(step["head_size"]) if step.get("head_size") is not None else None,
+                pad=float(step.get("pad", 10.0)),
+                label=step.get("label"),
+                label_t=float(step.get("label_t", 0.5)),
+                label_offset=float(step.get("label_offset", 14.0)),
+                label_side=str(step.get("label_side", "outside")),
+                label_color=step.get("label_color"),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                label_bold=bool(step.get("label_bold", False)),
+                name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "cycle_branch",
                 tags=step.get("tags"),
             )
             handles[h.id] = h

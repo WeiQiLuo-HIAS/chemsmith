@@ -196,6 +196,46 @@ _NAMED_TEMPLATES: Dict[str, Dict[str, Any]] = {
     },
     "generic_anomeric_carbene": {"alias": "generic_c1_carbene"},
     "generic_pyranose_carbene": {"alias": "generic_c1_carbene"},
+    "generic_singlet_carbene": {
+        "smiles": "O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "conformer": "4C1",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+        "post_decorate": ("C1", "singlet_carbene"),
+    },
+    "singlet_carbene": {"alias": "generic_singlet_carbene"},
+    "glycosylidene": {"alias": "generic_singlet_carbene"},
+    "generic_radical_orbital": {
+        "smiles": "O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "conformer": "4C1",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+        "post_decorate": ("C1", "radical_orbital"),
+    },
+    "anomeric_radical_orbital": {"alias": "generic_radical_orbital"},
+    "generic_lactone": {
+        "smiles": "O=C1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "conformer": "4C1",
+        "clear_c1": False,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_aldonolactone": {"alias": "generic_lactone"},
+    "generic_sugar_lactone": {"alias": "generic_lactone"},
+    "sugar_lactone": {"alias": "generic_lactone"},
+    "lactone": {"alias": "generic_lactone"},
+    "generic_spiroketal": {
+        "smiles": "O[C@H]1[C@@H](O)[C@H](O)[C@@H](CO)O[C@@]12CCCO2",
+        "conformer": "4C1",
+        "clear_c1": False,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_45_spiroketal": {"alias": "generic_spiroketal"},
+    "spiroketal_45": {"alias": "generic_spiroketal"},
+    "generic_spiro": {"alias": "generic_spiroketal"},
     "generic_haworth_donor": {
         "generic_haworth": True,
         "variant": "donor",
@@ -1886,14 +1926,44 @@ class Mol:
             return self
 
         grp = str(group or "").strip()
+        # Interpret leading '=' or '#' naturally as genuine double/triple bonds (e.g. c1='=O', c1='=CH2')
+        if str(order) in ("1", "1.0"):
+            if grp.startswith("="):
+                order = 2
+                grp = grp[1:].strip()
+                if grp.upper() == "CH2":
+                    grp = ""
+                if str(dir).strip().lower() in ("auto", "eq", "equatorial"):
+                    rinfo_db = self._detect_sugar_ring()
+                    if rinfo_db is not None and src_id in rinfo_db["ring_set"]:
+                        uv_ext = self._widest_exterior_dir(src_id)
+                        ang_deg = math.degrees(math.atan2(uv_ext[1], uv_ext[0]))
+            elif grp.startswith("#"):
+                order = 3
+                grp = grp[1:].strip()
         if not grp:
-            # Bare skeletal bond (e.g. methyl)
+            # Bare skeletal bond (e.g. methyl, or =CH2 when order=2)
             self._add_node_and_bond(
                 src_id,
                 bl * math.cos(math.radians(ang_deg)),
                 bl * math.sin(math.radians(ang_deg)),
                 label=None,
                 order=order,
+                display=eff_disp,
+                color=col_hex,
+                label_size=label_size,
+                just=just,
+            )
+            return self
+        if str(order) in ("2", "2.0") and grp in ("O", "S"):
+            self._add_node_and_bond(
+                src_id,
+                bl * math.cos(math.radians(ang_deg)),
+                bl * math.sin(math.radians(ang_deg)),
+                label=None,
+                element=8 if grp == "O" else 16,
+                num_h=0,
+                order=2,
                 display=eff_disp,
                 color=col_hex,
                 label_size=label_size,
@@ -2626,9 +2696,9 @@ class Mol:
             return self
 
         if k in ("carbene", "carbene_shaded", "carbene_filled"):
-            # One-word pit-of-success glycosylidene carbene: soft shaded orbital cloud + crisp native LonePair inside
+            # One-word pit-of-success glycosylidene carbene: soft shaded orbital cloud + tightly centered native LonePair
             uv = _dir_from_pos(self._widest_exterior_dir(nid))
-            orb_len = float(length_bl if length_bl is not None else 0.88) * bl
+            orb_len = float(length_bl if length_bl is not None else 0.94) * bl
             ot_eff = str(orbital_type or ("lobeFilled" if k == "carbene_filled" else "lobeShaded"))
             self._decorations.append(
                 {
@@ -2642,8 +2712,9 @@ class Mol:
                     "line_width": 1.15,
                 }
             )
-            lp_dist = 0.56 * orb_len
-            sp_lp = max(4.2, 0.25 * bl)
+            # Peak visual belly of teardrop lobe lies at ~0.62 * orb_len; keep dots snugly centered inside lobe width
+            lp_dist = 0.62 * orb_len
+            sp_lp = max(4.4, 0.21 * bl)
             tx_v, ty_v = -uv[1] * sp_lp, uv[0] * sp_lp
             self._decorations.append(
                 {
@@ -2653,6 +2724,99 @@ class Mol:
                     "y": sy + uv[1] * lp_dist,
                     "x2": sx + uv[0] * lp_dist + tx_v,
                     "y2": sy + uv[1] * lp_dist + ty_v,
+                    "color": col_hex,
+                }
+            )
+            return self
+
+        if k in ("singlet_carbene", "glycosylidene", "carbene_singlet"):
+            # Textbook singlet carbene: vertical transparent empty p-lobes + horizontal shaded sp2 lobe with centered LonePair
+            uv_sp2 = _dir_from_pos((1.0, 0.0))
+            p_len = 0.72 * bl
+            sp2_len = float(length_bl if length_bl is not None else 0.94) * bl
+            px_v, py_v = -uv_sp2[1], uv_sp2[0]
+            for sgn_p in (-1.0, 1.0):
+                self._decorations.append(
+                    {
+                        "kind": "orbital",
+                        "orbital_type": "lobe",
+                        "x": sx,
+                        "y": sy,
+                        "tip_x": sx + sgn_p * px_v * p_len,
+                        "tip_y": sy + sgn_p * py_v * p_len,
+                        "color": col_hex,
+                        "line_width": 1.15,
+                    }
+                )
+            self._decorations.append(
+                {
+                    "kind": "orbital",
+                    "orbital_type": str(orbital_type or "lobeShaded"),
+                    "x": sx,
+                    "y": sy,
+                    "tip_x": sx + uv_sp2[0] * sp2_len,
+                    "tip_y": sy + uv_sp2[1] * sp2_len,
+                    "color": col_hex,
+                    "line_width": 1.15,
+                }
+            )
+            lp_dist = 0.62 * sp2_len
+            sp_lp = max(4.4, 0.22 * bl)
+            tx_v, ty_v = -uv_sp2[1] * sp_lp, uv_sp2[0] * sp_lp
+            self._decorations.append(
+                {
+                    "kind": "symbol",
+                    "symbol_type": "LonePair",
+                    "x": sx + uv_sp2[0] * lp_dist,
+                    "y": sy + uv_sp2[1] * lp_dist,
+                    "x2": sx + uv_sp2[0] * lp_dist + tx_v,
+                    "y2": sy + uv_sp2[1] * lp_dist + ty_v,
+                    "color": col_hex,
+                }
+            )
+            return self
+
+        if k in ("radical_orbital", "anomeric_radical_orbital", "p_radical"):
+            # Textbook anomeric glycosyl radical: upper empty p-lobe + axial shaded lower lobe enclosing centered Electron dot
+            nd["radical"] = 0
+            uv_dn = _dir_from_pos((0.0, 1.0))
+            up_len = 0.58 * bl
+            dn_len = float(length_bl if length_bl is not None else 0.88) * bl
+            self._decorations.append(
+                {
+                    "kind": "orbital",
+                    "orbital_type": "lobe",
+                    "x": sx,
+                    "y": sy,
+                    "tip_x": sx - uv_dn[0] * up_len,
+                    "tip_y": sy - uv_dn[1] * up_len,
+                    "color": col_hex,
+                    "line_width": 1.15,
+                }
+            )
+            self._decorations.append(
+                {
+                    "kind": "orbital",
+                    "orbital_type": str(orbital_type or "lobeShaded"),
+                    "x": sx,
+                    "y": sy,
+                    "tip_x": sx + uv_dn[0] * dn_len,
+                    "tip_y": sy + uv_dn[1] * dn_len,
+                    "color": col_hex,
+                    "line_width": 1.15,
+                }
+            )
+            el_dist = 0.63 * dn_len
+            ex_d = sx + uv_dn[0] * el_dist
+            ey_d = sy + uv_dn[1] * el_dist
+            self._decorations.append(
+                {
+                    "kind": "symbol",
+                    "symbol_type": "Electron",
+                    "x": ex_d,
+                    "y": ey_d,
+                    "x2": ex_d + 4.0,
+                    "y2": ey_d + 4.0,
                     "color": col_hex,
                 }
             )
