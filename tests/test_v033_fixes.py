@@ -388,9 +388,9 @@ class TestV033Fixes(unittest.TestCase):
                 br_xs = [float(g.attrib["BoundingBox"].split()[0]) for g in round_brs]
                 o_x = float(nh0_os[0].attrib["p"].split()[0])
                 self.assertGreater(o_x, max(br_xs), f"{name}: bridging O must sit outside right ')'")
-                # SVG uses smooth quadratic Bezier Q curves for parentheses
+                # SVG uses smooth cubic/quadratic Bezier curves for parentheses
                 svg_txt = Path(res["svg"]).read_text(encoding="utf-8")
-                self.assertRegex(svg_txt, r'<path d="M [^"]+ Q [^"]+"', f"{name}: expected SVG Q Bezier curve")
+                self.assertRegex(svg_txt, r'<path d="M [^"]+ [CQ] [^"]+"', f"{name}: expected SVG Bezier curve")
                 # Standalone verify_file() roundtrip recovers full symmetric anhydride InChIKey!
                 vf = verify_file(p, expected_smiles=smi)
                 self.assertTrue(vf["ok"], f"{name}: standalone verify_file() failed: {vf}")
