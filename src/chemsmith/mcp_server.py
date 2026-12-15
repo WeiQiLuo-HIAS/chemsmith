@@ -141,6 +141,7 @@ _CHEM_CATALOG_SECTIONS = frozenset({
     "styles",
     "abbreviations",
     "templates",
+    "gallery",
     "scenes",
     "packs",
     "playbooks",
@@ -770,6 +771,10 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                 return {"ok": True, "playbooks": get_playbooks(str(args.get("genre", "all")))}
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
+        if sec == "gallery":
+            from .workbench.gallery import get_builtin_gallery_paths
+
+            return get_builtin_gallery_paths(ensure_exists=True)
         if sec == "starters":
             return {
                 "ok": True,
@@ -819,6 +824,7 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                 }
                 for name_t, tpl in RING_TEMPLATES.items()
             }
+            from .workbench.gallery import get_builtin_gallery_paths
             from .workbench.mol import _NAMED_TEMPLATES
 
             out["workbench_templates"] = sorted(
@@ -833,6 +839,7 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                 }
                 for sname, entry in SUGAR_TRUTH_TABLE.items()
             }
+            out["visual_gallery"] = get_builtin_gallery_paths(ensure_exists=True)
         if sec in ("all", "scenes"):
             out["scenes"] = _SCENE_CATALOG
         if sec == "all":
@@ -1724,6 +1731,7 @@ def create_server():
             name="chem_catalog",
             description=(
                 "List available ChemSmith styles, ring templates, superatom abbreviations, "
+                "visual template gallery PNGs (section='gallery' or 'templates'), "
                 "scene layouts, packs, literature figure design playbooks, and copy-paste starter recipes (section='starters')."
             ),
             inputSchema={
@@ -1731,7 +1739,7 @@ def create_server():
                 "properties": {
                     "section": {
                         "type": "string",
-                        "enum": ["all", "starters", "styles", "abbreviations", "templates", "scenes", "packs", "playbooks", "preferences"],
+                        "enum": ["all", "starters", "styles", "abbreviations", "templates", "gallery", "scenes", "packs", "playbooks", "preferences"],
                         "default": "all",
                     },
                     "genre": {

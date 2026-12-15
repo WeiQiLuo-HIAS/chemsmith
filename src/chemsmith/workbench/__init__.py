@@ -9,6 +9,7 @@ from .journal import (
     load_journal,
     record_edit_feedback,
 )
+from .gallery import GALLERY_FILENAMES, generate_template_gallery, get_builtin_gallery_paths
 from .mol import Mol
 from .ops import run_workbench_ops
 from .paths import (
@@ -45,6 +46,9 @@ __all__ = [
     "ItemHandle",
     "GroupHandle",
     "Mol",
+    "GALLERY_FILENAMES",
+    "generate_template_gallery",
+    "get_builtin_gallery_paths",
     "run_workbench_ops",
     "PALETTE",
     "ColorTable",

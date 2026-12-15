@@ -1888,14 +1888,18 @@ def build_generic_haworth_molecule(
     pg_raw = sp["pg_label"] if "pg_label" in sp else "PGO"
     pg_label = str(pg_raw).strip() if pg_raw is not None else ""
 
-    if is_oxo:
-        anom_group = ""
-    elif "anomeric_group" in sp:
+    if "anomeric_group" in sp:
         ag_raw = sp["anomeric_group"]
         anom_group = str(ag_raw).strip() if ag_raw is not None else ""
+    elif is_oxo:
+        anom_group = ""
     else:
         anom_group = "OABz" if variant == "donor" else "OR'"
-    anom_bond = str(sp.get("anomeric_bond") or "wavy").strip().lower()
+    raw_anom_bond = sp.get("anomeric_bond")
+    if raw_anom_bond is None or str(raw_anom_bond).strip() == "":
+        anom_bond = "plain" if is_oxo else "wavy"
+    else:
+        anom_bond = str(raw_anom_bond).strip().lower()
     counterion_raw = sp.get("counterion")
     counterion = str(counterion_raw).strip() if counterion_raw is not None else ""
     circled_charge = bool(sp.get("circled_charge", False))
@@ -2046,7 +2050,7 @@ def build_generic_haworth_molecule(
         ir_atoms.extend([AtomIR(pg_top_id, "*", label=pg_label), AtomIR(pg_bot_id, "C")])
         ir_bonds.append(BondIR(f"{pfx}_b_pg", pg_top_id, pg_bot_id, order=1.0))
 
-    if (not is_oxo) and anom_group:
+    if anom_group:
         lg_id = f"{pfx}_lg"
         if anom_bond == "alpha":
             lg_xy = (c1_xy[0], c1_xy[1] + 0.96 * bl)
@@ -2111,9 +2115,10 @@ def build_generic_haworth_molecule(
                 "size": label_size,
             })
         if counterion:
+            extra_ci_shift = (1.35 * bl + len(anom_group) * 0.48 * label_size) if anom_group else 0.0
             captions.append({
                 "text": _format_counterion_markup(counterion),
-                "x": c1_xy[0] + 0.62 * bl,
+                "x": c1_xy[0] + 0.62 * bl + extra_ci_shift,
                 "y": c1_xy[1] + 0.35 * label_size,
                 "justification": "Left",
                 "color_idx": col,

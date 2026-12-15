@@ -325,7 +325,8 @@ def run_workbench_ops(
                     "op", "as", "name", "smiles_or_template", "smiles", "template",
                     "sugar_spec", "subs", "acetals", "anomeric_quat",
                     "conformer", "oxocarbenium_conformer", "dummy_labels", "scaffolds",
-                    "protect", "keep", "transform", "style_pack", "explicit_heteroatom_me",
+                    "protect", "pg", "c1", "c1_dir", "counterion",
+                    "keep", "transform", "style_pack", "explicit_heteroatom_me",
                 }
             }
             m = Mol.stamp(
@@ -341,6 +342,10 @@ def run_workbench_ops(
                 dummy_labels=step.get("dummy_labels"),
                 scaffolds=bool(step.get("scaffolds", True)),
                 protect=step.get("protect"),
+                pg=step.get("pg"),
+                c1=step.get("c1"),
+                c1_dir=str(step.get("c1_dir", "auto")),
+                counterion=step.get("counterion"),
                 keep=tuple(step.get("keep") or ("C1",)),
                 transform=step.get("transform"),
                 style_pack=str(step.get("style_pack", "thesis_minimal")),
@@ -708,6 +713,8 @@ def run_workbench_ops(
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role"),
                 tags=step.get("tags"),
+                auto_chem=bool(step.get("auto_chem", True)),
+                literal=bool(step.get("literal", False)),
             )
             handles[h.id] = h
             if alias:
@@ -771,6 +778,8 @@ def run_workbench_ops(
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role"),
                 tags=step.get("tags"),
+                auto_chem=bool(step.get("auto_chem", True)),
+                literal=bool(step.get("literal", False)),
             )
             handles[h.id] = h
             if alias:

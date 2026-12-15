@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from rdkit import Chem
 
-from ..core.ir import INTENT_KEYS, DisplayIntent, ir_from_smiles
+from ..core.ir import INTENT_KEYS, DisplayIntent, ir_from_generic_haworth, ir_from_smiles
 from ..core.label_truth import estimate_char_width, flip_left_chem_label
 from ..core.rich_text import _ALREADY_REVERSED_CHEM_LABELS, _LEFT_CHEM_LABEL_FLIPS
 from ..core.sugar_truth import SUGAR_TRUTH_TABLE, compile_sugar_spec, parse_sugar_name
@@ -81,6 +81,138 @@ _NAMED_TEMPLATES: Dict[str, Dict[str, Any]] = {
     },
     "oxo_4c1": {"alias": "oxo_chair_4c1"},
     "chair_oxo": {"alias": "oxo_chair_4c1"},
+    # First-class generic (OPG)n carbohydrate skeletons & reactive intermediates (one-line stamp!)
+    "generic_pyranose_4c1": {
+        "smiles": "O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "conformer": "4C1",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_chair": {"alias": "generic_pyranose_4c1"},
+    "generic_4c1": {"alias": "generic_pyranose_4c1"},
+    "generic_donor": {"alias": "generic_pyranose_4c1"},
+    "generic_pyranose": {"alias": "generic_pyranose_4c1"},
+    "generic_pyranose_1c4": {
+        "smiles": "O[C@@H]1O[C@@H](C)[C@H](OCc2ccccc2)[C@@H](OCc2ccccc2)[C@@H]1OCc2ccccc2",
+        "conformer": "1C4",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_1c4": {"alias": "generic_pyranose_1c4"},
+    "generic_exo_glycal": {
+        "smiles": "C=C1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "conformer": "4C1",
+        "clear_c1": False,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_exoglycal": {"alias": "generic_exo_glycal"},
+    "generic_1_methylene": {"alias": "generic_exo_glycal"},
+    "generic_endo_glycal": {
+        "smiles": "C1=CO[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "conformer": "4H5",
+        "clear_c1": False,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_glycal": {"alias": "generic_endo_glycal"},
+    "generic_1,2_glycal": {"alias": "generic_endo_glycal"},
+    "generic_4h3_oxo": {
+        "smiles": "CC1=[O+][C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "oxocarbenium_conformer": "4H3",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_pyranose_4h3_oxo": {"alias": "generic_4h3_oxo"},
+    "generic_oxo": {"alias": "generic_4h3_oxo"},
+    "generic_oxocarbenium": {"alias": "generic_4h3_oxo"},
+    "generic_oxo_4h3": {"alias": "generic_4h3_oxo"},
+    "generic_3h4_oxo": {
+        "smiles": "CC1=[O+][C@@H](C)[C@H](OCc2ccccc2)[C@@H](OCc2ccccc2)[C@@H]1OCc2ccccc2",
+        "oxocarbenium_conformer": "3H4",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_pyranose_3h4_oxo": {"alias": "generic_3h4_oxo"},
+    "generic_oxo_3h4": {"alias": "generic_3h4_oxo"},
+    "generic_4h3_sideon_oxo": {
+        "smiles": "CC1=[O+][C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "oxocarbenium_conformer": "4H3_sideon",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_woerpel_4h3": {"alias": "generic_4h3_sideon_oxo"},
+    "oxo_4h3_sideon": {
+        "smiles": "CC1=[O+][C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "oxocarbenium_conformer": "4H3_sideon",
+        "clear_c1": True,
+        "strip_if_unprotected": True,
+    },
+    "generic_oxo_chair_4c1": {
+        "smiles": "CC1=[O+][C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "oxocarbenium_conformer": "chair_4C1",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_chair_oxo": {"alias": "generic_oxo_chair_4c1"},
+    "generic_furanose_oxo": {
+        "smiles": "CC1=[O+][C@H](CO)[C@@H](O)[C@H]1O",
+        "oxocarbenium_conformer": "3E",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+    },
+    "generic_furanose_3e_oxo": {"alias": "generic_furanose_oxo"},
+    "generic_3e_oxo": {"alias": "generic_furanose_oxo"},
+    "furanose_oxo_3e": {
+        "smiles": "CC1=[O+][C@H](CO)[C@@H](O)[C@H]1O",
+        "oxocarbenium_conformer": "3E",
+        "clear_c1": True,
+        "strip_if_unprotected": True,
+    },
+    "generic_c1_radical": {
+        "smiles": "O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "conformer": "4C1",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+        "post_decorate": ("C1", "radical"),
+    },
+    "generic_anomeric_radical": {"alias": "generic_c1_radical"},
+    "generic_pyranose_radical": {"alias": "generic_c1_radical"},
+    "generic_c1_carbene": {
+        "smiles": "O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
+        "conformer": "4C1",
+        "clear_c1": True,
+        "default_protect": "(OPG)n",
+        "strip_if_unprotected": True,
+        "post_decorate": ("C1", "carbene"),
+    },
+    "generic_anomeric_carbene": {"alias": "generic_c1_carbene"},
+    "generic_pyranose_carbene": {"alias": "generic_c1_carbene"},
+    "generic_haworth_donor": {
+        "generic_haworth": True,
+        "variant": "donor",
+        "default_pg": "(OPG)n",
+        "default_c1": "OABz",
+        "default_c1_dir": "wavy",
+    },
+    "generic_haworth": {"alias": "generic_haworth_donor"},
+    "generic_haworth_oxo": {
+        "generic_haworth": True,
+        "variant": "oxocarbenium",
+        "default_pg": "(OPG)n",
+        "default_c1": "",
+        "default_c1_dir": "plain",
+        "circled_charge": True,
+    },
+    "generic_haworth_oxocarbenium": {"alias": "generic_haworth_oxo"},
     "1,2_orthoester": {
         "smiles": "CO[C@]1(C)O[C@H]2[C@@H](OCc3ccccc3)[C@H](OCc3ccccc3)[C@@H](COCc3ccccc3)O[C@H]2O1",
         "conformer": "4C1",
@@ -504,6 +636,10 @@ class Mol:
         dummy_labels: Optional[Union[Dict[int, str], Sequence[str]]] = None,
         scaffolds: bool = True,
         protect: Optional[str] = None,
+        pg: Optional[str] = None,
+        c1: Optional[str] = None,
+        c1_dir: str = "auto",
+        counterion: Optional[str] = None,
         keep: Sequence[str] = ("C1",),
         transform: Optional[str] = None,
         style_pack: str = "thesis_minimal",
@@ -512,10 +648,13 @@ class Mol:
         **kwargs: Any,
     ) -> "Mol":
         """Stamp any molecule from a SMILES string, named template, or sugar_truth name/spec into a live editable Mol."""
+        if protect is None and pg is not None:
+            protect = pg
         tpl_spec: Optional[Dict[str, Any]] = None
         eff_sugar_spec: Optional[Dict[str, Any]] = copy.deepcopy(sugar_spec) if isinstance(sugar_spec, dict) else None
         raw_smi: Optional[str] = smiles
         sugar_pg_applied = False
+        is_generic_haworth_tpl = False
 
         if eff_sugar_spec is not None:
             if subs and "residues" not in eff_sugar_spec:
@@ -580,14 +719,40 @@ class Mol:
 
         eff_conformer = conformer
         eff_oxo_conf = oxocarbenium_conformer
+        gh_spec_built: Optional[Dict[str, Any]] = None
         if tpl_spec is not None:
-            raw_smi = tpl_spec["smiles"]
+            if tpl_spec.get("generic_haworth"):
+                is_generic_haworth_tpl = True
+                gh_pg = protect if protect is not None else tpl_spec.get("default_pg", "(OPG)n")
+                eff_c1_gh = c1
+                if eff_c1_gh is None and isinstance(subs, dict) and "C1" in subs:
+                    eff_c1_gh = subs["C1"]
+                if eff_c1_gh is None:
+                    eff_c1_gh = tpl_spec.get("default_c1", "")
+                eff_c1_dir_gh = (
+                    c1_dir
+                    if (c1_dir and str(c1_dir).strip().lower() != "auto")
+                    else tpl_spec.get("default_c1_dir", "plain")
+                )
+                gh_spec_built = {
+                    "variant": tpl_spec.get("variant", "donor"),
+                    "pg_label": str(gh_pg) if gh_pg is not None else "",
+                    "anomeric_group": str(eff_c1_gh) if eff_c1_gh is not None else "",
+                    "anomeric_bond": str(eff_c1_dir_gh),
+                    "circled_charge": bool(tpl_spec.get("circled_charge", False)),
+                }
+                if counterion:
+                    gh_spec_built["counterion"] = str(counterion)
+            else:
+                raw_smi = tpl_spec["smiles"]
             if eff_conformer == "auto" and "conformer" in tpl_spec:
                 eff_conformer = tpl_spec["conformer"]
             if eff_oxo_conf == "auto" and "oxocarbenium_conformer" in tpl_spec:
                 eff_oxo_conf = tpl_spec["oxocarbenium_conformer"]
 
-        if eff_sugar_spec is not None:
+        if gh_spec_built is not None:
+            ir = ir_from_generic_haworth(gh_spec_built)
+        elif eff_sugar_spec is not None:
             ir = compile_sugar_spec(eff_sugar_spec)
             if eff_conformer == "auto" and isinstance(eff_sugar_spec.get("conformer"), str):
                 eff_conformer = eff_sugar_spec["conformer"]
@@ -692,52 +857,97 @@ class Mol:
             role_ids=exact_role_ids or None,
         )
         mol._scaffold_summary = scaff_summary
-        # Preserve page-level curved/square brackets and repeat subscript "2" emitted by
-        # symmetric anhydride shorthand (anhydride_shorthand="bracket2" | "square").
-        if want_anh_collapse and page is not None:
+        # Preserve page-level native decorations emitted by assemble_scene:
+        #   - GraphicType="Symbol" (oxocarbenium O5+ CirclePlus, radical Electron, LonePair, CircleMinus)
+        #   - GraphicType="Orbital" (shaded/empty orbital clouds)
+        #   - GraphicType="Line" (e.g. generic_haworth left wavy scission line)
+        #   - GraphicType="Bracket" & repeat/counterion <t> captions (symmetric anhydrides, generic_haworth)
+        if page is not None:
             for g_el in page.findall("graphic"):
-                if g_el.attrib.get("GraphicType") != "Bracket":
-                    continue
+                gtype = str(g_el.attrib.get("GraphicType") or "")
                 bb_parts = [float(v) for v in (g_el.attrib.get("BoundingBox") or "").split()]
-                if len(bb_parts) != 4:
-                    continue
                 c_idx_g = int(g_el.attrib.get("color", "3") or "3")
-                btype = "Square" if want_square_anh else str(g_el.attrib.get("BracketType", "Round"))
-                mol._decorations.append(
-                    {
-                        "kind": "bracket",
-                        "x1": bb_parts[0],
-                        "y1": bb_parts[1],
-                        "x2": bb_parts[2],
-                        "y2": bb_parts[3],
-                        "bracket_type": btype,
-                        "lip_size": float(g_el.attrib.get("LipSize", "60") or "60"),
-                        "line_width": float(g_el.attrib.get("LineWidth", "1.30") or "1.30"),
-                        "color": ct.get(c_idx_g, "#000000"),
-                    }
-                )
-            for t_el in page.findall("t"):
-                tx_p, ty_p = _parse_xy(t_el.attrib.get("p"))
-                s_els = t_el.findall("s")
-                txt_c = "".join(s.text or "" for s in s_els)
-                if not txt_c.strip():
-                    continue
-                sz_c = float(s_els[0].attrib.get("size", str(round(0.78 * lsz, 1)))) if s_els else round(0.78 * lsz, 1)
-                c_idx_t = int(s_els[0].attrib.get("color", "3") or "3") if s_els else 3
-                just_c = str(t_el.attrib.get("Justification", t_el.attrib.get("CaptionJustification", "Left")) or "Left")
-                mol._decorations.append(
-                    {
-                        "kind": "text_symbol",
-                        "subtype": "repeat_count",
-                        "x": tx_p,
-                        "y": ty_p,
-                        "text": txt_c,
-                        "just": just_c,
-                        "size": sz_c,
-                        "bold": False,
-                        "color": ct.get(c_idx_t, "#000000"),
-                    }
-                )
+                g_col = ct.get(c_idx_g, "#000000")
+                if gtype == "Symbol" and len(bb_parts) == 4:
+                    mol._decorations.append(
+                        {
+                            "kind": "symbol",
+                            "symbol_type": str(g_el.attrib.get("SymbolType", "Electron")),
+                            "x": bb_parts[0],
+                            "y": bb_parts[1],
+                            "x2": bb_parts[2],
+                            "y2": bb_parts[3],
+                            "color": g_col,
+                        }
+                    )
+                elif gtype == "Orbital":
+                    c3 = [float(v) for v in (g_el.attrib.get("Center3D") or "").split()]
+                    m3 = [float(v) for v in (g_el.attrib.get("MajorAxisEnd3D") or "").split()]
+                    if len(c3) >= 2 and len(m3) >= 2:
+                        mol._decorations.append(
+                            {
+                                "kind": "orbital",
+                                "orbital_type": str(g_el.attrib.get("OrbitalType", "lobeShaded")),
+                                "x": c3[0],
+                                "y": c3[1],
+                                "tip_x": m3[0],
+                                "tip_y": m3[1],
+                                "line_width": float(g_el.attrib.get("LineWidth", "1.15") or "1.15"),
+                                "color": g_col,
+                            }
+                        )
+                elif gtype == "Line" and len(bb_parts) == 4:
+                    mol._decorations.append(
+                        {
+                            "kind": "line",
+                            "x1": bb_parts[0],
+                            "y1": bb_parts[1],
+                            "x2": bb_parts[2],
+                            "y2": bb_parts[3],
+                            "line_type": str(g_el.attrib.get("LineType", "")),
+                            "line_width": float(g_el.attrib.get("LineWidth", "1.59") or "1.59"),
+                            "color": g_col,
+                        }
+                    )
+                elif gtype == "Bracket" and want_anh_collapse and len(bb_parts) == 4:
+                    btype = "Square" if want_square_anh else str(g_el.attrib.get("BracketType", "Round"))
+                    mol._decorations.append(
+                        {
+                            "kind": "bracket",
+                            "x1": bb_parts[0],
+                            "y1": bb_parts[1],
+                            "x2": bb_parts[2],
+                            "y2": bb_parts[3],
+                            "bracket_type": btype,
+                            "lip_size": float(g_el.attrib.get("LipSize", "60") or "60"),
+                            "line_width": float(g_el.attrib.get("LineWidth", "1.30") or "1.30"),
+                            "color": g_col,
+                        }
+                    )
+            if want_anh_collapse or is_generic_haworth_tpl:
+                for t_el in page.findall("t"):
+                    tx_p, ty_p = _parse_xy(t_el.attrib.get("p"))
+                    s_els = t_el.findall("s")
+                    txt_c = "".join(s.text or "" for s in s_els)
+                    if not txt_c.strip():
+                        continue
+                    sz_c = float(s_els[0].attrib.get("size", str(round(0.78 * lsz, 1)))) if s_els else round(0.78 * lsz, 1)
+                    c_idx_t = int(s_els[0].attrib.get("color", "3") or "3") if s_els else 3
+                    face_t = int(s_els[0].attrib.get("face", "0") or "0") if s_els else 0
+                    just_c = str(t_el.attrib.get("Justification", t_el.attrib.get("CaptionJustification", "Left")) or "Left")
+                    mol._decorations.append(
+                        {
+                            "kind": "text_symbol",
+                            "subtype": "repeat_count" if want_anh_collapse else "page_caption",
+                            "x": tx_p,
+                            "y": ty_p,
+                            "text": txt_c,
+                            "just": just_c,
+                            "size": sz_c,
+                            "bold": bool(face_t & 1),
+                            "color": ct.get(c_idx_t, "#000000"),
+                        }
+                    )
         mol._stamp_recipe = {
             "smiles_or_template": smiles_or_template,
             "smiles": smiles,
@@ -751,6 +961,9 @@ class Mol:
             "dummy_labels": copy.deepcopy(dummy_labels),
             "scaffolds": scaffolds,
             "protect": protect,
+            "c1": c1,
+            "c1_dir": c1_dir,
+            "counterion": counterion,
             "keep": tuple(keep),
             "transform": transform,
             "style_pack": style_pack,
@@ -793,27 +1006,63 @@ class Mol:
                         nd["label_size"] = lsz
                         nd["label_offset"] = _label_anchor_offset(just, lsz)
 
-        # Template cleanup & optional Markush / concrete-OH protection (not recorded as user post-stamp edits)
+        # Template cleanup, Markush / concrete-OH protection, C1 shorthand & reactive-intermediate decoration
         mol._replaying = True
         try:
-            if tpl_spec is not None:
+            if tpl_spec is not None and not is_generic_haworth_tpl:
                 if tpl_spec.get("clear_c1"):
                     mol.clear_site("C1")
-                if protect:
-                    mol.markush(protect, keep=keep)
+                eff_prot = protect if protect is not None else tpl_spec.get("default_protect")
+                if eff_prot is not None and str(eff_prot).strip():
+                    p_str = str(eff_prot).strip()
+                    if _is_markush_protect_pattern(p_str):
+                        mol.markush(p_str, keep=keep)
+                    else:
+                        # Concrete protecting group (e.g. "Bn", "Ac", "Bz", "TBS") on a named sugar template:
+                        # keep full ring substituents and swap OBn -> O{pg} or cap free -OH cleanly!
+                        pg_clean = p_str[1:] if (p_str.startswith("O") and len(p_str) >= 2 and p_str[1].isupper()) else p_str
+                        swapped = 0
+                        if pg_clean.lower() != "bn":
+                            swapped = mol.swap_group("OBn", f"O{pg_clean}")
+                        else:
+                            # Already OBn-protected template: check if OBn labels exist
+                            swapped = sum(
+                                1 for nd_x in mol._nodes.values()
+                                if _plain_text_of_spans(nd_x.get("label_spans")) in ("OBn", "BnO")
+                            )
+                        if swapped == 0:
+                            capped = mol.protect_oh(pg_clean, keep=keep if keep != ("C1",) else ())
+                            if capped == 0:
+                                mol.markush(p_str, keep=keep)
                 elif tpl_spec.get("strip_if_unprotected"):
                     mol._strip_ring_substituents(keep=keep)
-            elif protect and not sugar_pg_applied:
-                p_str = str(protect).strip()
-                is_markush_pat = _is_markush_protect_pattern(p_str)
-                if is_markush_pat:
-                    mol.markush(p_str, keep=keep)
-                else:
-                    # Concrete protecting group (e.g. "TES", "TBS", "Bn", "Ac") on a real SMILES
-                    # (including disaccharides/oligosaccharides): cap free -OH groups cleanly without stripping rings!
-                    capped = mol.protect_oh(p_str, keep=keep if keep != ("C1",) else ())
-                    if capped == 0:
+
+                eff_c1 = c1
+                if eff_c1 is None and isinstance(subs, dict) and "C1" in subs:
+                    eff_c1 = subs["C1"]
+                if eff_c1 is not None and str(eff_c1).strip():
+                    if not tpl_spec.get("clear_c1"):
+                        mol.clear_site("C1")
+                    mol.attach("C1", str(eff_c1).strip(), dir=c1_dir)
+
+                post_dec = tpl_spec.get("post_decorate")
+                if isinstance(post_dec, (tuple, list)) and len(post_dec) >= 2:
+                    mol.decorate(str(post_dec[0]), str(post_dec[1]))
+            elif not is_generic_haworth_tpl:
+                if protect and not sugar_pg_applied:
+                    p_str = str(protect).strip()
+                    is_markush_pat = _is_markush_protect_pattern(p_str)
+                    if is_markush_pat:
                         mol.markush(p_str, keep=keep)
+                    else:
+                        # Concrete protecting group (e.g. "TES", "TBS", "Bn", "Ac") on a real SMILES
+                        # (including disaccharides/oligosaccharides): cap free -OH groups cleanly without stripping rings!
+                        capped = mol.protect_oh(p_str, keep=keep if keep != ("C1",) else ())
+                        if capped == 0:
+                            mol.markush(p_str, keep=keep)
+                if c1 is not None and str(c1).strip() and eff_sugar_spec is None:
+                    mol.clear_site("C1")
+                    mol.attach("C1", str(c1).strip(), dir=c1_dir)
         finally:
             mol._replaying = False
 
@@ -1168,8 +1417,12 @@ class Mol:
         elif rinfo["kind"] == "pyranose":
             c4_id, c3_id, c5_id = roles["C4"], roles["C3"], roles["C5"]
             p4, p3 = self._nodes[c4_id], self._nodes[c3_id]
-            # On 3D rotate_180_h (y_flip), C4-C3 is the flat top-back edge while C4-C5 is the steep right sidewall!
-            if abs(p4["y"] - p3["y"]) < 0.65 * abs(p4["x"] - p3["x"]):
+            m43_x = 0.5 * (p4["x"] + p3["x"])
+            m43_y = 0.5 * (p4["y"] + p3["y"])
+            # On stereoelectronic side-on 4H3/3H4, C4-C3 crosses directly through the ring center near O5;
+            # on 3D rotate_180_h (y_flip), C4-C3 is the flat top-back edge while C4-C5 is the outer sidewall.
+            c43_through_center = math.hypot(m43_x - rinfo["ring_cx"], m43_y - rinfo["ring_cy"]) < 0.35 * self.bond_length
+            if c43_through_center or abs(p4["y"] - p3["y"]) < 0.65 * abs(p4["x"] - p3["x"]):
                 u_id, v_id = c4_id, c5_id
             else:
                 u_id, v_id = c4_id, c3_id
@@ -1181,7 +1434,7 @@ class Mol:
         mx = 0.5 * (pu["x"] + pv["x"])
         my = 0.5 * (pu["y"] + pv["y"])
 
-        # Point Markush stub outward away from ring center (left on standard chair, right if flipped)
+        # Point Markush stub outward away from ring center (left on standard chair, right if flipped/side-on C4-C5)
         out_sign = -1.0 if mx <= rinfo["ring_cx"] + 1e-3 else 1.0
         just = "Right" if out_sign < 0 else "Left"
         in_x = mx - out_sign * float(length_in)
@@ -1191,6 +1444,20 @@ class Mol:
         id_in = self._alloc_id()
         id_out = self._alloc_id()
         id_b = self._alloc_id()
+
+        # Register mutual CrossingBonds with the crossed ring bond for native ChemDraw white halo & clean Gate 2
+        crossed_ring_ids: List[str] = []
+        ring_z_max = 1
+        for bd_r in self._bonds:
+            if {bd_r["b"], bd_r["e"]} == {u_id, v_id}:
+                rbid = str(bd_r.get("id") or "")
+                if rbid:
+                    crossed_ring_ids.append(rbid)
+                    cbl = list(bd_r.get("crossing_bonds") or [])
+                    if id_b not in cbl:
+                        cbl.append(id_b)
+                    bd_r["crossing_bonds"] = cbl
+                ring_z_max = max(ring_z_max, int(bd_r.get("z", 1) or 1))
 
         spans = parse_workbench_text(
             label,
@@ -1246,8 +1513,8 @@ class Mol:
                 "display": "",
                 "double_position": "",
                 "color": col_hex,
-                "z": 5,
-                "crossing_bonds": [],
+                "z": max(10, ring_z_max + 5),
+                "crossing_bonds": crossed_ring_ids,
                 "is_markush": True,
             }
         )
@@ -1362,6 +1629,12 @@ class Mol:
                 return (180.0 - 37.41 if is_xflip else 37.41, None)
             return (37.41, None)
 
+        if d == "auto":
+            if rinfo is not None and rinfo["roles"].get("C1") == src_id and rinfo["is_oxo"]:
+                d = "eq"
+            else:
+                d = "eq"
+
         if rinfo is not None and src_id in rinfo["ring_set"]:
             ring_order: List[str] = rinfo["ring_order"]
             k = ring_order.index(src_id)
@@ -1372,6 +1645,17 @@ class Mol:
             role = role_by_id.get(src_id, "")
             is_xflip = self._nodes[rinfo["roles"]["C1"]]["x"] < rinfo["ring_cx"]
 
+            if d in ("alpha", "beta"):
+                if role == "C1":
+                    if rinfo["kind"] == "furanose":
+                        return (90.0 if d == "alpha" else -90.0, 0.94)
+                    ymid_c1 = 0.5 * (p_prev["y"] + p_next["y"])
+                    is_down_ax = p_cur["y"] > ymid_c1
+                    if d == "alpha":
+                        return (90.0, 0.94) if is_down_ax else (165.0 if is_xflip else 15.0, None)
+                    return (-165.0 if is_xflip else -15.0, None) if is_down_ax else (-90.0, 0.94)
+                d = "ax" if d == "alpha" else "eq"
+
             if d in ("ax", "axial"):
                 ymid = 0.5 * (p_prev["y"] + p_next["y"])
                 ax_deg = 90.0 if p_cur["y"] > ymid else -90.0
@@ -1379,12 +1663,18 @@ class Mol:
 
             if d in ("eq", "equatorial"):
                 if role == "C1":
+                    if rinfo["is_oxo"]:
+                        if rinfo["kind"] == "furanose":
+                            return (150.0 if is_xflip else 30.0, None)
+                        v1x, v1y = p_prev["x"] - p_cur["x"], p_prev["y"] - p_cur["y"]
+                        v2x, v2y = p_next["x"] - p_cur["x"], p_next["y"] - p_cur["y"]
+                        l1, l2 = math.hypot(v1x, v1y) or 1.0, math.hypot(v2x, v2y) or 1.0
+                        bx, by = -(v1x / l1 + v2x / l2), -(v1y / l1 + v2y / l2)
+                        if math.hypot(bx, by) > 1e-4:
+                            return (math.degrees(math.atan2(by, bx)), None)
+                        return (170.0 if is_xflip else 10.0, None)
                     ymid_c1 = 0.5 * (p_prev["y"] + p_next["y"])
                     is_yflip = p_cur["y"] < ymid_c1
-                    if rinfo["is_oxo"]:
-                        if is_yflip:
-                            return (170.0 if is_xflip else 10.0, None)
-                        return (-170.0 if is_xflip else -10.0, None)
                     if is_yflip:
                         return (165.0 if is_xflip else 15.0, None)
                     return (-165.0 if is_xflip else -15.0, None)
@@ -2469,7 +2759,7 @@ class Mol:
             if nd.get("inner_fragment") is not None:
                 _shift_xml_subtree(nd["inner_fragment"], dx, dy)
         for dec in self._decorations:
-            if dec.get("kind") == "bracket":
+            if dec.get("kind") in ("bracket", "line"):
                 dec["x1"] += dx
                 dec["y1"] += dy
                 dec["x2"] += dx
@@ -2520,6 +2810,9 @@ class Mol:
                 dummy_labels=rec["dummy_labels"],
                 scaffolds=rec["scaffolds"],
                 protect=rec["protect"],
+                c1=rec.get("c1"),
+                c1_dir=str(rec.get("c1_dir") or "auto"),
+                counterion=rec.get("counterion"),
                 keep=rec["keep"],
                 transform=next_tr,
                 style_pack=rec["style_pack"],
@@ -2595,6 +2888,9 @@ class Mol:
             dummy_labels=rec["dummy_labels"],
             scaffolds=rec["scaffolds"],
             protect=rec["protect"],
+            c1=rec.get("c1"),
+            c1_dir=str(rec.get("c1_dir") or "auto"),
+            counterion=rec.get("counterion"),
             keep=rec["keep"],
             transform=rec.get("transform"),
             style_pack=rec["style_pack"],
@@ -2652,6 +2948,9 @@ class Mol:
                 nx1, nx2 = 2.0 * cx - dec["x1"], 2.0 * cx - dec["x2"]
                 # Swap p1 <-> p2 so inward-facing curved/square bracket flips cleanly across vertical axis
                 dec["x1"], dec["y1"], dec["x2"], dec["y2"] = nx2, dec["y2"], nx1, dec["y1"]
+            elif dec.get("kind") == "line":
+                dec["x1"] = 2.0 * cx - dec["x1"]
+                dec["x2"] = 2.0 * cx - dec["x2"]
             elif dec.get("kind") == "orbital":
                 dec["x"] = 2.0 * cx - dec["x"]
                 dec["tip_x"] = 2.0 * cx - dec["tip_x"]
@@ -2689,6 +2988,9 @@ class Mol:
             if dec.get("kind") == "bracket":
                 ny1, ny2 = 2.0 * cy - dec["y1"], 2.0 * cy - dec["y2"]
                 dec["x1"], dec["y1"], dec["x2"], dec["y2"] = dec["x2"], ny2, dec["x1"], ny1
+            elif dec.get("kind") == "line":
+                dec["y1"] = 2.0 * cy - dec["y1"]
+                dec["y2"] = 2.0 * cy - dec["y2"]
             elif dec.get("kind") == "orbital":
                 dec["y"] = 2.0 * cy - dec["y"]
                 dec["tip_y"] = 2.0 * cy - dec["tip_y"]
@@ -2716,7 +3018,7 @@ class Mol:
             if nd.get("inner_fragment") is not None:
                 _transform_xml_subtree(nd["inner_fragment"], rot_pt)
         for dec in self._decorations:
-            if dec.get("kind") == "bracket":
+            if dec.get("kind") in ("bracket", "line"):
                 dec["x1"], dec["y1"] = rot_pt(dec["x1"], dec["y1"])
                 dec["x2"], dec["y2"] = rot_pt(dec["x2"], dec["y2"])
             elif dec.get("kind") == "orbital":
@@ -2795,6 +3097,10 @@ class Mol:
                 lip_pad = 6.0
                 xs.extend([min(dec["x1"], dec["x2"]) - lip_pad, max(dec["x1"], dec["x2"]) + lip_pad])
                 ys.extend([min(dec["y1"], dec["y2"]) - 2.0, max(dec["y1"], dec["y2"]) + 2.0])
+            elif dec["kind"] == "line":
+                pad_l = 4.0 if str(dec.get("line_type", "")).lower() == "wavy" else 1.5
+                xs.extend([min(dec["x1"], dec["x2"]) - pad_l, max(dec["x1"], dec["x2"]) + pad_l])
+                ys.extend([min(dec["y1"], dec["y2"]) - pad_l, max(dec["y1"], dec["y2"]) + pad_l])
             elif dec["kind"] == "orbital":
                 ox_o, oy_o = float(dec["x"]), float(dec["y"])
                 tx_o, ty_o = float(dec["tip_x"]), float(dec["tip_y"])
@@ -3014,9 +3320,25 @@ class Mol:
                 b_attr["CrossingBonds"] = " ".join(cbs)
             ET.SubElement(frag, "b", b_attr)
 
-        # 3. Foreground decorations (•, ••, ⊕, ⊖, symmetric-anhydride brackets & repeat counts)
+        # 3. Foreground decorations (•, ••, ⊕, ⊖, wavy lines, symmetric-anhydride brackets & repeat counts)
         for dec in self._decorations:
-            if dec["kind"] == "bracket":
+            if dec["kind"] == "line":
+                cidx = color_table.register(dec.get("color", "#000000"))
+                l_attr: Dict[str, str] = {
+                    "id": alloc_id(),
+                    "Z": alloc_z(),
+                    "GraphicType": "Line",
+                    "BoundingBox": (
+                        f"{dec['x1'] + dx:.2f} {dec['y1'] + dy:.2f} "
+                        f"{dec['x2'] + dx:.2f} {dec['y2'] + dy:.2f}"
+                    ),
+                    "color": str(cidx),
+                    "LineWidth": f"{float(dec.get('line_width', 1.59)):.2f}",
+                }
+                if dec.get("line_type"):
+                    l_attr["LineType"] = str(dec["line_type"])
+                fg_elems.append(ET.Element("graphic", l_attr))
+            elif dec["kind"] == "bracket":
                 cidx = color_table.register(dec.get("color", "#000000"))
                 fg_elems.append(
                     ET.Element(
@@ -3131,9 +3453,9 @@ class Mol:
 
         rec = self._stamp_recipe or {}
         tpl_raw = str(rec.get("template") or rec.get("smiles_or_template") or "").strip().lower()
-        if tpl_raw in ("exo_glycal", "exoglycal"):
+        if tpl_raw in ("exo_glycal", "exoglycal", "generic_exo_glycal", "generic_exoglycal", "generic_1_methylene"):
             add_tag("exo_glycal")
-        if tpl_raw in ("oxo_4h3", "4h3", "oxo", "oxocarbenium", "oxo_chair_4c1", "oxo_4c1", "chair_oxo"):
+        if "oxo" in tpl_raw or tpl_raw in ("4h3", "3h4"):
             add_tag("oxocarbenium")
 
         rinfo = self._detect_sugar_ring()
@@ -3153,7 +3475,7 @@ class Mol:
             sot = str(rec["smiles_or_template"])
             cand = _resolve_template(sot)
             if cand is not None:
-                raw_smi = cand["smiles"]
+                raw_smi = cand.get("smiles")
             elif _try_parse_truth_sugar(sot) is None:
                 raw_smi = sot
         if raw_smi:

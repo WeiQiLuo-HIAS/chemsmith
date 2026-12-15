@@ -134,6 +134,18 @@ ChemSmith 是一款免费开源、完全运行在自己电脑上的化学科研�
       <sub>更多直接可复制修改的提问范例与新手避坑说明，见 <a href="docs/BEGINNER_GUIDE_ZH.md">纯小白图文指南</a>。</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="src/chemsmith/assets/gallery/gallery_sugar_intermediates.png" alt="内置模板视觉图鉴：通用保护基糖环、氧鎓与活性中间体" width="100%"/><br/>
+      <b>内置模板图鉴 1 · 通用 `(OPG)n` 糖环、氧鎓与卡宾/自由基</b><br/>
+      <sub>不用背参数名，直接看图挑骨架和单电子/电子云画法</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="src/chemsmith/assets/gallery/gallery_templates_and_decorations.png" alt="内置模板视觉图鉴：常见单糖、有机骨架与电子云装饰" width="100%"/><br/>
+      <b>内置模板图鉴 2 · 常见单糖、有机骨架与原生轨道装饰</b><br/>
+      <sub>装好后在对话框里说「打开内置模板图鉴」或运行 <code>chemsmith gallery</code> 即可随时查看</sub>
+    </td>
+  </tr>
 </table>
 
 > 科研作图提醒：AI 很擅长把路线和表格排整齐，但复杂手性中心或少见骨架仍可能出现楔形键画反、取代基漏画的情况。放进组会 PPT 或论文投稿前，请务必双击 `.cdxml`/`.cdx` 在 ChemDraw 里或放大 `.png` 亲眼核对一遍化学结构。

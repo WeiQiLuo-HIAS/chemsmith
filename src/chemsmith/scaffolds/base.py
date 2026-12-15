@@ -93,13 +93,19 @@ class ScaffoldRegistry:
     def match_all(self, ir: ChemIR, *, intent: Optional[Any] = None) -> List[Tuple[Any, ScaffoldMatch]]:
         """Run all plugins by descending priority, avoiding double-claiming the same core atoms."""
         allow_bare_pyr = False
+        allow_bare_fur = False
         if intent is not None:
             from .pyranose_chair import intent_allows_bare_pyranose
+            from .furanose_haworth import intent_allows_bare_furanose
             allow_bare_pyr = intent_allows_bare_pyranose(intent)
+            allow_bare_fur = intent_allows_bare_furanose(intent)
         claimed: Set[str] = set()
         results: List[Tuple[Any, ScaffoldMatch]] = []
         for plugin in self._plugins:
-            if allow_bare_pyr and getattr(plugin, "name", "") == "pyranose":
+            pname = getattr(plugin, "name", "")
+            if allow_bare_pyr and pname == "pyranose":
+                found = plugin.match(ir, allow_bare=True)
+            elif allow_bare_fur and pname == "furanose":
                 found = plugin.match(ir, allow_bare=True)
             else:
                 found = plugin.match(ir)

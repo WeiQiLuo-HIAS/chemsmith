@@ -86,11 +86,47 @@ def _place_5ring_acetal_from_oo(
     return ck, m1, m2
 
 
+_EXPLICIT_FURANOSE_CONFORMERS = frozenset({
+    "3e",
+    "e3",
+    "haworth",
+    "furanose_oxo_3e",
+    "furanose_oxo_e3",
+    "furanose_oxo_bicyclic_330",
+    "envelope_330",
+    "bicyclic_330",
+})
+
+
+def intent_allows_bare_furanose(intent: Optional[Any]) -> bool:
+    """Return True iff DisplayIntent explicitly requests Markush protection or a furanose/3E conformer."""
+    if intent is None:
+        return False
+    mp = getattr(intent, "markush_protect", None)
+    if isinstance(mp, str) and mp.strip():
+        return True
+    if isinstance(mp, dict) and mp:
+        return True
+    for attr in ("conformer", "oxocarbenium_conformer"):
+        tok = str(getattr(intent, attr, None) or "").strip().lower().replace(",", "")
+        if tok in _EXPLICIT_FURANOSE_CONFORMERS:
+            return True
+    orients = getattr(intent, "orientations", None)
+    if isinstance(orients, dict):
+        for val in orients.values():
+            if isinstance(val, dict):
+                for key in ("conformer", "oxocarbenium_conformer", "view"):
+                    tok = str(val.get(key) or "").strip().lower().replace(",", "")
+                    if tok in _EXPLICIT_FURANOSE_CONFORMERS:
+                        return True
+    return False
+
+
 class FuranoseHaworthPlugin:
     name = "furanose"
     priority = 55
 
-    def match(self, ir: ChemIR) -> List[ScaffoldMatch]:
+    def match(self, ir: ChemIR, *, allow_bare: bool = False) -> List[ScaffoldMatch]:
         matches: List[ScaffoldMatch] = []
         claimed: Set[str] = set()
         for idx, motif in enumerate(ir.motifs):
@@ -230,14 +266,14 @@ class FuranoseHaworthPlugin:
                     for x in c1_exos
                 )
             )
-            if not ((c2_has_het and c3_has_het) or ((c2_has_het or c3_has_het) and c1_is_anom)):
+            if (not allow_bare) and (not ((c2_has_het and c3_has_het) or ((c2_has_het or c3_has_het) and c1_is_anom))):
                 continue
 
             up_map = _detect_up_down_via_3d_embed(mol, ordered, id_to_idx)
-            if not up_map:
+            if (not up_map) and (not allow_bare):
                 continue
             exo_up_by_id: Dict[str, bool] = {}
-            for _, lst in up_map.items():
+            for _, lst in (up_map or {}).items():
                 for nb_ix, is_u in lst:
                     if nb_ix in idx_to_id:
                         exo_up_by_id[idx_to_id[nb_ix]] = is_u

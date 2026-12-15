@@ -691,6 +691,38 @@ _EXPLICIT_CHAIR_CONFORMERS = frozenset({
     "chair_1c4",
     "1c4",
     "2c5",
+    "4h3",
+    "3h4",
+    "4h3_generic",
+    "3h4_generic",
+    "4h3_schematic",
+    "3h4_schematic",
+    "4h3_sideon",
+    "3h4_sideon",
+    "woerpel_4h3",
+    "woerpel_3h4",
+    "4e",
+    "envelope_4e",
+    "b25",
+    "boat_b25",
+    "boat",
+    "4h5",
+    "5h4",
+    "half_chair",
+    "half_chair_generic",
+    "oxo_chair",
+    "oxo_chair_4c1",
+    "oxo_chair_1c4",
+    "oxo_half_chair_4h3",
+    "oxo_half_chair_3h4",
+    "pyranose_oxo_4h3",
+    "pyranose_oxo_3h4",
+    "pyranose_oxo_4h3_sideon",
+    "pyranose_oxo_3h4_sideon",
+    "pyranose_oxo_4e_envelope",
+    "pyranose_oxo_b25_boat",
+    "pyranose_oxo_chair_4c1",
+    "pyranose_oxo_chair_1c4",
 })
 
 
@@ -699,7 +731,7 @@ def _norm_conf_token(raw: Any) -> str:
 
 
 def intent_allows_bare_pyranose(intent: Optional[Any]) -> bool:
-    """Return True iff DisplayIntent explicitly requests Markush protection or a pyranose chair conformer."""
+    """Return True iff DisplayIntent explicitly requests Markush protection or any explicit pyranose/oxocarbenium conformer."""
     if intent is None:
         return False
     mp = getattr(intent, "markush_protect", None)

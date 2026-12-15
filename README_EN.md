@@ -123,6 +123,16 @@ Not intended for: macromolecular protein crystal structures or electrostatic sur
       <sub>More practical examples and custom pack guides: <a href="docs/CUSTOM_PACKS.md">Custom Packs</a> · <a href="CHANGELOG.md">Changelog</a>.</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="src/chemsmith/assets/gallery/gallery_sugar_intermediates.png" alt="Built-in Visual Template Gallery 1: Generic (OPG)n skeletons and reactive intermediates" width="100%"/><br/>
+      <b>Visual Template Gallery 1 · Generic `(OPG)n` Skeletons &amp; Reactive Intermediates</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="src/chemsmith/assets/gallery/gallery_templates_and_decorations.png" alt="Built-in Visual Template Gallery 2: Sugar truth, organic scaffolds, and native orbitals" width="100%"/><br/>
+      <b>Visual Template Gallery 2 · Verified Sugars, Organic Scaffolds &amp; Orbitals</b>
+    </td>
+  </tr>
 </table>
 
 > Scientific accuracy reminder: always open the generated `.cdxml`/`.cdx` in ChemDraw or inspect the `.png` closely to verify stereocenters, arrows, stoichiometry, and HRMS values yourself before presenting or submitting.

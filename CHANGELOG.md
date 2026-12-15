@@ -4,6 +4,27 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-15
+
+### Added
+- **Built-in Visual Template Gallery (`workbench/gallery.py`, `assets/gallery/*.png`, `cli.py`, `mcp_server.py`)**:
+  - Shipped two pre-rendered high-resolution grid galleries (`gallery_sugar_intermediates.png` and `gallery_templates_and_decorations.png`) where every card renders the real engine output directly above its exact one-line copy-paste `Mol.stamp(...)` / `Mol.decorate(...)` call.
+  - Surfaced `visual_gallery` absolute PNG paths directly in MCP `chem_catalog(section="gallery" | "templates")` and added `chemsmith gallery [--out-dir DIR] [--rebuild] [--cdxml]` CLI + `generate_template_gallery()` / `get_builtin_gallery_paths()` Python API so multimodal agents can inspect native templates visually before drawing.
+- **First-Class One-Line Generic `(OPG)n` Skeletons & Reactive Intermediates (`workbench/mol.py`, `workbench/ops.py`)**:
+  - Added direct `Mol.stamp(...)` / `draw_workbench` templates with natural `pg` (alias for `protect`), `c1`, `c1_dir` (`auto`/`wavy`/`alpha`/`beta`/`eq`/`ax`), and `counterion` arguments: `generic_pyranose_4c1`, `generic_pyranose_1c4`, `generic_exo_glycal`, `generic_endo_glycal`, `generic_4h3_oxo`, `generic_3h4_oxo`, `generic_4h3_sideon_oxo`, `generic_oxo_chair_4c1`, `generic_furanose_oxo`, `generic_c1_radical`, `generic_c1_carbene`, `generic_haworth_donor`, and `generic_haworth_oxo`.
+  - Concrete protecting groups on named templates (e.g. `Mol.stamp("oxo_4h3", pg="Bn"|"Ac")`) now preserve full ring substituents instead of triggering Markush stripping.
+- **Verbatim Literal Text Mode (`workbench/rich.py`, `workbench/canvas.py`, `workbench/ops.py`)**:
+  - Added `literal=True` to `parse_workbench_text()` and `Canvas.text()` so code snippets, filenames, and IDs containing underscores (such as `generic_4h3_oxo`) render verbatim without chemical subscript parsing.
+
+### Fixed
+- **Explicit Conformer Override on Bare 5/6-Ring Oxocarbeniums (`scaffolds/pyranose_chair.py`, `scaffolds/furanose_haworth.py`, `scaffolds/base.py`)**:
+  - Expanded explicit conformer allow-lists so bare/unhydroxylated pyranosyl and furanosyl oxocarbenium rings (e.g. `CC1=[O+]CCCC1` with `conformer="4H3"`, or `CC1=[O+]CCC1` with `conformer="3E"`) strictly honor the requested half-chair/envelope conformer instead of falling back to flat polygons.
+- **`generic_haworth` Oxocarbenium `anomeric_group` Attachment (`layout/scene_primitives.py`)**:
+  - Allowed `variant="oxocarbenium"` / `"oxo"` to attach explicit C1 `anomeric_group` labels (such as `CH2E` on ketosyl oxocarbeniums) via a clean plain sp2 bond while shifting any `counterion` right to prevent collisions.
+- **Lossless Page-Level Decoration Extraction & Markush Crossing Halos (`workbench/mol.py`, `gates/geometry_gate.py`)**:
+  - `Mol.stamp()` now preserves page-level `Symbol` (`CirclePlus`, `Electron`, `LonePair`), `Orbital`, and `Line` (e.g. `generic_haworth` left wavy scission line) graphics with full transform/bbox/CDXML/`.csmith.json` round-trip fidelity.
+  - `Mol.markush()` now registers mutual `CrossingBonds` halos with the crossed ring edge and avoids crossing ring-centered `C4-C3` on side-on `4H3_sideon`/`3H4_sideon` conformers (choosing the clean outer `C4-C5` edge instead), achieving zero Gate 2 errors across all generic templates.
+
 ## [0.5.6] - 2026-12-15
 
 ### Added

@@ -416,6 +416,7 @@ def parse_workbench_text(
     default_italic: bool = False,
     default_size: Optional[float] = None,
     auto_chem: bool = False,
+    literal: bool = False,
 ) -> List[RichSpan]:
     """Parse universal Workbench chemistry rich-text markup into RichSpan runs.
 
@@ -425,6 +426,7 @@ def parse_workbench_text(
       - Subscripts: ``H_2O``, ``CF_3``, ``CH_2Cl_2``, ``Na_2HPO_4``, ``R_fSO_2Na``, ``(OPG)_n``, ``_(n)``, ``_*n*``, ``_{...}``
       - Superscripts: ``R^1``, ``e^-``, ``H^+``, ``Pt(+)``, ``C(-)``, ``^{2+}``
       - Auto-formula mode (``auto_chem=True``): ``CF3``, ``CCl3``, ``(OPG)n``, ``Rf``, ``R^1``
+      - Literal mode (``literal=True``): preserve exact text verbatim (code snippets, IDs with underscores)
       - Multi-line via ``\\n``
     """
     raw = str(text or "")
@@ -432,6 +434,36 @@ def parse_workbench_text(
         return []
 
     base_col = normalize_hex_color(default_color, default="#000000")
+    if literal:
+        lit_out: List[RichSpan] = []
+        parts = raw.split("\n")
+        for idx_l, part in enumerate(parts):
+            if part:
+                lit_out.append(
+                    RichSpan(
+                        text=part,
+                        color=base_col,
+                        bold=default_bold,
+                        italic=default_italic,
+                        script="normal",
+                        is_symbol=False,
+                        size=default_size,
+                    )
+                )
+            if idx_l + 1 < len(parts):
+                lit_out.append(
+                    RichSpan(
+                        text="\n",
+                        color=base_col,
+                        bold=default_bold,
+                        italic=default_italic,
+                        script="normal",
+                        is_symbol=False,
+                        size=default_size,
+                    )
+                )
+        return lit_out
+
     out: List[RichSpan] = []
 
     def walk(s: str, col: str, bold: bool, italic: bool, script: str) -> None:

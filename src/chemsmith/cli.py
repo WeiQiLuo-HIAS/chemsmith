@@ -189,6 +189,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_pks = sub.add_parser("packs", help="List available styles, templates, abbreviations, and loaded packs")
     p_pks.add_argument("--json", action="store_true")
 
+    p_gal = sub.add_parser(
+        "gallery",
+        help="Show or generate high-resolution Visual Template Gallery PNG sheets with copy-paste one-line calls",
+    )
+    p_gal.add_argument("-o", "--out-dir", dest="out_dir", default=None, help="Output directory to render gallery PNGs into")
+    p_gal.add_argument("--rebuild", action="store_true", help="Force regeneration instead of using built-in cached PNGs")
+    p_gal.add_argument("--cdxml", action="store_true", help="Also emit editable .cdxml files alongside PNG sheets")
+    p_gal.add_argument("--width", type=int, default=2600, help="Target PNG width in pixels (default: 2600)")
+    p_gal.add_argument("--json", action="store_true", help="Print JSON output")
+
     p_sto = sub.add_parser("stoich", help="Compute deterministic RDKit stoichiometry and reaction yields")
     grp_sto = p_sto.add_mutually_exclusive_group(required=True)
     grp_sto.add_argument("--input", dest="input_file", help="Path to JSON file with stoichiometry entries")
@@ -419,6 +429,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_result(res, True)
         return 0
 
+    if args.cmd == "gallery":
+        from .workbench.gallery import generate_template_gallery, get_builtin_gallery_paths
+
+        if args.out_dir or args.rebuild or args.cdxml:
+            res = generate_template_gallery(
+                out_dir=args.out_dir,
+                width_px=int(args.width),
+                emit_cdxml=bool(args.cdxml),
+            )
+        else:
+            res = get_builtin_gallery_paths(ensure_exists=True)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"[OK] Visual Template Gallery ({res.get('source', 'generated')}): {res.get('gallery_dir')}")
+            for img in res.get("images") or []:
+                print(f"  - {img.get('title')}: {img.get('png')}")
+        return 0 if res.get("ok") else 1
+
     if args.cmd == "stoich":
         try:
             raw_text = (
@@ -464,3 +493,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

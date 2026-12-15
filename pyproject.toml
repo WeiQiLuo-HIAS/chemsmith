@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chemsmith"
-version = "0.5.6"
+version = "0.5.7"
 description = "Clean-room chemistry vector drawing engine for publication-grade stereochemistry, CDXML, SVG, and PNG"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -54,4 +54,4 @@ chemsmith-mcp = "chemsmith.mcp_server:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-chemsmith = ["assets/standard/*.json"]
+chemsmith = ["assets/standard/*.json", "assets/gallery/*.png"]

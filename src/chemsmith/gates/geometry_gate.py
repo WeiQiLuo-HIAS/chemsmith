@@ -1257,12 +1257,25 @@ def _validate_geometry_page(
                     warnings.append(ws_entry)
 
         # 3. Non-bonded atom clearance (>= 0.50 BL)
+        markush_stub_inner_atoms: Set[str] = set()
+        for bd in bonds:
+            if bool(bd.get("cb")):
+                bu, bv = bd["b"], bd["e"]
+                if len(adj.get(bu, ())) == 1 and len(adj.get(bv, ())) == 1:
+                    for ep in (bu, bv):
+                        if nodes[ep]["element"] == 6 and not nodes[ep].get("label"):
+                            markush_stub_inner_atoms.add(ep)
+
         nids = sorted(nodes.keys())
         for i in range(len(nids)):
             a = nids[i]
+            if a in markush_stub_inner_atoms:
+                continue
             pa = (nodes[a]["x"], nodes[a]["y"])
             for j in range(i + 1, len(nids)):
                 b = nids[j]
+                if b in markush_stub_inner_atoms:
+                    continue
                 if b in adj[a]:
                     continue
                 pb = (nodes[b]["x"], nodes[b]["y"])

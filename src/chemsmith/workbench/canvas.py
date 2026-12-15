@@ -2182,6 +2182,8 @@ class Canvas:
         name: Optional[str] = None,
         semantic_role: Optional[str] = None,
         tags: Optional[Sequence[str]] = None,
+        auto_chem: bool = True,
+        literal: bool = False,
     ) -> ItemHandle:
         """Place formatted chemistry rich text using relative handles or explicit coordinates."""
         explicit_sz = size is not None
@@ -2192,6 +2194,8 @@ class Canvas:
             default_bold=bold,
             default_italic=italic,
             default_size=float(size),
+            auto_chem=auto_chem,
+            literal=literal,
         )
         lines = split_rich_lines(spans)
         n_lines = max(1, len(lines))
@@ -2866,6 +2870,8 @@ class Canvas:
         name: Optional[str] = None,
         semantic_role: Optional[str] = None,
         tags: Optional[Sequence[str]] = None,
+        auto_chem: bool = True,
+        literal: bool = False,
     ) -> ItemHandle:
         """Draw a rounded or plain vector box/card/mask with explicit layer semantics ('background'|'foreground'|'mask')."""
         px = float(padding if pad_x is None else pad_x)
@@ -2879,7 +2885,14 @@ class Canvas:
         lbl_sz = float(label_size if label_size is not None else (self.caption_size if norm_layer == "mask" else max(11.0, self.caption_size - 1.0)))
         lbl_col = normalize_hex_color(label_color)
         lbl_spans = (
-            parse_workbench_text(str(label), default_color=lbl_col, default_size=lbl_sz, default_bold=label_bold)
+            parse_workbench_text(
+                str(label),
+                default_color=lbl_col,
+                default_size=lbl_sz,
+                default_bold=label_bold,
+                auto_chem=auto_chem,
+                literal=literal,
+            )
             if (label is not None and str(label).strip())
             else None
         )
