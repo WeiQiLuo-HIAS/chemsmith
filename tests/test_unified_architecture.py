@@ -353,7 +353,7 @@ class TestUnifiedArchitecture(unittest.TestCase):
         pkg_meta = json.loads((ROOT / "dsh-bundle" / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_match.group(1), chemsmith.__version__)
         self.assertEqual(pkg_meta["version"], chemsmith.__version__)
-        self.assertEqual(chemsmith.__version__, "0.5.8")
+        self.assertEqual(chemsmith.__version__, "0.5.9")
         changelog_txt = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"## [{chemsmith.__version__}]", changelog_txt)
 

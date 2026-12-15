@@ -4,6 +4,24 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-15
+
+### Added
+- **Perpendicular Wavy Truncation Primitive (`Mol.truncate`, `ops.py`)**:
+  - Added `Mol.truncate(site, dir="auto", replace=None, keep_atom=False, ...)` and JSON op `truncate` to emit standard ChemDraw perpendicular `LineType="Wavy"` scission cut bars (`-⌇`) at any ring or terminal site.
+  - Replacing a terminal placeholder (`replace="OH"|"OMe"|...`) preserves original wedge/hash stereochemistry; extending with `keep_atom=True` automatically reduces protic terminal valence (`OH -> O`, `SH -> S`, `NH2 -> NH`) at a natural 120° angle; truncation endpoints are automatically exempted from `show_terminal_me()` and survive transforms and `.csmith.json` round-trips.
+- **Native 3D Shaded Spheres & Fragment Legend Badges (`Canvas.sphere`, `Canvas.fragment_badge`, `ops.py`)**:
+  - Added `Canvas.sphere(at=..., label=..., radius=..., color="#F5E3E3", orbital_type="sShaded")` (and JSON op `sphere`) emitting native ChemDraw `OrbitalType="sShaded"` 3D radial-gradient spheres with full `Center3D`/`MajorAxisEnd3D`/`MinorAxisEnd3D` geometry and `.csmith.json` round-trip.
+  - Added `Canvas.fragment_badge(label, mol, symbol="≡", sphere=False, box=True, truncate_site=..., ...)` (and JSON op `fragment_badge`) for one-line publication-grade legend cards such as `Man ≡ [structure + wavy cut]` or `[3D sphere] ≡ [structure + wavy cut]`.
+
+### Fixed
+- **Horizontal Flat-Pentagon Furanose–Pyranose Disaccharide Layout (`scaffolds/furanose_haworth.py`, `layout/mol_assembler.py`, `layout/energy.py`)**:
+  - Added strict SO(3) `R_y(180°)` `left_anomer` support to `_layout_flat_pentagon` (keeping `O4` upright at the top, crisp regular pentagon geometry, and exact Gate 1 chirality invariance).
+  - Updated multi-scaffold disaccharide assembly to expand sterically bulky `flat_pentagon` furanose donors horizontally (e.g. `α-D-Manf-(1→6)-α-D-Galp` diacetonides and axial `α-D-Manf-(1→2)-α-D-Manp`) while keeping both carbohydrate scaffolds strictly upright (`0.0°`) before ever considering `±25°` ring tilts or bicyclic `[3.3.0]` envelope fallbacks.
+- **White-Filled Background Boxes & `sShaded` Orbital Fallback (`workbench/canvas.py`, `workbench/mol.py`, `canvas/vector_doc.py`)**:
+  - Enforced strictly monotonic layered `Z` ordering across `page_bg < page_mid (including inner <fragment> children) < page_fg` and guarded `vector_doc.py`'s white-pill overlay heuristic so multiple `Canvas.box(..., fill="#FFFFFF", layer="background")` cards never obscure their borders or enclosed molecules.
+  - Emitted full `MinorAxisEnd3D` / `OvalType` attributes for `sShaded` orbital decorations in `Mol.to_xml()` and added a circular `ry = rx` fallback in `vector_doc.py` when `MinorAxisEnd3D` is omitted.
+
 ## [0.5.8] - 2026-12-15
 
 ### Added

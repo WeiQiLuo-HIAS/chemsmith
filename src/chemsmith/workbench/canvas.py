@@ -601,6 +601,92 @@ class _BoxItem(_CanvasItem):
         )
 
 
+class _SphereItem(_CanvasItem):
+    """Native ChemDraw 3D shaded orbital sphere (`OrbitalType='sShaded'`) with optional border and centered label."""
+
+    def __init__(
+        self,
+        cx: float,
+        cy: float,
+        radius: float,
+        *,
+        color: str = "#F5E3E3",
+        border: Optional[str] = None,
+        line_width: float = 1.0,
+        orbital_type: str = "sShaded",
+        layer: str = "foreground",
+        label_item: Optional[_TextItem] = None,
+        name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = "sphere",
+        tags: Optional[Sequence[str]] = None,
+    ) -> None:
+        super().__init__("sphere", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
+        self.cx = float(cx)
+        self.cy = float(cy)
+        self.radius = max(4.0, float(radius))
+        self.color = normalize_hex_color(color)
+        self.border: Optional[str] = normalize_hex_color(border) if border else None
+        self.line_width = float(line_width)
+        self.orbital_type = str(orbital_type or "sShaded")
+        norm_layer = str(layer or "foreground").strip().lower()
+        self.layer = "background" if norm_layer in ("bg", "back", "background") else "foreground"
+        self.label_item = label_item
+
+    def bbox(self) -> Tuple[float, float, float, float]:
+        x0, y0 = self.cx - self.radius, self.cy - self.radius
+        x1, y1 = self.cx + self.radius, self.cy + self.radius
+        if self.label_item is not None:
+            lx0, ly0, lx1, ly1 = self.label_item.bbox()
+            x0, y0 = min(x0, lx0), min(y0, ly0)
+            x1, y1 = max(x1, lx1), max(y1, ly1)
+        return (x0, y0, x1, y1)
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.cx += dx
+        self.cy += dy
+        if self.label_item is not None:
+            self.label_item.translate(dx, dy)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.item_id,
+            "type": "sphere",
+            "name": self.name,
+            "semantic_role": self.semantic_role,
+            "tags": list(self.tags),
+            "cx": round(float(self.cx), 4),
+            "cy": round(float(self.cy), 4),
+            "radius": round(float(self.radius), 4),
+            "color": self.color,
+            "border": self.border,
+            "line_width": float(self.line_width),
+            "orbital_type": self.orbital_type,
+            "layer": self.layer,
+            "label": self.label_item.to_dict() if self.label_item is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], *, item_id: Optional[str] = None) -> "_SphereItem":
+        lbl_d = data.get("label")
+        lbl_it = _TextItem.from_dict(lbl_d) if isinstance(lbl_d, dict) else None
+        return cls(
+            float(data["cx"]),
+            float(data["cy"]),
+            float(data.get("radius", 16.0)),
+            color=str(data.get("color", "#F5E3E3")),
+            border=data.get("border"),
+            line_width=float(data.get("line_width", 1.0)),
+            orbital_type=str(data.get("orbital_type", "sShaded")),
+            layer=str(data.get("layer", "foreground")),
+            label_item=lbl_it,
+            name=data.get("name"),
+            item_id=item_id or data.get("id"),
+            semantic_role=data.get("semantic_role") or "sphere",
+            tags=data.get("tags"),
+        )
+
+
 class _TableItem(_CanvasItem):
     """Native ChemDraw vector reaction/condition screening table (rules, optional header/row shading, rich cells, footnotes)."""
 
@@ -3361,6 +3447,291 @@ class Canvas:
         self._register_handle(h, name)
         return h
 
+    def sphere(
+        self,
+        at: Optional[Any] = None,
+        *,
+        label: Optional[str] = None,
+        radius: Optional[float] = None,
+        color: str = "#F5E3E3",
+        border: Optional[str] = None,
+        line_width: float = 1.0,
+        orbital_type: str = "sShaded",
+        label_color: str = "black",
+        label_size: Optional[float] = None,
+        label_bold: bool = True,
+        right_of: Optional[Any] = None,
+        left_of: Optional[Any] = None,
+        below: Optional[Any] = None,
+        above: Optional[Any] = None,
+        gap: float = 12.0,
+        layer: str = "foreground",
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "sphere",
+        tags: Optional[Sequence[str]] = None,
+        auto_chem: bool = True,
+        literal: bool = False,
+    ) -> ItemHandle:
+        """Draw a native ChemDraw 3D shaded orbital sphere (`OrbitalType='sShaded'`) with optional centered label."""
+        lbl_sz = float(label_size if label_size is not None else max(11.0, self.caption_size))
+        lbl_col = normalize_hex_color(label_color)
+        lbl_spans = (
+            parse_workbench_text(
+                str(label),
+                default_color=lbl_col,
+                default_size=lbl_sz,
+                default_bold=label_bold,
+                auto_chem=auto_chem,
+                literal=literal,
+            )
+            if (label is not None and str(label).strip())
+            else None
+        )
+        if radius is not None:
+            r_val = max(4.0, float(radius))
+        elif lbl_spans is not None:
+            bx0, by0, bx1, by1 = measure_rich_bbox(lbl_spans, 0.0, 0.0, just="Center", default_size=lbl_sz)
+            r_val = max(14.0, 0.5 * math.hypot(bx1 - bx0, by1 - by0) + 5.0)
+        else:
+            r_val = 15.0
+
+        cx, cy = 0.0, 0.0
+        if at is not None:
+            cx, cy = self._resolve_anchor_xy(at)
+        elif right_of is not None:
+            ref = self.resolve(right_of)
+            cx, cy = ref.right + float(gap) + r_val, ref.cy
+        elif left_of is not None:
+            ref = self.resolve(left_of)
+            cx, cy = ref.left - float(gap) - r_val, ref.cy
+        elif below is not None:
+            ref = self.resolve(below)
+            cx, cy = ref.cx, ref.bottom + float(gap) + r_val
+        elif above is not None:
+            ref = self.resolve(above)
+            cx, cy = ref.cx, ref.top - float(gap) - r_val
+
+        lbl_item: Optional[_TextItem] = None
+        if lbl_spans is not None:
+            lbl_item = _TextItem(lbl_spans, cx, cy + 0.34 * lbl_sz, just="Center", size=lbl_sz)
+
+        item_id = self._alloc_item_id("sphere", name)
+        item = _SphereItem(
+            cx,
+            cy,
+            r_val,
+            color=color,
+            border=border,
+            line_width=line_width,
+            orbital_type=orbital_type,
+            layer=layer,
+            label_item=lbl_item,
+            name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+        )
+        self._items.append(item)
+        h = ItemHandle(item, self)
+        self._register_handle(h, name)
+        return h
+
+    def fragment_badge(
+        self,
+        label: str,
+        mol: Mol,
+        *,
+        symbol: str = "≡",
+        at: Optional[Any] = None,
+        right_of: Optional[Any] = None,
+        left_of: Optional[Any] = None,
+        below: Optional[Any] = None,
+        above: Optional[Any] = None,
+        align_cx: Optional[Union[HandleLike, str, float]] = None,
+        align_y: Optional[Union[HandleLike, str, float]] = None,
+        align_x: str = "center",
+        gap: float = 16.0,
+        inner_gap: float = 10.0,
+        label_size: Optional[float] = None,
+        label_bold: bool = True,
+        label_color: str = "black",
+        sphere: bool = False,
+        sphere_color: str = "#F5E3E3",
+        sphere_radius: Optional[float] = None,
+        sphere_border: Optional[str] = None,
+        box: bool = True,
+        box_padding: float = 10.0,
+        box_pad_x: Optional[float] = None,
+        box_pad_y: Optional[float] = None,
+        box_fill: Optional[str] = "#FFFFFF",
+        box_border: Optional[str] = "#CBD5E1",
+        box_line_width: float = 1.1,
+        box_dashed: bool = False,
+        box_rounded: bool = True,
+        truncate_site: Optional[str] = None,
+        truncate_dir: Union[str, float, int] = "auto",
+        truncate_replace: Optional[str] = None,
+        truncate_keep_atom: bool = False,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "fragment_badge",
+        tags: Optional[Sequence[str]] = None,
+        auto_chem: bool = True,
+        literal: bool = False,
+    ) -> GroupHandle:
+        """Render a publication-grade fragment legend badge (e.g. `Man ≡ [structure + wavy cut]`).
+
+        Vertically centers `label + symbol` (or a 3D shaded sphere + `symbol` when `sphere=True`)
+        against the visual center of `mol`, wraps them in an optional rounded background card, and
+        returns a movable `GroupHandle` supporting standard canvas anchoring.
+        """
+        m_use = mol.clone()
+        if truncate_site is not None and str(truncate_site).strip():
+            m_use.truncate(
+                str(truncate_site),
+                dir=truncate_dir,
+                replace=truncate_replace,
+                keep_atom=truncate_keep_atom,
+            )
+
+        raw_lbl = str(label or "").strip()
+        sym_str = str(symbol or "").strip()
+        lbl_sz = float(label_size if label_size is not None else max(13.0, self.caption_size))
+        left_members: List[HandleLike] = []
+
+        if sphere:
+            h_sp = self.sphere(
+                at=(0.0, 0.0),
+                label=raw_lbl or None,
+                radius=sphere_radius,
+                color=sphere_color,
+                border=sphere_border,
+                label_color=label_color,
+                label_size=lbl_sz,
+                label_bold=label_bold,
+                semantic_role="fragment_badge_sphere",
+                tags=tags,
+                auto_chem=auto_chem,
+                literal=literal,
+            )
+            left_members.append(h_sp)
+            sx0, sy0, sx1, sy1 = h_sp.bbox
+            l_cy = 0.5 * (sy0 + sy1)
+            right_edge = sx1
+            if sym_str:
+                h_sym = self.text(
+                    sym_str,
+                    at=(sx1 + 6.0, l_cy + 0.34 * lbl_sz),
+                    just="Left",
+                    size=lbl_sz,
+                    bold=False,
+                    color=label_color,
+                    literal=True,
+                    semantic_role="fragment_badge_symbol",
+                    tags=tags,
+                )
+                left_members.append(h_sym)
+                right_edge = h_sym.right
+        else:
+            if sym_str and raw_lbl and not raw_lbl.endswith(("≡", "=", ":")):
+                disp_lbl = f"{raw_lbl} {sym_str}"
+            elif sym_str and not raw_lbl:
+                disp_lbl = sym_str
+            else:
+                disp_lbl = raw_lbl
+            h_lbl = self.text(
+                disp_lbl,
+                at=(0.0, 0.0),
+                just="Left",
+                size=lbl_sz,
+                bold=label_bold,
+                color=label_color,
+                auto_chem=auto_chem,
+                literal=literal,
+                semantic_role="fragment_badge_label",
+                tags=tags,
+            )
+            left_members.append(h_lbl)
+            _, ly0, lx1, ly1 = h_lbl.bbox
+            l_cy = 0.5 * (ly0 + ly1)
+            right_edge = lx1
+
+        h_mol = self.place(
+            m_use,
+            at=(right_edge + float(inner_gap), 0.0),
+            semantic_role="fragment_badge_mol",
+            tags=tags,
+        )
+        _, my0, _, my1 = h_mol.bbox
+        self.move(h_mol, 0.0, l_cy - 0.5 * (my0 + my1))
+
+        members: List[HandleLike] = [*left_members, h_mol]
+        if box:
+            h_box = self.box(
+                members,
+                padding=box_padding,
+                pad_x=box_pad_x,
+                pad_y=box_pad_y,
+                fill=box_fill,
+                border=box_border,
+                line_width=box_line_width,
+                dashed=box_dashed,
+                rounded=box_rounded,
+                layer="background",
+                semantic_role="fragment_badge_box",
+                tags=tags,
+            )
+            members = [h_box, *members]
+
+        gh = GroupHandle(members, self, name=name)
+        gx0, gy0, gx1, gy1 = gh.bbox
+        gcx, gcy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
+        dx, dy = 0.0, 0.0
+
+        if at is not None:
+            tx, ty = self._resolve_anchor_xy(at)
+            dx, dy = tx - gx0, ty - gy0
+        elif right_of is not None:
+            ref = self.resolve(right_of)
+            dx = (ref.right + float(gap)) - gx0
+            dy = ref.cy - gcy
+        elif left_of is not None:
+            ref = self.resolve(left_of)
+            dx = (ref.left - float(gap)) - gx1
+            dy = ref.cy - gcy
+        elif below is not None:
+            ref = self.resolve(below)
+            dy = (ref.bottom + float(gap)) - gy0
+            ax_l = str(align_x or "center").strip().lower()
+            if ax_l == "left":
+                dx = ref.left - gx0
+            elif ax_l == "right":
+                dx = ref.right - gx1
+            else:
+                dx = ref.cx - gcx
+        elif above is not None:
+            ref = self.resolve(above)
+            dy = (ref.top - float(gap)) - gy1
+            ax_l = str(align_x or "center").strip().lower()
+            if ax_l == "left":
+                dx = ref.left - gx0
+            elif ax_l == "right":
+                dx = ref.right - gx1
+            else:
+                dx = ref.cx - gcx
+
+        if align_cx is not None:
+            tcx = float(align_cx) if isinstance(align_cx, (int, float)) else self.resolve(align_cx).cx
+            dx = tcx - gcx
+        if align_y is not None:
+            tcy = float(align_y) if isinstance(align_y, (int, float)) else self.resolve(align_y).cy
+            dy = tcy - gcy
+
+        if abs(dx) > 1e-6 or abs(dy) > 1e-6:
+            self.move(gh, dx, dy)
+
+        self._register_handle(gh, name)
+        return gh
+
     def to_doc(self, *, doc_id: Optional[str] = None) -> Dict[str, Any]:
         """Serialize the entire live Canvas losslessly into a reversible `.csmith.json` dict."""
         mols_out: Dict[str, Dict[str, Any]] = {}
@@ -3492,6 +3863,8 @@ class Canvas:
                     }
                 )
             elif isinstance(it, _BoxItem):
+                objects_out.append(it.to_dict())
+            elif isinstance(it, _SphereItem):
                 objects_out.append(it.to_dict())
             elif isinstance(it, _TableItem):
                 objects_out.append(it.to_dict())
@@ -3704,6 +4077,9 @@ class Canvas:
             elif otype == "box":
                 item_id = oid or cv._alloc_item_id("box", oname)
                 item = _BoxItem.from_dict(obj, item_id=item_id)
+            elif otype == "sphere":
+                item_id = oid or cv._alloc_item_id("sphere", oname)
+                item = _SphereItem.from_dict(obj, item_id=item_id)
             elif otype == "table":
                 item_id = oid or cv._alloc_item_id("table", oname)
                 item = _TableItem.from_dict(obj, item_id=item_id)
@@ -4294,6 +4670,51 @@ class Canvas:
                     target_bucket.append(ET.Element("graphic", b_attr))
                 if it.label_item is not None:
                     page_fg.append(emit_text_elem(it.label_item))
+            elif isinstance(it, _SphereItem):
+                sp_bucket = page_bg if it.layer == "background" else page_fg
+                cx_s, cy_s, r_s = it.cx + dx, it.cy + dy, it.radius
+                scidx = color_table.register(it.color)
+                ot_s = it.orbital_type
+                ot_s_low = ot_s.lower()
+                sp_bucket.append(
+                    ET.Element(
+                        "graphic",
+                        {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Orbital",
+                            "OvalType": "Circle Shaded" if "shaded" in ot_s_low else "Circle Filled",
+                            "OrbitalType": ot_s,
+                            "Center3D": f"{cx_s:.2f} {cy_s:.2f} 0",
+                            "MajorAxisEnd3D": f"{cx_s + r_s:.2f} {cy_s:.2f} 0",
+                            "MinorAxisEnd3D": f"{cx_s:.2f} {cy_s + r_s:.2f} 0",
+                            "BoundingBox": f"{cx_s - r_s:.2f} {cy_s - r_s:.2f} {cx_s + r_s:.2f} {cy_s + r_s:.2f}",
+                            "LineWidth": f"{it.line_width:.2f}",
+                            "color": str(scidx),
+                        },
+                    )
+                )
+                if it.border:
+                    bcidx_s = color_table.register(it.border)
+                    sp_bucket.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Oval",
+                                "OvalType": "Circle",
+                                "Center3D": f"{cx_s:.2f} {cy_s:.2f} 0",
+                                "MajorAxisEnd3D": f"{cx_s + r_s:.2f} {cy_s:.2f} 0",
+                                "MinorAxisEnd3D": f"{cx_s:.2f} {cy_s + r_s:.2f} 0",
+                                "BoundingBox": f"{cx_s - r_s:.2f} {cy_s - r_s:.2f} {cx_s + r_s:.2f} {cy_s + r_s:.2f}",
+                                "LineWidth": f"{it.line_width:.2f}",
+                                "color": str(bcidx_s),
+                            },
+                        )
+                    )
+                if it.label_item is not None:
+                    page_fg.append(emit_text_elem(it.label_item))
             elif isinstance(it, _TableItem):
                 for r in it.rects:
                     rcidx = color_table.register(str(r["color"]))
@@ -4369,11 +4790,30 @@ class Canvas:
                 "DrawingSpace": "pages",
             },
         )
-        # Assign strictly monotonic page-level Z values in layer order (page_bg < page_mid < page_fg)
-        # while leaving inner <fragment> node/bond Z values (CrossingBonds) untouched.
+        # Assign strictly monotonic page-level Z values in layer order (page_bg < page_mid < page_fg).
+        # Shift inner <fragment> child Z values by a constant offset per fragment so internal
+        # CrossingBonds relative layering stays 100% intact while every molecule sits strictly above
+        # all background cards (including fill="#FFFFFF" boxes) and strictly below foreground/mask items.
         z_layer_seq = 1
         for el in (*page_bg, *page_mid, *page_fg):
-            if el.tag != "fragment":
+            if el.tag == "fragment":
+                frag_base = z_layer_seq
+                max_inner_z = 0
+                for sub_el in el.iter():
+                    if sub_el is el:
+                        continue
+                    if "Z" in sub_el.attrib:
+                        try:
+                            cur_iz = int(float(sub_el.attrib["Z"]))
+                        except (TypeError, ValueError):
+                            cur_iz = 1
+                        new_iz = frag_base + max(1, cur_iz)
+                        sub_el.attrib["Z"] = str(new_iz)
+                        if new_iz > max_inner_z:
+                            max_inner_z = new_iz
+                el.attrib["Z"] = str(frag_base)
+                z_layer_seq = max(frag_base + 1, max_inner_z + 1)
+            else:
                 el.attrib["Z"] = str(z_layer_seq)
                 z_layer_seq += 1
             page.append(el)

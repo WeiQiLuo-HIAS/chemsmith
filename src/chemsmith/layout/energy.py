@@ -664,8 +664,17 @@ def evaluate_layout_energy(
             sb = meta_by_idx.get(br.b_scaffold_idx)
             if sa and sb:
                 don_m, acc_m = (sa, sb) if br.a_is_donor else (sb, sa)
-                if don_m["cx"] > acc_m["cx"] - 1.0 * bond_len and abs(don_m["cy"] - acc_m["cy"]) < 1.8 * bond_len:
-                    e_flow += 1.5
+                dx_da = don_m["cx"] - acc_m["cx"]
+                dy_da = abs(don_m["cy"] - acc_m["cy"])
+                if don_m.get("view") == "left_anomer":
+                    if dx_da < 1.0 * bond_len and dy_da < 1.8 * bond_len:
+                        e_flow += 1.5
+                else:
+                    if dx_da > -1.0 * bond_len and dy_da < 1.8 * bond_len:
+                        e_flow += 1.5
+                # Gently discourage vertical stacking of two bulky sugar rings when a clean horizontal layout exists
+                if abs(dx_da) < 1.8 * bond_len and dy_da > 1.8 * bond_len:
+                    e_flow += 1.2
 
     total = e_prior + e_corner + e_ether + e_clearance + e_flow
     return EnergyReport(

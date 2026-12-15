@@ -12,9 +12,11 @@ from .mol import Mol
 _KNOWN_OPS: Tuple[str, ...] = (
     "stamp", "clone", "markush", "protect_oh", "swap_group", "clear_site", "clear_charge",
     "attach", "set_label", "set_label_just", "recolor", "dim", "show_terminal_me", "decorate",
+    "truncate",
     "flip_h", "flip_v", "flip_chair", "rotate", "place", "move", "set_text", "set_style",
     "set_role", "remove", "align", "distribute", "group", "bracket", "arrow", "step",
-    "curved_arrow", "arc_arrow", "branch_at", "branch_from", "text", "divider", "box", "table",
+    "curved_arrow", "arc_arrow", "branch_at", "branch_from", "text", "divider", "box",
+    "sphere", "fragment_badge", "table",
 )
 
 
@@ -502,6 +504,20 @@ def run_workbench_ops(
                 orbital_type=step.get("orbital_type"),
             )
 
+        elif op == "truncate":
+            m = get_mol(step.get("mol") or step.get("target"))
+            m.truncate(
+                str(step["site"]),
+                dir=step.get("dir", "auto"),
+                replace=step.get("replace"),
+                keep_atom=bool(step.get("keep_atom", False)),
+                display=str(step.get("display", "")),
+                length_bl=float(step.get("length_bl", 0.90)),
+                wave_len_bl=float(step.get("wave_len_bl", 0.78)),
+                color=step.get("color"),
+                line_width=float(step["line_width"]) if step.get("line_width") is not None else None,
+            )
+
         elif op == "flip_h":
             get_mol(step.get("mol") or step.get("target")).flip_h(preserve_stereo=bool(step.get("preserve_stereo", True)))
 
@@ -878,6 +894,85 @@ def run_workbench_ops(
             handles[h.id] = h
             if alias:
                 handles[str(alias)] = h
+
+        elif op == "sphere":
+            alias = step.get("as") or step.get("name")
+            at_val = _resolve_xy_anchor(step, handles)
+            h = cv.sphere(
+                at=at_val,
+                label=step.get("label"),
+                radius=float(step["radius"]) if step.get("radius") is not None else None,
+                color=str(step.get("color", "#F5E3E3")),
+                border=step.get("border"),
+                line_width=float(step.get("line_width", 1.0)),
+                orbital_type=str(step.get("orbital_type", "sShaded")),
+                label_color=str(step.get("label_color", "black")),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                label_bold=bool(step.get("label_bold", True)),
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                gap=float(step.get("gap", 12.0)),
+                layer=str(step.get("layer", "foreground")),
+                name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "sphere",
+                tags=step.get("tags"),
+                auto_chem=bool(step.get("auto_chem", True)),
+                literal=bool(step.get("literal", False)),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "fragment_badge":
+            alias = step.get("as") or step.get("name")
+            m_ref = get_mol(step.get("mol") or step.get("target"))
+            at_val = _resolve_xy_anchor(step, handles)
+            h = cv.fragment_badge(
+                str(step.get("label", "")),
+                m_ref,
+                symbol=str(step.get("symbol", "≡")),
+                at=at_val,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                align_cx=_resolve_handle_or_float(step.get("align_cx"), handles, attr="cx"),
+                align_y=_resolve_handle_or_float(step.get("align_y"), handles, attr="cy"),
+                align_x=str(step.get("align_x", "center")),
+                gap=float(step.get("gap", 16.0)),
+                inner_gap=float(step.get("inner_gap", 10.0)),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                label_bold=bool(step.get("label_bold", True)),
+                label_color=str(step.get("label_color", "black")),
+                sphere=bool(step.get("sphere", False)),
+                sphere_color=str(step.get("sphere_color", "#F5E3E3")),
+                sphere_radius=float(step["sphere_radius"]) if step.get("sphere_radius") is not None else None,
+                sphere_border=step.get("sphere_border"),
+                box=bool(step.get("box", True)),
+                box_padding=float(step.get("box_padding", 10.0)),
+                box_pad_x=float(step["box_pad_x"]) if step.get("box_pad_x") is not None else None,
+                box_pad_y=float(step["box_pad_y"]) if step.get("box_pad_y") is not None else None,
+                box_fill=step.get("box_fill", "#FFFFFF"),
+                box_border=step.get("box_border", "#CBD5E1"),
+                box_line_width=float(step.get("box_line_width", 1.1)),
+                box_dashed=bool(step.get("box_dashed", False)),
+                box_rounded=bool(step.get("box_rounded", True)),
+                truncate_site=step.get("truncate_site"),
+                truncate_dir=step.get("truncate_dir", "auto"),
+                truncate_replace=step.get("truncate_replace"),
+                truncate_keep_atom=bool(step.get("truncate_keep_atom", False)),
+                name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "fragment_badge",
+                tags=step.get("tags"),
+                auto_chem=bool(step.get("auto_chem", True)),
+                literal=bool(step.get("literal", False)),
+            )
+            badge_key = str(alias) if alias else f"fragment_badge_{idx}"
+            handles[badge_key] = h
+            if getattr(h, "id", None):
+                handles[str(h.id)] = h
 
         elif op == "table":
             alias = step.get("as") or step.get("name")

@@ -419,7 +419,7 @@ class FuranoseHaworthPlugin:
             and oxo_conf not in ("haworth", "e3", "3e", "furanose_oxo_e3", "furanose_oxo_3e")
         ):
             return self._layout_envelope_330(ir, match, bond_len, exo_up, options=options)
-        if use_flat_pentagon and projection != "haworth" and view not in ("haworth", "left_anomer", "e3", "3e"):
+        if use_flat_pentagon and projection != "haworth" and view not in ("haworth", "e3", "3e"):
             return self._layout_flat_pentagon(ir, match, bond_len, exo_up, options=options)
         return self._layout_haworth(ir, match, bond_len, exo_up, options=options)
 
@@ -1230,6 +1230,40 @@ class FuranoseHaworthPlugin:
                 )
                 _place_outward_ch2cf3(nb, ang)
 
+        view = str(options.get("view", match.params.get("view", "default"))).lower()
+        is_left = view in ("left_anomer", "flat_pentagon_left")
+        if is_left:
+            def _flip_wedge(disp: str) -> str:
+                if disp == "WedgeBegin":
+                    return "WedgedHashBegin"
+                if disp == "WedgedHashBegin":
+                    return "WedgeBegin"
+                return disp
+
+            coords = {k: (-xy[0], xy[1]) for k, xy in coords.items()}
+            bond_styles = {
+                bk: {**bv, "display": _flip_wedge(str(bv.get("display", "")))}
+                for bk, bv in bond_styles.items()
+            }
+            extra_display_h = {
+                hk: {**hv, "display": _flip_wedge(str(hv.get("display", "")))}
+                for hk, hv in extra_display_h.items()
+            }
+            exocyclic_sites = [
+                ExocyclicSite(
+                    core_atom_id=s.core_atom_id,
+                    sub_atom_id=s.sub_atom_id,
+                    core_xy=(-s.core_xy[0], s.core_xy[1]),
+                    sub_xy=(-s.sub_xy[0], s.sub_xy[1]),
+                    dir_vec=(-s.dir_vec[0], s.dir_vec[1]),
+                    length_bl=s.length_bl,
+                    is_up=s.is_up,
+                    display=_flip_wedge(s.display),
+                    lock_angle=s.lock_angle,
+                )
+                for s in exocyclic_sites
+            ]
+
         return LockedSubgraph(
             match=match,
             coords=coords,
@@ -1237,7 +1271,11 @@ class FuranoseHaworthPlugin:
             exocyclic_sites=exocyclic_sites,
             internal_atom_ids=internal_ids,
             extra_display_h=extra_display_h,
-            meta={"view": "flat_pentagon", "plugin": "furanose"},
+            meta={
+                "view": "left_anomer" if is_left else "flat_pentagon",
+                "projection": "flat_pentagon",
+                "plugin": "furanose",
+            },
         )
 
     def _layout_envelope_330(

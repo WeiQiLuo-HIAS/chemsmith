@@ -3043,14 +3043,24 @@ def _render_cdxml_page_into(
                 explicit_electron_pts.append((sx(ex0), sy(ey0)))
             elif "circleplus" in st_pc or "circleminus" in st_pc:
                 explicit_circle_charge_pts.append((sx(ex0), sy(ey0)))
-    # Pre-scan arrow Z values so rectangles explicitly placed above arrows (e.g. layer="mask"/"foreground")
-    # render above arrows while background cards (Z <= max_arrow_z) always stay behind arrows.
-    arrow_zs: List[float] = [
-        float(ch_a.attrib.get("Z", "1"))
-        for ch_a in page_children
-        if ch_a.tag == "arrow"
-    ]
+    # Pre-scan arrow & fragment Z values so rectangles explicitly placed above arrows/molecules
+    # (e.g. layer="mask"/"foreground") render above them while background cards (layer="background",
+    # even with fill="#FFFFFF") always stay behind borders, molecules, and arrows.
+    arrow_zs: List[float] = []
+    fg_content_zs: List[float] = []
+    for ch_a in page_children:
+        if ch_a.tag == "arrow":
+            za = float(ch_a.attrib.get("Z", "1"))
+            arrow_zs.append(za)
+            fg_content_zs.append(za)
+        elif ch_a.tag == "fragment":
+            if "Z" in ch_a.attrib:
+                fg_content_zs.append(float(ch_a.attrib["Z"]))
+            for sub_f in ch_a:
+                if "Z" in sub_f.attrib:
+                    fg_content_zs.append(float(sub_f.attrib["Z"]))
     max_arrow_z: Optional[float] = max(arrow_zs) if arrow_zs else None
+    min_content_z: Optional[float] = min(fg_content_zs) if fg_content_zs else None
 
     # Collect fragments for label-bond-halo support (including grouped elements!)
     for child in page_children:
@@ -3071,7 +3081,13 @@ def _render_cdxml_page_into(
                 if "roundedge" in rt and crad <= 0:
                     crad = 600.0
                 r_pt = min(0.48 * min(abs(x1 - x0), abs(y1 - y0)), crad / 75.0) if crad > 0 else 0.0
-                is_white_pill = fill_s and ("roundedge" in rt) and col_c.strip().upper() in ("#FFFFFF", "#FFF")
+                is_below_content = (min_content_z is None) or (z_el < min_content_z)
+                is_white_pill = (
+                    fill_s
+                    and ("roundedge" in rt)
+                    and col_c.strip().upper() in ("#FFFFFF", "#FFF")
+                    and not is_below_content
+                )
                 is_above_arrows = (max_arrow_z is not None) and (z_el > max_arrow_z)
                 z_rect = (62.0 if (is_white_pill or is_above_arrows) else 2.0) + z_el * 1e-4
                 items.append(
@@ -3159,9 +3175,12 @@ def _render_cdxml_page_into(
                 tx_o, ty_o = _parse_xy_str(child.attrib.get("MajorAxisEnd3D"))
                 ot = child.attrib.get("OrbitalType", "").lower()
                 if ot in ("s", "sshaded", "sfilled"):
-                    nx_o, ny_o = _parse_xy_str(child.attrib.get("MinorAxisEnd3D"))
                     rx_o = math.hypot(tx_o - cx, ty_o - cy)
-                    ry_o = math.hypot(nx_o - cx, ny_o - cy) or rx_o
+                    if "MinorAxisEnd3D" in child.attrib:
+                        nx_o, ny_o = _parse_xy_str(child.attrib.get("MinorAxisEnd3D"))
+                        ry_o = math.hypot(nx_o - cx, ny_o - cy) or rx_o
+                    else:
+                        ry_o = rx_o
                     items.append(
                         VOval(
                             sx(cx), sy(cy), rx_o, ry_o,
@@ -3238,9 +3257,12 @@ def _render_cdxml_page_into(
             ot = child.attrib.get("OrbitalType", "").lower()
             lw_o = float(child.attrib.get("LineWidth", line_width))
             if ot in ("s", "sshaded", "sfilled"):
-                nx_o, ny_o = _parse_xy_str(child.attrib.get("MinorAxisEnd3D"))
                 rx_o = math.hypot(tx_o - cx, ty_o - cy)
-                ry_o = math.hypot(nx_o - cx, ny_o - cy) or rx_o
+                if "MinorAxisEnd3D" in child.attrib:
+                    nx_o, ny_o = _parse_xy_str(child.attrib.get("MinorAxisEnd3D"))
+                    ry_o = math.hypot(nx_o - cx, ny_o - cy) or rx_o
+                else:
+                    ry_o = rx_o
                 items.append(
                     VOval(
                         sx(cx), sy(cy), rx_o, ry_o,

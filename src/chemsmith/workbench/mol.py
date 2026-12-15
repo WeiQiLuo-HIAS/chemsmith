@@ -2511,6 +2511,7 @@ class Mol:
                 el not in (None, "C", "6", 6, "")
                 or nd.get("node_type", "Element") != "Element"
                 or nd.get("is_markush")
+                or nd.get("is_truncation_tip")
                 or nd.get("label_spans")
                 or nd.get("inner_fragment") is not None
                 or nd.get("charge")
@@ -2909,6 +2910,234 @@ class Mol:
             f"Unknown decoration kind {kind!r}; supported kinds: "
             "lone_pair, radical, carbene, carbene_shaded, orbital/lobe_shaded/lobe/p_shaded/p, circled_plus, circled_minus, highlight."
         )
+
+    def truncate(
+        self,
+        site: str,
+        *,
+        dir: Union[str, float, int] = "auto",
+        replace: Optional[str] = None,
+        keep_atom: bool = False,
+        display: str = "",
+        length_bl: float = 0.90,
+        wave_len_bl: float = 0.78,
+        color: Optional[str] = None,
+        line_width: Optional[float] = None,
+    ) -> "Mol":
+        """Draw a standard ChemDraw perpendicular wavy scission/attachment cut (`-⌇`) at `site`.
+
+        Works seamlessly on:
+          - A ring/internal site (e.g. `mol.truncate("C1", dir="alpha")` or `mol.truncate("C1", replace="OH")`):
+            replaces a matching terminal placeholder (preserving wedge/hash stereo!) or appends a clean stub bond
+            capped by a native CDXML perpendicular `LineType="Wavy"` cut bar.
+          - A 1-degree terminal site (e.g. `mol.truncate("O1")`): converts the terminal bond directly into a
+            stereochemically faithful cut stub (or keeps the atom and appends `-O-⌇` when `keep_atom=True`).
+        """
+        self._record_edit(
+            "truncate",
+            (site,),
+            {
+                "dir": dir,
+                "replace": replace,
+                "keep_atom": bool(keep_atom),
+                "display": display,
+                "length_bl": float(length_bl),
+                "wave_len_bl": float(wave_len_bl),
+                "color": color,
+                "line_width": line_width,
+            },
+        )
+        nid = self._resolve_site_id(site)
+        adj = self._adj_map()
+        bl = float(self.bond_length)
+        stub_len = max(0.35, float(length_bl)) * bl
+        col_hex = normalize_hex_color(color) if color else self.dominant_color()
+        lw = float(line_width if line_width is not None else 1.59)
+
+        def _norm_disp(raw_d: str) -> str:
+            low = str(raw_d or "").strip().lower().replace("-", "_")
+            return {
+                "wedge": "WedgeBegin",
+                "wedgebegin": "WedgeBegin",
+                "up": "WedgeBegin",
+                "hash": "WedgedHashBegin",
+                "hashed": "WedgedHashBegin",
+                "wedgedhashbegin": "WedgedHashBegin",
+                "down": "WedgedHashBegin",
+                "bold": "Bold",
+                "wavy": "Wavy",
+                "plain": "",
+                "none": "",
+                "": "",
+            }.get(low, str(raw_d or ""))
+
+        def _node_matches_query(cand_id: str, query: str) -> bool:
+            q = str(query or "").strip().lower()
+            if not q or q == "auto":
+                return True
+            if cand_id.lower() == q:
+                return True
+            cnd = self._nodes[cand_id]
+            el_num = int(cnd.get("element", 6) or 6)
+            el_sym = _element_symbol(el_num).lower()
+            spans = cnd.get("label_spans") or []
+            lbl_txt = "".join(sp.text for sp in spans).strip().lower() if spans else ""
+            if q in (el_sym, lbl_txt):
+                return True
+            if q in ("oh", "ho", "o") and (el_num == 8 or lbl_txt in ("oh", "ho", "o")):
+                return True
+            if q in ("sh", "hs", "s") and (el_num == 16 or lbl_txt in ("sh", "hs", "s")):
+                return True
+            if q in ("nh2", "h2n", "n") and (el_num == 7 or lbl_txt in ("nh2", "h2n", "n")):
+                return True
+            if lbl_txt and (q == lbl_txt or lbl_txt.startswith(q)):
+                return True
+            return False
+
+        def _convert_terminal_to_stub(parent_id: str, leaf_id: str, bd: Dict[str, Any]) -> Tuple[float, float, float, float]:
+            pnd = self._nodes[parent_id]
+            lnd = self._nodes[leaf_id]
+            dx_b = float(lnd["x"]) - float(pnd["x"])
+            dy_b = float(lnd["y"]) - float(pnd["y"])
+            ln_b = math.hypot(dx_b, dy_b)
+            if ln_b < 1e-4:
+                ux_b, uy_b = 1.0, 0.0
+            else:
+                ux_b, uy_b = dx_b / ln_b, dy_b / ln_b
+            lnd["x"] = float(pnd["x"]) + ux_b * stub_len
+            lnd["y"] = float(pnd["y"]) + uy_b * stub_len
+            lnd["element"] = 6
+            lnd["charge"] = 0
+            lnd["radical"] = 0
+            lnd["isotope"] = 0
+            lnd["num_h"] = None
+            lnd["node_type"] = "Element"
+            lnd["label_spans"] = None
+            lnd["label_offset"] = None
+            lnd["label_just"] = ""
+            lnd["label_display"] = ""
+            lnd["inner_fragment"] = None
+            lnd["is_truncation_tip"] = True
+            lnd["color"] = col_hex
+            if str(display or "").strip():
+                bd["display"] = _norm_disp(display)
+                bd["b"] = parent_id
+                bd["e"] = leaf_id
+            if color:
+                bd["color"] = col_hex
+            return (float(lnd["x"]), float(lnd["y"]), ux_b, uy_b)
+
+        def _append_stub_from(anchor_id: str) -> Tuple[float, float, float, float]:
+            and_nd = self._nodes[anchor_id]
+            nbs_a = adj.get(anchor_id, [])
+            # When extending from a terminal protic label (OH/SH/NH2), reduce valence H naturally (OH -> O, SH -> S, NH2 -> NH)
+            if len(nbs_a) == 1:
+                spans_a = and_nd.get("label_spans") or []
+                lbl_a = "".join(sp.text for sp in spans_a).strip() if spans_a else ""
+                el_a_cur = int(and_nd.get("element", 6) or 6)
+                if lbl_a in ("OH", "HO") or (not lbl_a and el_a_cur == 8):
+                    and_nd["element"] = 8
+                    and_nd["num_h"] = 0
+                    and_nd["node_type"] = "Element"
+                    and_nd["label_spans"] = None
+                    and_nd["inner_fragment"] = None
+                elif lbl_a in ("SH", "HS") or (not lbl_a and el_a_cur == 16):
+                    and_nd["element"] = 16
+                    and_nd["num_h"] = 0
+                    and_nd["node_type"] = "Element"
+                    and_nd["label_spans"] = None
+                    and_nd["inner_fragment"] = None
+                elif lbl_a in ("NH2", "H2N") or (not lbl_a and el_a_cur == 7):
+                    and_nd["element"] = 7
+                    and_nd["num_h"] = 1
+                    and_nd["node_type"] = "Element"
+                    and_nd["label_spans"] = None
+                    and_nd["inner_fragment"] = None
+            d_str = str(dir or "auto").strip().lower()
+            if d_str == "auto" and len(nbs_a) == 1:
+                # For a 1-degree heteroatom like O/S, bend 60 deg outward from parent->anchor for a natural ether angle
+                par_id = nbs_a[0][0]
+                pnd = self._nodes[par_id]
+                base_ang = math.atan2(float(and_nd["y"]) - float(pnd["y"]), float(and_nd["x"]) - float(pnd["x"]))
+                el_a = int(and_nd.get("element", 6) or 6)
+                if el_a in (7, 8, 16):
+                    cx_m, cy_m = self.ring_cx, self.ring_cy
+                    cands = [base_ang + math.radians(60.0), base_ang - math.radians(60.0)]
+                    best_a = max(
+                        cands,
+                        key=lambda a: math.hypot(
+                            float(and_nd["x"]) + stub_len * math.cos(a) - cx_m,
+                            float(and_nd["y"]) + stub_len * math.sin(a) - cy_m,
+                        ),
+                    )
+                    ang_deg = math.degrees(best_a)
+                else:
+                    ang_deg = math.degrees(base_ang)
+            else:
+                ang_deg, _ = self._resolve_attach_angle(anchor_id, dir, is_wavy=False)
+            eff_disp = _norm_disp(display)
+            rad = math.radians(ang_deg)
+            ux_s, uy_s = math.cos(rad), math.sin(rad)
+            tip_id = self._add_node_and_bond(
+                anchor_id,
+                stub_len * ux_s,
+                stub_len * uy_s,
+                label=None,
+                element=6,
+                order=1,
+                display=eff_disp,
+                color=col_hex,
+            )
+            self._nodes[tip_id]["is_truncation_tip"] = True
+            tnd = self._nodes[tip_id]
+            return (float(tnd["x"]), float(tnd["y"]), ux_s, uy_s)
+
+        nbs = adj.get(nid, [])
+        if replace is not None and str(replace).strip():
+            term_nbs = [(nb_id, bd) for nb_id, bd in nbs if len(adj.get(nb_id, [])) == 1]
+            matches = [(nb_id, bd) for nb_id, bd in term_nbs if _node_matches_query(nb_id, str(replace))]
+            if str(replace).strip().lower() == "auto" and len(matches) > 1:
+                het_matches = [
+                    (nb_id, bd)
+                    for nb_id, bd in matches
+                    if int(self._nodes[nb_id].get("element", 6) or 6) != 6
+                    or self._nodes[nb_id].get("label_spans")
+                ]
+                if het_matches:
+                    matches = het_matches
+            if not matches:
+                raise ValueError(
+                    f"Mol.truncate(site={site!r}, replace={replace!r}): no matching 1-degree terminal neighbor found on {site!r}."
+                )
+            target_nb, target_bd = matches[0]
+            if keep_atom:
+                tip_x, tip_y, ux, uy = _append_stub_from(target_nb)
+            else:
+                tip_x, tip_y, ux, uy = _convert_terminal_to_stub(nid, target_nb, target_bd)
+        elif len(nbs) == 1 and (not keep_atom) and str(dir or "auto").strip().lower() == "auto":
+            parent_id, bd_p = nbs[0]
+            tip_x, tip_y, ux, uy = _convert_terminal_to_stub(parent_id, nid, bd_p)
+        else:
+            tip_x, tip_y, ux, uy = _append_stub_from(nid)
+
+        # Perpendicular native CDXML LineType="Wavy" scission bar flush at stub tip
+        px, py = -uy, ux
+        half_w = 0.5 * max(0.35, float(wave_len_bl)) * bl
+        cx_w = tip_x + ux * (0.03 * bl)
+        cy_w = tip_y + uy * (0.03 * bl)
+        self._decorations.append(
+            {
+                "kind": "line",
+                "line_type": "Wavy",
+                "x1": cx_w - px * half_w,
+                "y1": cy_w - py * half_w,
+                "x2": cx_w + px * half_w,
+                "y2": cy_w + py * half_w,
+                "line_width": lw,
+                "color": col_hex,
+            }
+        )
+        return self
 
     # ------------------------------------------------------------------
     # Rigid & Symmetry Transforms
@@ -3343,26 +3572,40 @@ class Mol:
                 tx_o = float(dec["tip_x"]) + dx
                 ty_o = float(dec["tip_y"]) + dy
                 l_o = math.hypot(tx_o - ox_o, ty_o - oy_o)
-                bw_o = 0.38 * l_o
-                bg_elems.append(
-                    ET.Element(
-                        "graphic",
-                        {
-                            "id": alloc_id(),
-                            "Z": alloc_z(),
-                            "GraphicType": "Orbital",
-                            "OrbitalType": str(dec.get("orbital_type", "lobeShaded")),
-                            "Center3D": f"{ox_o:.2f} {oy_o:.2f} 0",
-                            "MajorAxisEnd3D": f"{tx_o:.2f} {ty_o:.2f} 0",
-                            "BoundingBox": (
-                                f"{min(ox_o, tx_o) - bw_o:.2f} {min(oy_o, ty_o) - bw_o:.2f} "
-                                f"{max(ox_o, tx_o) + bw_o:.2f} {max(oy_o, ty_o) + bw_o:.2f}"
-                            ),
-                            "LineWidth": f"{float(dec.get('line_width', 1.15)):.2f}",
-                            "color": str(cidx),
-                        },
-                    )
-                )
+                otype_str = str(dec.get("orbital_type", "lobeShaded"))
+                ot_low = otype_str.lower()
+                if ot_low in ("s", "sshaded", "sfilled"):
+                    r_sp = max(4.0, l_o)
+                    orb_attr: Dict[str, str] = {
+                        "id": alloc_id(),
+                        "Z": alloc_z(),
+                        "GraphicType": "Orbital",
+                        "OvalType": "Circle Shaded" if "shaded" in ot_low else "Circle Filled",
+                        "OrbitalType": otype_str,
+                        "Center3D": f"{ox_o:.2f} {oy_o:.2f} 0",
+                        "MajorAxisEnd3D": f"{ox_o + r_sp:.2f} {oy_o:.2f} 0",
+                        "MinorAxisEnd3D": f"{ox_o:.2f} {oy_o + r_sp:.2f} 0",
+                        "BoundingBox": f"{ox_o - r_sp:.2f} {oy_o - r_sp:.2f} {ox_o + r_sp:.2f} {oy_o + r_sp:.2f}",
+                        "LineWidth": f"{float(dec.get('line_width', 1.15)):.2f}",
+                        "color": str(cidx),
+                    }
+                else:
+                    bw_o = 0.38 * l_o
+                    orb_attr = {
+                        "id": alloc_id(),
+                        "Z": alloc_z(),
+                        "GraphicType": "Orbital",
+                        "OrbitalType": otype_str,
+                        "Center3D": f"{ox_o:.2f} {oy_o:.2f} 0",
+                        "MajorAxisEnd3D": f"{tx_o:.2f} {ty_o:.2f} 0",
+                        "BoundingBox": (
+                            f"{min(ox_o, tx_o) - bw_o:.2f} {min(oy_o, ty_o) - bw_o:.2f} "
+                            f"{max(ox_o, tx_o) + bw_o:.2f} {max(oy_o, ty_o) + bw_o:.2f}"
+                        ),
+                        "LineWidth": f"{float(dec.get('line_width', 1.15)):.2f}",
+                        "color": str(cidx),
+                    }
+                bg_elems.append(ET.Element("graphic", orb_attr))
 
         # 2. Molecular <fragment>
         frag = ET.Element("fragment", {"id": alloc_id()})
@@ -3773,6 +4016,7 @@ class Mol:
                 "label_offset": [float(off[0]), float(off[1])] if off is not None else None,
                 "inner_fragment_xml": ET.tostring(inn, encoding="unicode") if inn is not None else None,
                 "is_markush": bool(nd.get("is_markush", False)),
+                "is_truncation_tip": bool(nd.get("is_truncation_tip", False)),
             }
 
         bonds_out: List[Dict[str, Any]] = []
@@ -3852,6 +4096,7 @@ class Mol:
                 "label_offset": lbl_off,
                 "inner_fragment": inn_el,
                 "is_markush": bool(nd.get("is_markush", False)),
+                "is_truncation_tip": bool(nd.get("is_truncation_tip", False)),
             }
 
         bonds: List[Dict[str, Any]] = []

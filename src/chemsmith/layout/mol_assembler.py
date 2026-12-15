@@ -5942,15 +5942,27 @@ def _assemble_multi_scaffolds(
                         view_configs.append({ci_sp: "x_flip"})
     # Prefer standard right-to-left horizontal view_configs with root=furanose placed horizontally alongside pyranose
     # (left_anomer keeps O4 upright at top and bold front C2-C3 at bottom).
-    for acc_i, acc_c, _, _, _ in edges:
+    acc_left_fur_indices: Set[int] = set()
+    for acc_i, acc_c, _, don_i, _ in edges:
         if (
             scaffold_hits[acc_i][1].plugin_name == "furanose"
             and acc_c == base_locked[acc_i].match.atom_map.get("C1")
             and "view" not in intent.orientations.get(scaffold_hits[acc_i][1].match_id, {})
         ):
+            acc_left_fur_indices.add(acc_i)
             cfg_l = {acc_i: "left_anomer"}
             if cfg_l not in view_configs:
                 view_configs.insert(0, cfg_l)
+        # Also allow upright flat-pentagon furanose donors to expand horizontally rightward (left_anomer)
+        # when leftward expansion is sterically crowded (e.g. axial 1->2 or bulky 3,4-ketal 1->6).
+        if (
+            scaffold_hits[don_i][1].plugin_name == "furanose"
+            and (base_locked[don_i].meta or {}).get("projection") == "flat_pentagon"
+            and "view" not in intent.orientations.get(scaffold_hits[don_i][1].match_id, {})
+        ):
+            cfg_dl = {don_i: "left_anomer"}
+            if cfg_dl not in view_configs:
+                view_configs.append(cfg_dl)
 
     def _effective_conf_view(lk: LockedSubgraph) -> Tuple[str, str]:
         meta = lk.meta or {}
@@ -6541,6 +6553,11 @@ def _assemble_multi_scaffolds(
                     (moving_lk.match.plugin_name == "furanose" and (moving_lk.meta or {}).get("view") == "left_anomer")
                     or (fixed_lk.match.plugin_name == "furanose" and (fixed_lk.meta or {}).get("view") == "left_anomer")
                 )
+                mov_is_left_fur = (
+                    moving_lk.match.plugin_name == "furanose"
+                    and (moving_lk.meta or {}).get("view") == "left_anomer"
+                )
+                expect_mov_right = (not moving_is_donor) or mov_is_left_fur
                 fur_def_pen = 1.0 if (fixed_lk.match.plugin_name == "furanose" and fixed_lk.meta.get("view") == "default" and len(edges) == 1) else 0.0
                 inv_bl = 1.0 / bond_len
                 d2_054 = (0.54 * bond_len) ** 2
@@ -6632,6 +6649,13 @@ def _assemble_multi_scaffolds(
                             1.0 * ((f_len - 1.0) ** 2 + (m_len - 1.0) ** 2)
                             + 0.9 * (f_len - m_len) ** 2
                         )
+                    elif relief_mode:
+                        # In steric-relief mode, gently prefer uniform ~1.00-1.15 BL bonds without
+                        # ever forcing a 25-deg chair/pentagon tilt just to save 0.2 BL of bridge length.
+                        e_ether = (
+                            2.0 * ((f_len - 1.0) ** 2 + (m_len - 1.0) ** 2)
+                            + 4.0 * (f_len - m_len) ** 2
+                        )
                     else:
                         e_ether = (
                             0.6 * ((f_len - 1.0) ** 2 + (m_len - 1.0) ** 2)
@@ -6659,7 +6683,7 @@ def _assemble_multi_scaffolds(
                         if _seed_wing is not None:
                             e_seed_glyc += 0.02 * ((v_deg - float(_seed_wing)) / 10.0) ** 2
 
-                    e_base = e_prior + e_corner + e_ether + e_seed_glyc + (25.0 if abs(rot_deg) > 1.0 else 0.0) + fur_def_pen
+                    e_base = e_prior + e_corner + e_ether + e_seed_glyc + (40.0 if abs(rot_deg) > 1.0 else 0.0) + fur_def_pen
                     if min_self_box_clr < 3.5:
                         e_base += 2.5 * ((3.5 - min_self_box_clr) / 2.0) ** 2 + (50.0 if min_self_box_clr < 1.5 else 0.0) + (200.0 if min_self_box_clr < 0.0 else 0.0)
                     if e_base >= prune_e:
@@ -6699,9 +6723,9 @@ def _assemble_multi_scaffolds(
 
                     mov_cx = mov_cx_r + sx
                     e_flow_dir = 0.0
-                    if moving_is_donor and mov_cx > fixed_cx - 1.0 * bond_len:
+                    if (not expect_mov_right) and mov_cx > fixed_cx - 1.0 * bond_len:
                         e_flow_dir = 3.0 if is_fur_left_edge else 1.5
-                    elif (not moving_is_donor) and mov_cx < fixed_cx + 1.0 * bond_len:
+                    elif expect_mov_right and mov_cx < fixed_cx + 1.0 * bond_len:
                         e_flow_dir = 3.0 if is_fur_left_edge else 1.5
                     e_cur = e_base + e_flow_dir
                     if e_cur >= prune_e:
@@ -6965,6 +6989,7 @@ def _assemble_multi_scaffolds(
                         local_h_map,
                         {},
                         None,
+                        False,
                     )
                 (
                     best_bridge_xy, best_cand_pts, rot_rad, c6_sub_ov, c6_xy_ov,
@@ -7146,7 +7171,12 @@ def _assemble_multi_scaffolds(
                 )
 
         hard_fail = any(float(h.get("energy", 0.0)) >= 45.0 for h in rep.hotspots)
-        return (not hard_fail), rep, c_coords, c_bstyles, c_cross, c_zov, local_h_map, oxo_meta_out, deferred_relax
+        all_carb_upright = all(
+            abs(math.degrees(placed_rot.get(s_idx, 0.0))) <= 1.0
+            for s_idx, lk in enumerate(locked_list)
+            if lk.match.plugin_name in ("pyranose", "furanose")
+        )
+        return (not hard_fail), rep, c_coords, c_bstyles, c_cross, c_zov, local_h_map, oxo_meta_out, deferred_relax, all_carb_upright
 
     root_pref = intent.orientations.get(base_locked[root_idx].match.match_id, {})
     is_carb_root = base_locked[root_idx].match.plugin_name in ("pyranose", "furanose")
@@ -7172,9 +7202,12 @@ def _assemble_multi_scaffolds(
             locked_for_cfg.append(_layout_scaffold_with_h(plug, m, opts))
         for rr in root_rot_list:
             cand = _solve_from_root(locked_for_cfg, rr)
-            # Bonus -0.8 on total energy when a furanose C1 acceptor adopts textbook horizontal left_anomer view
-            fur_bonus = 0.8 if any(v == "left_anomer" for v in vcfg.values()) else 0.0
-            cand_key = (1 if cand[0] else 0, 1, -(cand[1].total - fur_bonus))
+            # Bonus -0.8 when a furanose C1 acceptor (e.g. Sucrose) adopts textbook horizontal left_anomer;
+            # keep a mild +0.4 convention tie-breaker favoring donor-left over donor-right left_anomer when both are clean.
+            has_acc_left = any(idx_v in acc_left_fur_indices and v == "left_anomer" for idx_v, v in vcfg.items())
+            has_don_left = any(idx_v not in acc_left_fur_indices and v == "left_anomer" for idx_v, v in vcfg.items())
+            fur_bonus = (0.8 if has_acc_left else 0.0) - (0.4 if has_don_left else 0.0)
+            cand_key = (1 if cand[0] else 0, 1, 1 if cand[9] else 0, -(cand[1].total - fur_bonus))
             if best_key is None or cand_key > best_key:
                 best_key = cand_key
                 best_overall = cand
@@ -7193,14 +7226,21 @@ def _assemble_multi_scaffolds(
                 don_m.plugin_name == "furanose"
                 and "view" not in intent.orientations.get(don_m.match_id, {})
             ):
-                # Prefer upright bicyclic [3.3.0] envelope_330 for cis-2,3-acetal furanoses (keeps O4 at top!)
-                for vw_cand in ("envelope_330", "left_anomer"):
-                    if vw_cand == "left_anomer" and (don_m.params.get("acetals") or any(
-                        "C2" in don_m.atom_map and "C3" in don_m.atom_map
-                        and set(adj.get(don_m.atom_map["C2"], [])) - set(don_m.core_atom_ids)
-                        and set(adj.get(don_m.atom_map["C3"], [])) - set(don_m.core_atom_ids)
-                        for _ in (0,)
-                    )):
+                # Prefer upright flat-pentagon left_anomer (keeps regular pentagon & O4 on top!) before
+                # falling back to bicyclic [3.3.0] envelope_330 only if no flat-pentagon relief succeeds.
+                is_flat_don = (base_locked[don_i].meta or {}).get("projection") == "flat_pentagon"
+                vw_order = ("left_anomer", "envelope_330") if is_flat_don else ("envelope_330", "left_anomer")
+                for vw_cand in vw_order:
+                    if (
+                        vw_cand == "left_anomer"
+                        and not is_flat_don
+                        and (don_m.params.get("acetals") or any(
+                            "C2" in don_m.atom_map and "C3" in don_m.atom_map
+                            and set(adj.get(don_m.atom_map["C2"], [])) - set(don_m.core_atom_ids)
+                            and set(adj.get(don_m.atom_map["C3"], [])) - set(don_m.core_atom_ids)
+                            for _ in (0,)
+                        ))
+                    ):
                         continue
                     for base_vc in list(view_configs):
                         nvc = {**base_vc, don_i: vw_cand}
@@ -7225,6 +7265,16 @@ def _assemble_multi_scaffolds(
                 ({d0: +20.0, d1: -20.0}, False, False),
                 ({d0: -20.0, d1: +20.0}, False, False),
             ])
+        # First try strictly upright steric relief (all carbohydrate rings locked at 0.0 deg, relaxing bridge length/angles)
+        # before permitting any +-25 deg carbohydrate tilt.
+        upright_carb_ov: Optional[Dict[int, float]] = {
+            idx_c: 0.0
+            for idx_c, (_, m_c) in enumerate(scaffold_hits)
+            if m_c.plugin_name in ("pyranose", "furanose")
+            and "rotate_deg" not in intent.orientations.get(m_c.match_id, {})
+        } or None
+        if upright_carb_ov:
+            relief_plans.insert(0, (upright_carb_ov, False, True))
         relief_plans.append((None, False, True))
         if len(edges) >= 2:
             relief_plans.append((None, True, True))
@@ -7270,24 +7320,33 @@ def _assemble_multi_scaffolds(
                         rot_override_by_idx=rot_ov,
                         reverse_edges=rev_e,
                     )
-                    fur_bonus = 0.8 if any(v == "left_anomer" for v in vcfg.values()) else 0.0
+                    has_acc_left_r = any(idx_v in acc_left_fur_indices and v == "left_anomer" for idx_v, v in vcfg.items())
+                    has_don_left_r = any(idx_v not in acc_left_fur_indices and v == "left_anomer" for idx_v, v in vcfg.items())
+                    fur_bonus = (0.8 if has_acc_left_r else 0.0) - (0.4 if has_don_left_r else 0.0)
                     # Keep saturated flat 2,3-O-isopropylidene furanosides in flat_pentagon (2,3-acetal
                     # folded cleanly downward below C3-C2) whenever a collision-free flat relief pose exists;
                     # only fall back to envelope_330 when no flat_pentagon pose succeeds.
-                    cand_key = (1 if cand[0] else 0, 0 if is_env330_fallback else 1, -(cand[1].total - fur_bonus))
+                    cand_key = (
+                        1 if cand[0] else 0,
+                        0 if is_env330_fallback else 1,
+                        1 if cand[9] else 0,
+                        -(cand[1].total - fur_bonus),
+                    )
                     if cand_key > best_key:
                         best_key = cand_key
                         best_overall = cand
                     n_rot_exp = (1 if abs(rr) > 1.0 else 0) + sum(1 for rv in (rot_ov or {}).values() if abs(rv) > 1.0)
-                    if (not is_env330_fallback) and cand[0] and (not cand[1].hotspots) and (cand[1].total - 25.0 * n_rot_exp) < 10.0:
+                    if (not is_env330_fallback) and cand[0] and cand[9] and (not cand[1].hotspots) and (cand[1].total - 25.0 * n_rot_exp) < 10.0:
                         best_clean_relief = True
                         break
                 if best_clean_relief:
                     break
             if best_clean_relief:
                 break
+            if abs(rr) < 1e-3 and best_key is not None and best_key[0] == 1 and best_key[1] == 1 and best_key[2] == 1:
+                break
 
-    chosen_ok, final_rep, c_coords, c_bstyles, c_cross, c_zov, win_h_map, win_oxo_meta, win_def_relax = best_overall
+    chosen_ok, final_rep, c_coords, c_bstyles, c_cross, c_zov, win_h_map, win_oxo_meta, win_def_relax, _ = best_overall
     if win_def_relax is not None:
         w_adj, w_bp, w_priors, w_bridges, w_kc, w_frozen, w_sc_meta = win_def_relax
         final_rep = relax_peripheral_energy(
