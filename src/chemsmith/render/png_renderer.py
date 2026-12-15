@@ -452,19 +452,23 @@ def render_png(
                 sw_b = max(1, int(round(item.width * s)))
                 col_b = _hex_to_rgba(item.stroke, 255)
                 if str(item.style or "Square").strip().lower() in ("round", "roundpair", "curved", "parenthesis"):
+                    # Smooth cubic Bezier parenthesis matching native ChemDraw curved brackets
                     p0 = (x1 + nx * lip, y1 + ny * lip)
                     p1 = (x2 + nx * lip, y2 + ny * lip)
-                    mx_b = 0.5 * (x1 + x2)
-                    my_b = 0.5 * (y1 + y2)
-                    pc = (mx_b - nx * (1.15 * lip), my_b - ny * (1.15 * lip))
-                    n_seg = 24
+                    c1 = (x1 - nx * (0.28 * lip) + ux * (0.20 * L), y1 - ny * (0.28 * lip) + uy * (0.20 * L))
+                    c2 = (x2 - nx * (0.28 * lip) - ux * (0.20 * L), y2 - ny * (0.28 * lip) - uy * (0.20 * L))
+                    n_seg = 28
                     pts_q = []
                     for k_b in range(n_seg + 1):
                         t = k_b / float(n_seg)
                         mt = 1.0 - t
+                        b0 = mt * mt * mt
+                        b1 = 3.0 * mt * mt * t
+                        b2 = 3.0 * mt * t * t
+                        b3 = t * t * t
                         pts_q.append((
-                            mt * mt * p0[0] + 2.0 * mt * t * pc[0] + t * t * p1[0],
-                            mt * mt * p0[1] + 2.0 * mt * t * pc[1] + t * t * p1[1],
+                            b0 * p0[0] + b1 * c1[0] + b2 * c2[0] + b3 * p1[0],
+                            b0 * p0[1] + b1 * c1[1] + b2 * c2[1] + b3 * p1[1],
                         ))
                     draw.line(pts_q, fill=col_b, width=sw_b, joint="curve")
                 else:

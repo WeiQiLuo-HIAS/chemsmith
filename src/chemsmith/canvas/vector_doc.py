@@ -3195,8 +3195,14 @@ def _render_cdxml_page_into(
                     items.append(_make_orbital_vitem(sx(cx), sy(cy), sx(tx_o), sy(ty_o), ot, col_c, lw_g, z=12.0))
             elif gtype == "Bracket":
                 x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
-                lip_pt = max(4.5, min(10.0, float(child.attrib.get("LipSize", "60")) / 9.0))
                 bstyle_c = child.attrib.get("BracketType", "Square")
+                is_round_b = bstyle_c.strip().lower() in ("round", "roundpair", "curved", "parenthesis")
+                b_span = math.hypot(x1 - x0, y1 - y0)
+                raw_lip = float(child.attrib.get("LipSize", "60")) / 9.0
+                if is_round_b:
+                    lip_pt = max(6.0, min(13.5, max(raw_lip, 0.105 * b_span)))
+                else:
+                    lip_pt = max(4.5, min(10.0, raw_lip))
                 items.append(VBracket(sx(x0), sy(y0), sx(x1), sy(y1), lip=lip_pt, stroke=col_c, width=lw_g, style=bstyle_c, z=48.0))
             elif gtype == "Arc":
                 x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))

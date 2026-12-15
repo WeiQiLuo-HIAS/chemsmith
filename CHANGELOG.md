@@ -21,6 +21,8 @@ All notable changes to **ChemSmith** are documented in this file.
 - **White-Filled Background Boxes & `sShaded` Orbital Fallback (`workbench/canvas.py`, `workbench/mol.py`, `canvas/vector_doc.py`)**:
   - Enforced strictly monotonic layered `Z` ordering across `page_bg < page_mid (including inner <fragment> children) < page_fg` and guarded `vector_doc.py`'s white-pill overlay heuristic so multiple `Canvas.box(..., fill="#FFFFFF", layer="background")` cards never obscure their borders or enclosed molecules.
   - Emitted full `MinorAxisEnd3D` / `OvalType` attributes for `sShaded` orbital decorations in `Mol.to_xml()` and added a circular `ry = rx` fallback in `vector_doc.py` when `MinorAxisEnd3D` is omitted.
+- **Smooth Cubic-Bezier Round Parentheses & Symmetric Anhydride Bracket Clearance (`render/png_renderer.py`, `render/svg_renderer.py`, `layout/mol_assembler.py`, `gates/geometry_gate.py`)**:
+  - Upgraded `VBracket` `Round` parentheses to smooth cubic Bezier curves with height-adaptive lip curvature, expanded symmetric anhydride bridge clearance so right parentheses clear ortho substituents cleanly, and corrected the built-in `mnba` template SMILES to 2-methyl-6-nitrobenzoic anhydride (defaulting to a symmetric expanded butterfly pose).
 
 ## [0.5.8] - 2026-12-15
 

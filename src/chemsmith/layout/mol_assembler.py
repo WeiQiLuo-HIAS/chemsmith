@@ -2823,16 +2823,16 @@ def _try_assemble_symmetric_anhydride(
             mol_asm.nodes[c_a]["x"], mol_asm.nodes[c_a]["y"] = 0.0, 0.0
             mol_asm.nodes[o_carb_a]["x"], mol_asm.nodes[o_carb_a]["y"] = 0.0, -bond_len
             mol_asm.nodes[o_br]["x"], mol_asm.nodes[o_br]["y"] = (
-                1.20 * bond_len * math.cos(math.radians(30.0)),
-                1.20 * bond_len * math.sin(math.radians(30.0)),
+                1.45 * bond_len * math.cos(math.radians(30.0)),
+                1.45 * bond_len * math.sin(math.radians(30.0)),
             )
         else:
             vx_ob = float(mol_asm.nodes[o_br]["x"]) - float(mol_asm.nodes[c_a]["x"])
             vy_ob = float(mol_asm.nodes[o_br]["y"]) - float(mol_asm.nodes[c_a]["y"])
             ln_ob = math.hypot(vx_ob, vy_ob)
             if ln_ob > 1e-4:
-                mol_asm.nodes[o_br]["x"] = float(mol_asm.nodes[c_a]["x"]) + (vx_ob / ln_ob) * 1.20 * bond_len
-                mol_asm.nodes[o_br]["y"] = float(mol_asm.nodes[c_a]["y"]) + (vy_ob / ln_ob) * 1.20 * bond_len
+                mol_asm.nodes[o_br]["x"] = float(mol_asm.nodes[c_a]["x"]) + (vx_ob / ln_ob) * 1.45 * bond_len
+                mol_asm.nodes[o_br]["y"] = float(mol_asm.nodes[c_a]["y"]) + (vy_ob / ln_ob) * 1.45 * bond_len
 
         for nid, nd in mol_asm.nodes.items():
             fd = nd.get("fragment_data")
@@ -2975,11 +2975,30 @@ def _try_assemble_symmetric_anhydride(
     y_obr = float(mol_asm.nodes[o_br]["y"])
 
     min_x_left = min(left_xs) if left_xs else (x_ca - bond_len)
+    max_x_left = max(left_xs) if left_xs else (x_ca + 4.0)
     min_y_left = min(left_ys) if left_ys else (y_ca - bond_len)
     max_y_left = max(left_ys) if left_ys else (y_ca + bond_len)
 
+    # Guarantee the right parenthesis cleanly clears EVERY atom/label inside the bracket (e.g. ortho C2-Me
+    # and carbonyl =O on 2,6-disubstituted anhydrides like MNBA) while leaving comfortable breathing room before O_br.
+    min_rb_x = max(x_ca + 0.38 * (x_obr - x_ca), max_x_left + 4.5)
+    max_rb_x = x_obr - 0.58 * label_size - 3.5
+    if min_rb_x > max_rb_x:
+        # Extend C_acyl -> O_br gently along its exact bond vector (capped at 1.48 BL for Gate 2 hygiene)
+        vx_e, vy_e = x_obr - x_ca, y_obr - y_ca
+        ln_e = math.hypot(vx_e, vy_e) or 1.0
+        ux_e, uy_e = vx_e / ln_e, vy_e / ln_e
+        if ux_e > 0.25:
+            need_dx = (min_rb_x - max_rb_x) + 1.5
+            new_ln = min(1.52 * bond_len, ln_e + need_dx / ux_e)
+            mol_asm.nodes[o_br]["x"] = x_ca + ux_e * new_ln
+            mol_asm.nodes[o_br]["y"] = y_ca + uy_e * new_ln
+            x_obr = float(mol_asm.nodes[o_br]["x"])
+            y_obr = float(mol_asm.nodes[o_br]["y"])
+            max_rb_x = x_obr - 0.58 * label_size - 3.5
+
     x_lb = min_x_left - 5.0
-    x_rb = min(0.45 * x_ca + 0.55 * x_obr, x_obr - 0.65 * label_size - 2.5)
+    x_rb = min(max(0.38 * x_ca + 0.62 * x_obr, min_rb_x), max_rb_x) if max_rb_x >= min_rb_x else 0.5 * (min_rb_x + max_rb_x)
     y_top = min(min_y_left - 5.5, y_ca - 0.85 * bond_len)
     y_bot = max(max_y_left + 5.5, y_obr + 0.55 * bond_len)
 
@@ -7207,7 +7226,7 @@ def _assemble_multi_scaffolds(
             has_acc_left = any(idx_v in acc_left_fur_indices and v == "left_anomer" for idx_v, v in vcfg.items())
             has_don_left = any(idx_v not in acc_left_fur_indices and v == "left_anomer" for idx_v, v in vcfg.items())
             fur_bonus = (0.8 if has_acc_left else 0.0) - (0.4 if has_don_left else 0.0)
-            cand_key = (1 if cand[0] else 0, 1, 1 if cand[9] else 0, -(cand[1].total - fur_bonus))
+            cand_key = (1 if cand[0] else 0, 1, 1 if (cand[0] and cand[9]) else 0, -(cand[1].total - fur_bonus))
             if best_key is None or cand_key > best_key:
                 best_key = cand_key
                 best_overall = cand
@@ -7329,7 +7348,7 @@ def _assemble_multi_scaffolds(
                     cand_key = (
                         1 if cand[0] else 0,
                         0 if is_env330_fallback else 1,
-                        1 if cand[9] else 0,
+                        1 if (cand[0] and cand[9]) else 0,
                         -(cand[1].total - fur_bonus),
                     )
                     if cand_key > best_key:

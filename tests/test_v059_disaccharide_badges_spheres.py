@@ -283,6 +283,20 @@ class TestV059DisaccharideBadgesSpheres(unittest.TestCase):
             self.assertIn("MinorAxisEnd3D", orbs[0].attrib)
             self.assertEqual(orbs[0].attrib.get("OvalType"), "Circle Shaded")
 
+    def test_mnba_expanded_and_round_bracket_shorthand(self) -> None:
+        m_exp = Mol.stamp("mnba")
+        m_sh = Mol.stamp("mnba", anhydride_shorthand=True)
+        cv = Canvas()
+        h1 = cv.place(m_exp, at=(30, 30))
+        cv.place(m_sh, right_of=h1, gap=36)
+        with tempfile.TemporaryDirectory() as td:
+            out_cdxml = Path(td) / "mnba_both.cdxml"
+            rep = cv.save(str(out_cdxml), emit_cdx=False, emit_png=True, emit_svg=True)
+            self.assertTrue(rep["gate2"]["ok"], f"MNBA gate2 errors: {rep['gate2']}")
+            self.assertEqual(rep["gate2"]["warning_count"], 0, f"MNBA gate2 warnings: {rep['gate2']}")
+            svg_txt = Path(rep["svg"]).read_text(encoding="utf-8")
+            self.assertIn(" C ", svg_txt, "Round parentheses should render as smooth cubic Bezier curves")
+
 
 if __name__ == "__main__":
     unittest.main()

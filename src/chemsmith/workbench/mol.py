@@ -299,7 +299,7 @@ _NAMED_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "dmap": {"smiles": "CN(C)c1ccncc1", "clear_c1": False, "strip_if_unprotected": False},
     "tempo": {"smiles": "CC1(C)CCCC(C)(C)N1[O]", "clear_c1": False, "strip_if_unprotected": False},
     "mnba": {
-        "smiles": "Cc1ccc([N+](=O)[O-])cc1C(=O)OC(=O)c1cc([N+](=O)[O-])ccc1C",
+        "smiles": "Cc1cccc([N+](=O)[O-])c1C(=O)OC(=O)c1c(C)cccc1[N+](=O)[O-]",
         "clear_c1": False,
         "strip_if_unprotected": False,
     },

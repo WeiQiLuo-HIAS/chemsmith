@@ -263,13 +263,15 @@ def render_svg_text(vdoc: VectorDoc) -> str:
                 ux, uy = dx / L, dy / L
                 nx, ny = -uy, ux  # left bracket (bottom->top) has (+1, 0), right bracket (top->bottom) has (-1, 0)
                 if str(item.style or "Square").strip().lower() in ("round", "roundpair", "curved", "parenthesis"):
+                    # Smooth cubic Bezier parenthesis matching native ChemDraw curved brackets
                     p0 = (item.x1 + nx * item.lip, item.y1 + ny * item.lip)
                     p1 = (item.x2 + nx * item.lip, item.y2 + ny * item.lip)
-                    # Quadratic Bezier control point so the apex at t=0.5 passes cleanly through mid(p1,p2) - 0.15*lip*n
-                    mx_b = 0.5 * (item.x1 + item.x2)
-                    my_b = 0.5 * (item.y1 + item.y2)
-                    pc = (mx_b - nx * (1.15 * item.lip), my_b - ny * (1.15 * item.lip))
-                    d_br = f"M {p0[0]:.2f} {p0[1]:.2f} Q {pc[0]:.2f} {pc[1]:.2f} {p1[0]:.2f} {p1[1]:.2f}"
+                    c1 = (item.x1 - nx * (0.28 * item.lip) + ux * (0.20 * L), item.y1 - ny * (0.28 * item.lip) + uy * (0.20 * L))
+                    c2 = (item.x2 - nx * (0.28 * item.lip) - ux * (0.20 * L), item.y2 - ny * (0.28 * item.lip) - uy * (0.20 * L))
+                    d_br = (
+                        f"M {p0[0]:.2f} {p0[1]:.2f} "
+                        f"C {c1[0]:.2f} {c1[1]:.2f} {c2[0]:.2f} {c2[1]:.2f} {p1[0]:.2f} {p1[1]:.2f}"
+                    )
                     parts.append(
                         f'<path d="{d_br}" fill="none" stroke="{escape(item.stroke)}" '
                         f'stroke-width="{item.width:.2f}" stroke-linecap="round"/>'

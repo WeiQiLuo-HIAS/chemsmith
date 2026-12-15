@@ -867,7 +867,7 @@ def _validate_geometry_page(
                     errors.append({"code": "bond_length_out_of_bounds", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
                 elif d_bl < 0.70 or d_bl > 1.52:
                     warnings.append({"code": "bond_length_deviation", "bond_id": bd["id"], "len_bl": round(d_bl, 3)})
-            elif ksort in anhydride_bridge_bonds and 0.90 <= d_bl <= 1.25:
+            elif ksort in anhydride_bridge_bonds and 0.90 <= d_bl <= 1.55:
                 # Whitelisted collapsed symmetric-anhydride C_acyl -> O_br bridge for crisp right-parenthesis clearance
                 pass
             elif ksort in oxo_4h3_c2_exo and 1.05 <= d_bl <= 1.82:
