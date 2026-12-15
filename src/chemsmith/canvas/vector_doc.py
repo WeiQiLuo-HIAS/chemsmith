@@ -61,6 +61,8 @@ class VRect:
     shadow: bool = False
     z: float = 0.0
     fill_opacity: float = 1.0
+    fill_gradient: Optional[Tuple[str, ...]] = None
+    gradient_orient: str = "v"  # "v" | "h"
 
 
 @dataclass(frozen=True)
@@ -251,7 +253,22 @@ class VDot:
     z: float = 0.0
 
 
-VItem = Union[VRect, VOval, VLine, VPolygon, VWavy, VArrow, VArc, VBracket, VOrbital, VText, VDot]
+@dataclass(frozen=True)
+class VImage:
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    path: str
+    clip: str = "none"  # none | rounded | circle
+    rx: float = 0.0
+    border: Optional[str] = None
+    border_width: float = 0.0
+    opacity: float = 1.0
+    z: float = 0.0
+
+
+VItem = Union[VRect, VOval, VLine, VPolygon, VWavy, VArrow, VArc, VBracket, VOrbital, VText, VDot, VImage]
 
 
 @dataclass(frozen=True)
@@ -1696,6 +1713,29 @@ def _emit_bond_items(
             )
         return
 
+    if disp_l in ("dative", "dativebegin", "dativeend"):
+        if disp_l == "dativeend":
+            bx, by, ex, ey = x2, y2, x1, y1
+        else:
+            bx, by, ex, ey = x1, y1, x2, y2
+        items.append(
+            VArrow(
+                bx,
+                by,
+                ex,
+                ey,
+                stroke=color,
+                width=line_width,
+                head_style="Full",
+                tail_style="",
+                arrow_style="Solid",
+                head_size=min(6.4, max(4.4, 0.36 * length)),
+                head_width=min(3.3, max(2.2, 0.18 * length)),
+                z=z_base,
+            )
+        )
+        return
+
     if disp_l in ("dash", "hash"):
         items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, dash=(3.8, 3.0), z=z_base))
         return
@@ -3073,6 +3113,31 @@ def _render_cdxml_page_into(
             dash_g = (4.5, 3.2) if "dashed" in lt_g else None
             if gtype == "Rectangle":
                 x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
+                img_path_attr = child.attrib.get("ChemSmithImagePath", "").strip()
+                if img_path_attr:
+                    img_clip = str(child.attrib.get("ChemSmithImageClip", "none") or "none").strip().lower()
+                    img_rx = float(child.attrib.get("ChemSmithImageRx", "0") or "0")
+                    img_op = float(child.attrib.get("ChemSmithImageOpacity", "1.0") or "1.0")
+                    img_bw = float(child.attrib.get("ChemSmithImageBorderWidth", str(lw_g if lw_g > 0 else 0.0)) or "0")
+                    img_bc = child.attrib.get("ChemSmithImageBorder", "") or (col_c if img_bw > 0 else "")
+                    img_layer = str(child.attrib.get("ChemSmithImageLayer", "foreground") or "foreground").strip().lower()
+                    z_img = (4.0 if img_layer == "background" else 35.0) + z_el * 1e-4
+                    items.append(
+                        VImage(
+                            x1=sx(min(x0, x1)),
+                            y1=sy(min(y0, y1)),
+                            x2=sx(max(x0, x1)),
+                            y2=sy(max(y0, y1)),
+                            path=img_path_attr,
+                            clip=img_clip,
+                            rx=img_rx,
+                            border=img_bc or None,
+                            border_width=img_bw,
+                            opacity=img_op,
+                            z=z_img,
+                        )
+                    )
+                    continue
                 rt = child.attrib.get("RectangleType", "").lower()
                 ft = child.attrib.get("FillType", "").lower()
                 fill_s = ("solid" in ft) or ("filled" in rt)
@@ -3089,17 +3154,36 @@ def _render_cdxml_page_into(
                     and not is_below_content
                 )
                 is_above_arrows = (max_arrow_z is not None) and (z_el > max_arrow_z)
-                z_rect = (62.0 if (is_white_pill or is_above_arrows) else 2.0) + z_el * 1e-4
+                layer_hint = str(child.attrib.get("ChemSmithLayer", "") or "").strip().lower()
+                if layer_hint == "bg":
+                    z_rect = 2.0 + z_el * 1e-4
+                elif layer_hint == "mid":
+                    z_rect = 21.0 + z_el * 1e-4
+                elif layer_hint == "foreground":
+                    z_rect = 33.0 + z_el * 1e-4
+                elif layer_hint == "badge":
+                    z_rect = 60.0 + z_el * 1e-4
+                else:
+                    z_rect = (62.0 if (is_white_pill or is_above_arrows) else 2.0) + z_el * 1e-4
+                grad_raw = str(child.attrib.get("ChemSmithGradient", "") or "").strip()
+                grad_stops = tuple(g.strip() for g in grad_raw.split(",") if g.strip()) if grad_raw else None
+                grad_ori = str(child.attrib.get("ChemSmithGradientOrient", "v") or "v").strip().lower()
+                rect_op = float(child.attrib.get("FillOpacity", "1.0") or "1.0")
                 items.append(
                     VRect(
                         sx(min(x0, x1)), sy(min(y0, y1)), sx(max(x0, x1)), sy(max(y0, y1)),
                         fill=col_c if fill_s else (bg_hex if shad_s else None),
                         stroke=col_c if (lw_g > 0 and not fill_s) else None,
                         stroke_width=lw_g, dash=dash_g, rx=r_pt, ry=r_pt, shadow=shad_s, z=z_rect,
+                        fill_opacity=rect_op,
+                        fill_gradient=grad_stops,
+                        gradient_orient=grad_ori,
                     )
                 )
             elif gtype == "Line":
                 x0, y0, x1, y1 = _parse_bbox_str(child.attrib.get("BoundingBox"))
+                ln_layer = str(child.attrib.get("ChemSmithLayer", "") or "").strip().lower()
+                z_ln = (34.5 if ln_layer == "foreground" else (4.0 if ln_layer == "bg" else 20.0)) + z_el * 1e-4
                 if "wavy" in lt_g:
                     lw_len = math.hypot(x1 - x0, y1 - y0)
                     lw_hw = _compute_wavy_half_waves(lw_len, target_hw=4.0)
@@ -3109,11 +3193,11 @@ def _render_cdxml_page_into(
                             stroke=col_c, width=lw_g,
                             amplitude=min(2.2, 0.55 * (lw_len / float(lw_hw))) if lw_len > 1e-4 else 2.2,
                             half_waves=lw_hw,
-                            z=20.0 + z_el * 1e-4,
+                            z=z_ln,
                         )
                     )
                 else:
-                    items.append(VLine(sx(x0), sy(y0), sx(x1), sy(y1), stroke=col_c, width=lw_g, dash=dash_g, z=20.0 + z_el * 1e-4))
+                    items.append(VLine(sx(x0), sy(y0), sx(x1), sy(y1), stroke=col_c, width=lw_g, dash=dash_g, z=z_ln))
             elif gtype == "Oval":
                 if "Center3D" in child.attrib and "MajorAxisEnd3D" in child.attrib:
                     cx, cy = _parse_xy_str(child.attrib.get("Center3D"))
@@ -3135,14 +3219,26 @@ def _render_cdxml_page_into(
                 is_fl = ("filled" in ot) or ("solid" in ft) or is_sh
                 is_soft_hl = is_fl and (not is_sh) and ("solid" in ft) and (col_c.upper() in ("#FDE68A", "#BAE6FD", "#FECDD3", "#BBF7D0", "#DDD6FE", "#FED7AA") or "fillopacity" in {k.lower() for k in child.attrib})
                 hl_op = float(child.attrib.get("FillOpacity", "0.30")) if is_soft_hl else 1.0
+                oval_layer = str(child.attrib.get("ChemSmithLayer", "") or "").strip().lower()
+                if oval_layer == "badge":
+                    z_ov = 60.0 + z_el * 1e-4
+                elif oval_layer == "mid":
+                    z_ov = 22.0 + z_el * 1e-4
+                elif oval_layer == "foreground":
+                    z_ov = 32.5 + z_el * 1e-4
+                elif oval_layer == "bg":
+                    z_ov = 3.0 + z_el * 1e-4
+                else:
+                    z_ov = (32.0 + min(3.5, z_el * 1e-4)) if is_sh else (5.0 if (is_soft_hl and hl_op < 0.92) else (32.5 if (is_fl and hl_op >= 0.95 and (min_content_z is not None and z_el > min_content_z)) else (12.0 if is_fl else 22.0)))
                 items.append(
                     VOval(
                         sx(cx), sy(cy), rx_o, ry_o,
                         fill=col_c if is_fl else None,
                         stroke=None if is_fl else col_c,
                         stroke_width=0.0 if is_fl else lw_g,
+                        dash=dash_g,
                         gradient_sphere=is_sh,
-                        z=(32.0 + min(3.5, z_el * 1e-4)) if is_sh else (5.0 if is_soft_hl else (12.0 if is_fl else 22.0)),
+                        z=z_ov,
                         fill_opacity=hl_op,
                     )
                 )
@@ -3159,6 +3255,15 @@ def _render_cdxml_page_into(
                     ft_p = child.attrib.get("FillType", "").lower()
                     is_fl_p = ("solid" in ft_p) or ("filled" in ft_p) or not ft_p
                     op_p = float(child.attrib.get("FillOpacity", "0.30")) if is_fl_p else 1.0
+                    poly_layer = str(child.attrib.get("ChemSmithLayer", "") or "").strip().lower()
+                    if poly_layer == "foreground":
+                        z_poly = 32.5 + z_el * 1e-4
+                    elif poly_layer == "badge":
+                        z_poly = 60.0 + z_el * 1e-4
+                    elif is_fl_p and op_p >= 0.95 and (min_content_z is not None and z_el > min_content_z):
+                        z_poly = 32.5 + z_el * 1e-4
+                    else:
+                        z_poly = 5.0 if is_fl_p else 33.0
                     items.append(
                         VPolygon(
                             points=tuple(pts_poly),
@@ -3166,7 +3271,7 @@ def _render_cdxml_page_into(
                             stroke=None if is_fl_p else col_c,
                             stroke_width=0.0 if is_fl_p else lw_g,
                             closed=True,
-                            z=5.0 if is_fl_p else 22.0,
+                            z=z_poly,
                             fill_opacity=op_p,
                         )
                     )
@@ -3241,21 +3346,113 @@ def _render_cdxml_page_into(
                 cv = [float(v) for v in child.attrib["CurvePoints"].strip().split()]
                 pts_cv = tuple((sx(cv[ci]), sy(cv[ci + 1])) for ci in range(0, len(cv) - 1, 2))
                 if len(pts_cv) >= 3:
-                    ft_c = child.attrib.get("FillType", "").lower()
-                    is_fl_c = ("solid" in ft_c) or ("filled" in ft_c)
-                    is_closed_c = "closed" in child.attrib.get("CurveType", "").lower() or is_fl_c
+                    ft_c = child.attrib.get("FillType", "").strip().lower()
+                    ct_raw = child.attrib.get("CurveType", "").strip()
+                    ct_c = ct_raw.lower()
+                    ct_bits = int(ct_raw) if ct_raw.isdigit() else 0
+                    lt_c = child.attrib.get("LineType", "").strip().lower()
+                    closed_attr = child.attrib.get("Closed", "").strip().lower() in ("yes", "true", "1")
+                    is_fl_c = ("solid" in ft_c) or ("filled" in ft_c) or ("shaded" in ft_c) or ("filled" in ct_c) or bool(ct_bits & 0x0180)
+                    is_closed_c = closed_attr or ("closed" in ct_c) or bool(ct_bits & 0x0001) or is_fl_c
+                    is_dashed_c = ("dash" in ct_c) or ("dash" in lt_c) or bool(ct_bits & 0x0002)
                     lw_c = float(child.attrib.get("LineWidth", line_width))
-                    items.append(
-                        VPolygon(
-                            points=pts_cv,
-                            fill=col_c if is_fl_c else None,
-                            stroke=None if is_fl_c else col_c,
-                            stroke_width=0.0 if is_fl_c else lw_c,
-                            closed=is_closed_c,
-                            z=5.0 if is_fl_c else 22.0,
-                            fill_opacity=0.30 if is_fl_c else 1.0,
+                    has_explicit_fill_bit = ("filled" in ct_c) or bool(ct_bits & 0x0180) or ("fillopacity" in {k.lower() for k in child.attrib})
+                    op_c = float(child.attrib.get("FillOpacity", "1.0" if has_explicit_fill_bit else "0.30")) if is_fl_c else 1.0
+                    c_layer = str(child.attrib.get("ChemSmithLayer", "") or "").strip().lower()
+                    if c_layer == "arrow" or c_layer == "badge":
+                        z_cv = 45.0 + z_el * 1e-4
+                    elif c_layer == "foreground":
+                        z_cv = 33.5 + z_el * 1e-4
+                    elif c_layer == "mid":
+                        z_cv = 22.5 + z_el * 1e-4
+                    elif c_layer == "bg":
+                        z_cv = 5.0 + z_el * 1e-4
+                    else:
+                        z_cv = (33.0 if (is_fl_c and op_c >= 0.95) else (5.0 if is_fl_c else 44.0)) + z_el * 1e-4
+
+                    # Evaluate cubic segments: native ChemDraw 3*N node-triplet format (in, anchor, out) OR legacy 3*k+1 format
+                    segs_cubic: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+                    if len(pts_cv) >= 6 and (len(pts_cv) % 3 == 0):
+                        n_nodes = len(pts_cv) // 3
+                        n_segs_t = n_nodes if is_closed_c else (n_nodes - 1)
+                        for si in range(n_segs_t):
+                            ni = (si + 1) % n_nodes
+                            segs_cubic.append((pts_cv[3 * si + 1], pts_cv[3 * si + 2], pts_cv[3 * ni + 0], pts_cv[3 * ni + 1]))
+                    elif len(pts_cv) >= 4 and ((len(pts_cv) - 1) % 3 == 0):
+                        n_segs_s = (len(pts_cv) - 1) // 3
+                        for si in range(n_segs_s):
+                            segs_cubic.append((pts_cv[3 * si], pts_cv[3 * si + 1], pts_cv[3 * si + 2], pts_cv[3 * si + 3]))
+
+                    if segs_cubic:
+                        sampled: List[Tuple[float, float]] = []
+                        for si, (p0, c1, c2, p3) in enumerate(segs_cubic):
+                            is_linear_seg = (
+                                math.hypot(c1[0] - p0[0], c1[1] - p0[1]) < 1e-3
+                                and math.hypot(c2[0] - p3[0], c2[1] - p3[1]) < 1e-3
+                            )
+                            if is_linear_seg:
+                                if si == 0:
+                                    sampled.append(p0)
+                                sampled.append(p3)
+                            else:
+                                steps_per_seg = 12 if is_closed_c else 24
+                                k_start = 0 if si == 0 else 1
+                                for k in range(k_start, steps_per_seg + 1):
+                                    t = k / float(steps_per_seg)
+                                    mt = 1.0 - t
+                                    bx = (mt ** 3) * p0[0] + 3.0 * (mt ** 2) * t * c1[0] + 3.0 * mt * (t ** 2) * c2[0] + (t ** 3) * p3[0]
+                                    by = (mt ** 3) * p0[1] + 3.0 * (mt ** 2) * t * c1[1] + 3.0 * mt * (t ** 2) * c2[1] + (t ** 3) * p3[1]
+                                    sampled.append((bx, by))
+                        if is_fl_c:
+                            items.append(
+                                VPolygon(
+                                    points=tuple(sampled),
+                                    fill=col_c,
+                                    stroke=None,
+                                    stroke_width=0.0,
+                                    closed=True,
+                                    z=z_cv,
+                                    fill_opacity=op_c,
+                                )
+                            )
+                        elif is_dashed_c:
+                            # Arc-length uniform dashing along smooth cubic Bezier
+                            dash_on, dash_off = 4.0, 2.8
+                            period = dash_on + dash_off
+                            acc_len = 0.0
+                            for pi in range(len(sampled) - 1):
+                                a_pt, b_pt = sampled[pi], sampled[pi + 1]
+                                seg_l = math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1])
+                                if seg_l < 1e-5:
+                                    continue
+                                phase = (acc_len + 0.5 * seg_l) % period
+                                if phase <= dash_on:
+                                    items.append(VLine(a_pt[0], a_pt[1], b_pt[0], b_pt[1], stroke=col_c, width=lw_c, cap="butt", z=z_cv))
+                                acc_len += seg_l
+                        else:
+                            items.append(
+                                VPolygon(
+                                    points=tuple(sampled),
+                                    fill=None,
+                                    stroke=col_c,
+                                    stroke_width=lw_c,
+                                    closed=is_closed_c,
+                                    z=z_cv,
+                                    fill_opacity=1.0,
+                                )
+                            )
+                    else:
+                        items.append(
+                            VPolygon(
+                                points=pts_cv,
+                                fill=col_c if is_fl_c else None,
+                                stroke=None if is_fl_c else col_c,
+                                stroke_width=0.0 if is_fl_c else lw_c,
+                                closed=is_closed_c,
+                                z=z_cv,
+                                fill_opacity=op_c,
+                            )
                         )
-                    )
 
         elif child.tag == "orbital":
             cx, cy = _parse_xy_str(child.attrib.get("Center3D"))

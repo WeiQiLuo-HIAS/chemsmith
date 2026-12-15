@@ -21,9 +21,12 @@ from .mol import Mol
 from .rich import (
     PALETTE,
     ColorTable,
+    FontTable,
     RichSpan,
+    has_cjk,
     measure_rich_bbox,
     measure_rich_spans,
+    normalize_font_name,
     normalize_hex_color,
     parse_workbench_text,
     split_rich_lines,
@@ -113,6 +116,7 @@ class _TextItem(_CanvasItem):
         default_bold: bool = False,
         default_italic: bool = False,
         explicit_size: bool = False,
+        font_family: Optional[str] = None,
     ) -> None:
         super().__init__("text", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.spans = spans
@@ -126,6 +130,7 @@ class _TextItem(_CanvasItem):
         self.default_bold: bool = bool(default_bold)
         self.default_italic: bool = bool(default_italic)
         self.explicit_size: bool = bool(explicit_size)
+        self.font_family: Optional[str] = normalize_font_name(font_family)
 
     def plain_text(self) -> str:
         return "".join(sp.text for sp in self.spans)
@@ -183,6 +188,7 @@ class _TextItem(_CanvasItem):
             "color": self.dominant_color(),
             "bold": bool(self.default_bold),
             "italic": bool(self.default_italic),
+            "font_family": self.font_family,
             "spans": [sp.to_dict() for sp in self.spans],
         }
 
@@ -205,6 +211,7 @@ class _TextItem(_CanvasItem):
             default_bold=bool(data.get("bold", False)),
             default_italic=bool(data.get("italic", False)),
             explicit_size=bool(data.get("explicit_size", True)),
+            font_family=data.get("font_family"),
         )
 
 
@@ -264,14 +271,91 @@ class _BracketItem(_CanvasItem):
         self._ring_cy += dy
 
 
+def _make_badge_specs(
+    badge: Any,
+    *,
+    default_t: float = 0.5,
+    default_style: str = "circle",
+    default_fill: str = "#111827",
+    default_color: str = "#FFFFFF",
+    default_border: Optional[str] = None,
+    default_size: float = 9.5,
+    default_offset: float = 0.0,
+    point_fn: Callable[[float], Tuple[float, float]],
+    normal_fn: Callable[[float], Tuple[float, float]],
+) -> List[Dict[str, Any]]:
+    """Build normalized path-mounted badge dicts (circle or pill) positioned along an arrow or arc."""
+    if badge is None:
+        return []
+    raw_list: List[Dict[str, Any]] = []
+    if isinstance(badge, str):
+        if badge.strip():
+            raw_list.append({"text": badge.strip()})
+    elif isinstance(badge, dict):
+        raw_list.append(dict(badge))
+    elif isinstance(badge, (list, tuple)):
+        for b_el in badge:
+            if isinstance(b_el, str) and b_el.strip():
+                raw_list.append({"text": b_el.strip()})
+            elif isinstance(b_el, dict):
+                raw_list.append(dict(b_el))
+    out: List[Dict[str, Any]] = []
+    for bd in raw_list:
+        txt = str(bd.get("text") or bd.get("label") or "").strip()
+        if not txt:
+            continue
+        t_val = float(bd.get("t", default_t))
+        st_b = str(bd.get("style", default_style) or "circle").strip().lower()
+        if st_b in ("capsule", "rounded", "rect"):
+            st_b = "pill"
+        elif st_b not in ("circle", "pill"):
+            st_b = "circle"
+        fill_b = normalize_hex_color(str(bd.get("fill", default_fill)))
+        col_b = normalize_hex_color(str(bd.get("color", default_color)))
+        bdr_raw = bd.get("border", default_border)
+        bdr_b = normalize_hex_color(str(bdr_raw)) if bdr_raw else None
+        sz_b = float(bd.get("size", default_size))
+        bold_b = bool(bd.get("bold", True))
+        off_b = float(bd.get("offset", default_offset))
+        px, py = point_fn(t_val)
+        nx, ny = normal_fn(t_val)
+        bx, by = px + nx * off_b, py + ny * off_b
+        sp_b = parse_workbench_text(txt, default_color=col_b, default_bold=bold_b, default_size=sz_b, auto_chem=True)
+        tw, th = measure_rich_spans(sp_b, default_size=sz_b)
+        if st_b == "pill":
+            rx = float(bd["rx"]) if bd.get("rx") is not None else max(11.0, 0.5 * tw + 6.0)
+            ry = float(bd["ry"]) if bd.get("ry") is not None else max(7.5, 0.5 * th + 2.8)
+        else:
+            r_c = float(bd["radius"]) if bd.get("radius") is not None else max(7.6, 0.5 * max(tw, th) + 3.2)
+            rx, ry = r_c, r_c
+        out.append(
+            {
+                "x": float(bx),
+                "y": float(by),
+                "rx": float(rx),
+                "ry": float(ry),
+                "style": st_b,
+                "fill": fill_b,
+                "color": col_b,
+                "border": bdr_b,
+                "line_width": float(bd.get("line_width", 1.0)),
+                "text": txt,
+                "size": sz_b,
+                "bold": bold_b,
+            }
+        )
+    return out
+
+
 class _ArrowItem(_CanvasItem):
-    """One or more arrow shafts (solid/dashed/no_go/eq/retro/parallel_2) plus optional label text items."""
+    """One or more arrow shafts (solid/dashed/no_go/eq/retro/parallel_2/wavy) plus optional label texts and badges."""
 
     def __init__(
         self,
         shafts: List[Dict[str, Any]],
         labels: List[_TextItem],
         cross_lines: Optional[List[Tuple[float, float, float, float, str, float]]] = None,
+        badges: Optional[List[Dict[str, Any]]] = None,
         name: Optional[str] = None,
         *,
         item_id: Optional[str] = None,
@@ -298,6 +382,7 @@ class _ArrowItem(_CanvasItem):
         self.shafts = shafts
         self.labels = labels
         self.cross_lines = list(cross_lines or [])
+        self.badges: List[Dict[str, Any]] = [dict(b) for b in (badges or [])]
         self.style = str(style or "solid")
         self.color = normalize_hex_color(color)
         self.label_size = float(label_size)
@@ -330,6 +415,9 @@ class _ArrowItem(_CanvasItem):
         for x1, y1, x2, y2, _, _ in self.cross_lines:
             xs.extend([x1, x2])
             ys.extend([y1, y2])
+        for bd in self.badges:
+            xs.extend([float(bd["x"]) - float(bd["rx"]), float(bd["x"]) + float(bd["rx"])])
+            ys.extend([float(bd["y"]) - float(bd["ry"]), float(bd["y"]) + float(bd["ry"])])
         for lb in self.labels:
             bx0, by0, bx1, by1 = lb.bbox()
             xs.extend([bx0, bx1])
@@ -346,6 +434,9 @@ class _ArrowItem(_CanvasItem):
             (x1 + dx, y1 + dy, x2 + dx, y2 + dy, col, lw)
             for x1, y1, x2, y2, col, lw in self.cross_lines
         ]
+        for bd in self.badges:
+            bd["x"] = float(bd["x"]) + dx
+            bd["y"] = float(bd["y"]) + dy
         for lb in self.labels:
             lb.translate(dx, dy)
 
@@ -363,6 +454,7 @@ class _CurvedArrowItem(_CanvasItem):
         tail_type: str = "",
         dashed: bool = False,
         labels: Optional[List[_TextItem]] = None,
+        badges: Optional[List[Dict[str, Any]]] = None,
         color: str = "#000000",
         line_width: float = 1.35,
         head_size: int = 800,
@@ -381,6 +473,7 @@ class _CurvedArrowItem(_CanvasItem):
         self.tail_type = str(tail_type or "")
         self.dashed = bool(dashed)
         self.labels: List[_TextItem] = list(labels or [])
+        self.badges: List[Dict[str, Any]] = [dict(b) for b in (badges or [])]
         self.color = normalize_hex_color(color)
         self.line_width = float(line_width)
         self.head_size = int(head_size)
@@ -437,6 +530,11 @@ class _CurvedArrowItem(_CanvasItem):
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         x0, y0, x1, y1 = min(xs) - 3.0, min(ys) - 3.0, max(xs) + 3.0, max(ys) + 3.0
+        for bd in self.badges:
+            x0 = min(x0, float(bd["x"]) - float(bd["rx"]))
+            y0 = min(y0, float(bd["y"]) - float(bd["ry"]))
+            x1 = max(x1, float(bd["x"]) + float(bd["rx"]))
+            y1 = max(y1, float(bd["y"]) + float(bd["ry"]))
         for lb in self.labels:
             bx0, by0, bx1, by1 = lb.bbox()
             x0, y0 = min(x0, bx0), min(y0, by0)
@@ -447,6 +545,9 @@ class _CurvedArrowItem(_CanvasItem):
         self.tail = (self.tail[0] + dx, self.tail[1] + dy)
         self.head = (self.head[0] + dx, self.head[1] + dy)
         self.center = (self.center[0] + dx, self.center[1] + dy)
+        for bd in self.badges:
+            bd["x"] = float(bd["x"]) + dx
+            bd["y"] = float(bd["y"]) + dy
         for lb in self.labels:
             lb.translate(dx, dy)
 
@@ -465,6 +566,16 @@ class _DividerItem(_CanvasItem):
         dashed: bool = False,
         span_canvas: bool = False,
         span_pad: float = 0.0,
+        label_text: Optional[str] = None,
+        label_pos: str = "center",
+        label_color: Optional[str] = None,
+        label_size: float = 11.0,
+        label_bold: bool = True,
+        label_pad: float = 5.0,
+        pill: bool = False,
+        pill_fill: Optional[str] = None,
+        pill_border: Optional[str] = None,
+        font_family: Optional[str] = None,
         name: Optional[str] = None,
         item_id: Optional[str] = None,
         semantic_role: Optional[str] = "divider",
@@ -481,9 +592,79 @@ class _DividerItem(_CanvasItem):
         self.dashed = bool(dashed)
         self.span_canvas = bool(span_canvas)
         self.span_pad = float(span_pad)
+        self.label_text: Optional[str] = str(label_text).strip() if label_text and str(label_text).strip() else None
+        self.label_pos: str = str(label_pos or "center").strip().lower()
+        self.label_color: str = normalize_hex_color(label_color) if label_color else self.color
+        self.label_size: float = float(label_size)
+        self.label_bold: bool = bool(label_bold)
+        self.label_pad: float = float(label_pad)
+        self.pill: bool = bool(pill)
+        self.pill_fill: Optional[str] = normalize_hex_color(pill_fill) if pill_fill else ("#F1F5F9" if self.pill else None)
+        self.pill_border: Optional[str] = normalize_hex_color(pill_border) if pill_border else (self.color if self.pill else None)
+        self.font_family: Optional[str] = normalize_font_name(font_family)
+
+    def _compute_label_layout(self) -> Optional[Dict[str, Any]]:
+        if not self.label_text or self.orient != "h":
+            return None
+        spans = parse_workbench_text(
+            self.label_text,
+            default_color=self.label_color,
+            default_bold=self.label_bold,
+            default_size=self.label_size,
+            default_font=self.font_family,
+            auto_chem=True,
+        )
+        tw, th = measure_rich_spans(spans, default_size=self.label_size)
+        if not has_cjk(self.label_text):
+            tw *= 0.92
+        lx0, lx1 = min(self.x0, self.x1), max(self.x0, self.x1)
+        ym = 0.5 * (self.y0 + self.y1)
+        pad_x = self.label_pad + (4.0 if self.pill else 0.0)
+        if self.label_pos in ("left", "start"):
+            lead = min(22.0, max(10.0, 0.06 * (lx1 - lx0)))
+            cx = lx0 + lead + pad_x + 0.5 * tw
+        elif self.label_pos in ("right", "end"):
+            trail = min(22.0, max(10.0, 0.06 * (lx1 - lx0)))
+            cx = lx1 - trail - pad_x - 0.5 * tw
+        else:
+            cx = 0.5 * (lx0 + lx1)
+        gap_l = cx - 0.5 * tw - pad_x
+        gap_r = cx + 0.5 * tw + pad_x
+        pill_box = None
+        if self.pill:
+            ph = max(th + 5.0, self.label_size * 1.48)
+            pw = tw + 14.0
+            pill_box = (cx - 0.5 * pw, ym - 0.5 * ph, cx + 0.5 * pw, ym + 0.5 * ph)
+            gap_l = pill_box[0] - 4.0
+            gap_r = pill_box[2] + 4.0
+        ti = _TextItem(
+            spans,
+            cx,
+            ym + 0.34 * self.label_size,
+            just="Center",
+            size=self.label_size,
+            raw_content=self.label_text,
+            default_color=self.label_color,
+            default_bold=self.label_bold,
+            font_family=self.font_family,
+        )
+        segs: List[Tuple[float, float, float, float]] = []
+        if gap_l > lx0 + 4.0:
+            segs.append((lx0, ym, gap_l, ym))
+        if lx1 > gap_r + 4.0:
+            segs.append((gap_r, ym, lx1, ym))
+        return {"text_item": ti, "pill_box": pill_box, "segments": segs}
 
     def bbox(self) -> Tuple[float, float, float, float]:
-        return (min(self.x0, self.x1), min(self.y0, self.y1), max(self.x0, self.x1), max(self.y0, self.y1))
+        x0, y0, x1, y1 = min(self.x0, self.x1), min(self.y0, self.y1), max(self.x0, self.x1), max(self.y0, self.y1)
+        lay = self._compute_label_layout()
+        if lay is not None:
+            tb = lay["text_item"].bbox()
+            x0, y0, x1, y1 = min(x0, tb[0]), min(y0, tb[1]), max(x1, tb[2]), max(y1, tb[3])
+            if lay["pill_box"] is not None:
+                pb = lay["pill_box"]
+                x0, y0, x1, y1 = min(x0, pb[0]), min(y0, pb[1]), max(x1, pb[2]), max(y1, pb[3])
+        return (x0, y0, x1, y1)
 
     def translate(self, dx: float, dy: float) -> None:
         self.x0 += dx
@@ -492,8 +673,114 @@ class _DividerItem(_CanvasItem):
         self.y1 += dy
 
 
+class _ImageItem(_CanvasItem):
+    """External raster/3D/chart asset slot (ORTEP crystal, DFT surface, spectrum, photo) laid out on Canvas."""
+
+    def __init__(
+        self,
+        path: str,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        *,
+        clip: str = "none",
+        corner_radius: float = 8.0,
+        border: Optional[str] = None,
+        border_width: float = 1.0,
+        opacity: float = 1.0,
+        layer: str = "foreground",
+        caption_item: Optional[_TextItem] = None,
+        symbol_item: Optional[_TextItem] = None,
+        name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = "image",
+        tags: Optional[Sequence[str]] = None,
+    ) -> None:
+        super().__init__("image", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
+        self.path = str(path)
+        self.x0 = float(min(x0, x1))
+        self.y0 = float(min(y0, y1))
+        self.x1 = float(max(x0, x1))
+        self.y1 = float(max(y0, y1))
+        cm = str(clip or "none").strip().lower()
+        self.clip = cm if cm in ("none", "rounded", "circle") else "none"
+        self.corner_radius = float(corner_radius)
+        self.border: Optional[str] = normalize_hex_color(border) if border else None
+        self.border_width = float(border_width) if self.border else 0.0
+        self.opacity = max(0.0, min(1.0, float(opacity)))
+        norm_l = str(layer or "foreground").strip().lower()
+        self.layer = "background" if norm_l in ("bg", "back", "background") else "foreground"
+        self.caption_item = caption_item
+        self.symbol_item = symbol_item
+
+    def bbox(self) -> Tuple[float, float, float, float]:
+        x0, y0, x1, y1 = self.x0, self.y0, self.x1, self.y1
+        for sub in (self.caption_item, self.symbol_item):
+            if sub is not None:
+                sb = sub.bbox()
+                x0, y0, x1, y1 = min(x0, sb[0]), min(y0, sb[1]), max(x1, sb[2]), max(y1, sb[3])
+        return (x0, y0, x1, y1)
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.x0 += dx
+        self.x1 += dx
+        self.y0 += dy
+        self.y1 += dy
+        if self.caption_item is not None:
+            self.caption_item.translate(dx, dy)
+        if self.symbol_item is not None:
+            self.symbol_item.translate(dx, dy)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.item_id,
+            "type": "image",
+            "name": self.name,
+            "semantic_role": self.semantic_role,
+            "tags": list(self.tags),
+            "path": self.path,
+            "x0": round(float(self.x0), 4),
+            "y0": round(float(self.y0), 4),
+            "x1": round(float(self.x1), 4),
+            "y1": round(float(self.y1), 4),
+            "clip": self.clip,
+            "corner_radius": float(self.corner_radius),
+            "border": self.border,
+            "border_width": float(self.border_width),
+            "opacity": float(self.opacity),
+            "layer": self.layer,
+            "caption": self.caption_item.to_dict() if self.caption_item is not None else None,
+            "symbol": self.symbol_item.to_dict() if self.symbol_item is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], *, item_id: Optional[str] = None) -> "_ImageItem":
+        cap_d = data.get("caption")
+        sym_d = data.get("symbol")
+        return cls(
+            path=str(data.get("path", "")),
+            x0=float(data["x0"]),
+            y0=float(data["y0"]),
+            x1=float(data["x1"]),
+            y1=float(data["y1"]),
+            clip=str(data.get("clip", "none")),
+            corner_radius=float(data.get("corner_radius", 8.0)),
+            border=data.get("border"),
+            border_width=float(data.get("border_width", 1.0)),
+            opacity=float(data.get("opacity", 1.0)),
+            layer=str(data.get("layer", "foreground")),
+            caption_item=_TextItem.from_dict(cap_d) if isinstance(cap_d, dict) else None,
+            symbol_item=_TextItem.from_dict(sym_d) if isinstance(sym_d, dict) else None,
+            name=data.get("name"),
+            item_id=item_id or data.get("id"),
+            semantic_role=data.get("semantic_role") or "image",
+            tags=data.get("tags"),
+        )
+
+
 class _BoxItem(_CanvasItem):
-    """Native ChemDraw vector rounded/plain box with explicit layer semantics ('background'|'foreground'|'mask')."""
+    """Native ChemDraw vector rounded/plain box, oval backdrop, gradient card, or header-bar card."""
 
     def __init__(
         self,
@@ -503,14 +790,19 @@ class _BoxItem(_CanvasItem):
         y1: float,
         *,
         fill: Optional[str] = None,
+        fill_opacity: float = 1.0,
+        fill_gradient: Optional[Sequence[str]] = None,
+        gradient_orient: str = "v",
         border: Optional[str] = "#94A3B8",
         line_width: float = 1.2,
         dashed: bool = False,
         rounded: bool = True,
         corner_radius: float = 600.0,
         shadow: bool = False,
+        shape: str = "rect",
         layer: str = "background",
         label_item: Optional[_TextItem] = None,
+        header_bar: Optional[Dict[str, Any]] = None,
         name: Optional[str] = None,
         item_id: Optional[str] = None,
         semantic_role: Optional[str] = None,
@@ -530,20 +822,35 @@ class _BoxItem(_CanvasItem):
         self.x1 = float(max(x0, x1))
         self.y1 = float(max(y0, y1))
         self.fill: Optional[str] = normalize_hex_color(fill) if fill else None
+        self.fill_opacity: float = max(0.02, min(1.0, float(fill_opacity)))
+        self.fill_gradient: Optional[Tuple[str, ...]] = (
+            tuple(normalize_hex_color(str(c)) for c in fill_gradient if str(c).strip())
+            if fill_gradient
+            else None
+        )
+        if self.fill_gradient and len(self.fill_gradient) < 2:
+            self.fill_gradient = None
+        self.gradient_orient: str = "h" if str(gradient_orient or "v").strip().lower().startswith("h") else "v"
         self.border: Optional[str] = normalize_hex_color(border) if border else None
         self.line_width: float = float(line_width)
         self.dashed: bool = bool(dashed)
         self.rounded: bool = bool(rounded)
         self.corner_radius: float = float(corner_radius)
         self.shadow: bool = bool(shadow)
+        sh_norm = str(shape or "rect").strip().lower()
+        self.shape: str = "oval" if sh_norm in ("oval", "circle", "ellipse") else "rect"
         self.layer: str = norm_layer
         self.label_item: Optional[_TextItem] = label_item
+        self.header_bar: Optional[Dict[str, Any]] = header_bar
 
     def bbox(self) -> Tuple[float, float, float, float]:
         x0, y0, x1, y1 = self.x0, self.y0, self.x1, self.y1
         if self.label_item is not None:
             lx0, ly0, lx1, ly1 = self.label_item.bbox()
             x0, y0, x1, y1 = min(x0, lx0), min(y0, ly0), max(x1, lx1), max(y1, ly1)
+        if self.header_bar is not None and isinstance(self.header_bar.get("text_item"), _TextItem):
+            hx0, hy0, hx1, hy1 = self.header_bar["text_item"].bbox()
+            x0, y0, x1, y1 = min(x0, hx0), min(y0, hy0), max(x1, hx1), max(y1, hy1)
         return (x0, y0, x1, y1)
 
     def translate(self, dx: float, dy: float) -> None:
@@ -553,8 +860,19 @@ class _BoxItem(_CanvasItem):
         self.y1 += dy
         if self.label_item is not None:
             self.label_item.translate(dx, dy)
+        if self.header_bar is not None:
+            self.header_bar["y1"] = float(self.header_bar["y1"]) + dy
+            if isinstance(self.header_bar.get("text_item"), _TextItem):
+                self.header_bar["text_item"].translate(dx, dy)
 
     def to_dict(self) -> Dict[str, Any]:
+        hb_ser = None
+        if self.header_bar is not None:
+            hb_ser = {
+                "y1": float(self.header_bar["y1"]),
+                "bg": self.header_bar["bg"],
+                "text": self.header_bar["text_item"].to_dict() if isinstance(self.header_bar.get("text_item"), _TextItem) else None,
+            }
         return {
             "id": self.item_id,
             "type": "box",
@@ -566,34 +884,52 @@ class _BoxItem(_CanvasItem):
             "x1": float(self.x1),
             "y1": float(self.y1),
             "fill": self.fill,
+            "fill_opacity": float(self.fill_opacity),
+            "fill_gradient": list(self.fill_gradient) if self.fill_gradient else None,
+            "gradient_orient": self.gradient_orient,
             "border": self.border,
             "line_width": float(self.line_width),
             "dashed": bool(self.dashed),
             "rounded": bool(self.rounded),
             "corner_radius": float(self.corner_radius),
             "shadow": bool(self.shadow),
+            "shape": self.shape,
             "layer": self.layer,
             "label": self.label_item.to_dict() if self.label_item is not None else None,
+            "header_bar": hb_ser,
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], *, item_id: Optional[str] = None) -> "_BoxItem":
         raw_lbl = data.get("label")
         lbl_it = _TextItem.from_dict(raw_lbl) if isinstance(raw_lbl, dict) else None
+        raw_hb = data.get("header_bar")
+        hb_obj = None
+        if isinstance(raw_hb, dict):
+            hb_obj = {
+                "y1": float(raw_hb["y1"]),
+                "bg": str(raw_hb["bg"]),
+                "text_item": _TextItem.from_dict(raw_hb["text"]) if isinstance(raw_hb.get("text"), dict) else None,
+            }
         return cls(
             float(data["x0"]),
             float(data["y0"]),
             float(data["x1"]),
             float(data["y1"]),
             fill=data.get("fill"),
+            fill_opacity=float(data.get("fill_opacity", 1.0)),
+            fill_gradient=data.get("fill_gradient"),
+            gradient_orient=str(data.get("gradient_orient", "v")),
             border=data.get("border"),
             line_width=float(data.get("line_width", 1.2)),
             dashed=bool(data.get("dashed", False)),
             rounded=bool(data.get("rounded", True)),
             corner_radius=float(data.get("corner_radius", 600.0)),
             shadow=bool(data.get("shadow", False)),
+            shape=str(data.get("shape", "rect")),
             layer=str(data.get("layer", "background")),
             label_item=lbl_it,
+            header_bar=hb_obj,
             name=data.get("name"),
             item_id=item_id or data.get("id"),
             semantic_role=data.get("semantic_role"),
@@ -688,7 +1024,7 @@ class _SphereItem(_CanvasItem):
 
 
 class _TableItem(_CanvasItem):
-    """Native ChemDraw vector reaction/condition screening table (rules, optional header/row shading, rich cells, footnotes)."""
+    """Native ChemDraw vector reaction/condition screening table (rules, shading, rich text, embedded Mol cells, sections, footnotes)."""
 
     def __init__(
         self,
@@ -700,6 +1036,7 @@ class _TableItem(_CanvasItem):
         rects: Sequence[Dict[str, Any]],
         lines: Sequence[Dict[str, Any]],
         texts: Sequence[_TextItem],
+        mols: Optional[Sequence[Mol]] = None,
         spec: Optional[Dict[str, Any]] = None,
         name: Optional[str] = None,
         item_id: Optional[str] = None,
@@ -714,6 +1051,7 @@ class _TableItem(_CanvasItem):
         self.rects: List[Dict[str, Any]] = [dict(r) for r in rects]
         self.lines: List[Dict[str, Any]] = [dict(ln) for ln in lines]
         self.texts: List[_TextItem] = list(texts)
+        self.mols: List[Mol] = list(mols or [])
         self.spec: Dict[str, Any] = copy.deepcopy(spec) if isinstance(spec, dict) else {}
 
     def bbox(self) -> Tuple[float, float, float, float]:
@@ -729,6 +1067,10 @@ class _TableItem(_CanvasItem):
             tb = t.bbox()
             xs.extend([tb[0], tb[2]])
             ys.extend([tb[1], tb[3]])
+        for m in self.mols:
+            mb = m.visual_bbox()
+            xs.extend([mb[0], mb[2]])
+            ys.extend([mb[1], mb[3]])
         return (min(xs), min(ys), max(xs), max(ys))
 
     def translate(self, dx: float, dy: float) -> None:
@@ -748,6 +1090,8 @@ class _TableItem(_CanvasItem):
             ln["y1"] = float(ln["y1"]) + dy
         for t in self.texts:
             t.translate(dx, dy)
+        for m in self.mols:
+            m._translate(dx, dy)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -763,6 +1107,7 @@ class _TableItem(_CanvasItem):
             "rects": [copy.deepcopy(r) for r in self.rects],
             "lines": [copy.deepcopy(ln) for ln in self.lines],
             "texts": [t.to_dict() for t in self.texts],
+            "mols": [m.to_doc() for m in self.mols],
             "spec": copy.deepcopy(self.spec),
         }
 
@@ -776,10 +1121,158 @@ class _TableItem(_CanvasItem):
             rects=data.get("rects") or [],
             lines=data.get("lines") or [],
             texts=[_TextItem.from_dict(t) for t in (data.get("texts") or [])],
+            mols=[Mol.from_doc(md) for md in (data.get("mols") or [])],
             spec=data.get("spec"),
             name=data.get("name"),
             item_id=item_id or data.get("id"),
             semantic_role=data.get("semantic_role") or "screening_table",
+            tags=data.get("tags"),
+        )
+
+
+class _VectorDrawingItem(_CanvasItem):
+    """Unified pure-vector composite canvas item hosting icons, non-covalent arcs, PES profiles, scales, and bio-cartoons."""
+
+    def __init__(
+        self,
+        *,
+        rects: Optional[Sequence[Dict[str, Any]]] = None,
+        ovals: Optional[Sequence[Dict[str, Any]]] = None,
+        polygons: Optional[Sequence[Dict[str, Any]]] = None,
+        curves: Optional[Sequence[Dict[str, Any]]] = None,
+        lines: Optional[Sequence[Dict[str, Any]]] = None,
+        arrows: Optional[Sequence[Dict[str, Any]]] = None,
+        texts: Optional[Sequence[_TextItem]] = None,
+        mols: Optional[Sequence[Mol]] = None,
+        name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = "vector_drawing",
+        tags: Optional[Sequence[str]] = None,
+    ) -> None:
+        super().__init__("vector_drawing", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
+        self.rects: List[Dict[str, Any]] = [copy.deepcopy(r) for r in (rects or ())]
+        self.ovals: List[Dict[str, Any]] = [copy.deepcopy(o) for o in (ovals or ())]
+        self.polygons: List[Dict[str, Any]] = [copy.deepcopy(p) for p in (polygons or ())]
+        self.curves: List[Dict[str, Any]] = [copy.deepcopy(c) for c in (curves or ())]
+        self.lines: List[Dict[str, Any]] = [copy.deepcopy(ln) for ln in (lines or ())]
+        self.arrows: List[Dict[str, Any]] = [copy.deepcopy(a) for a in (arrows or ())]
+        self.texts: List[_TextItem] = list(texts or ())
+        self.mols: List[Mol] = list(mols or ())
+
+    def bbox(self) -> Tuple[float, float, float, float]:
+        xs: List[float] = []
+        ys: List[float] = []
+        for r in self.rects:
+            xs.extend([float(r["x0"]), float(r["x1"])])
+            ys.extend([float(r["y0"]), float(r["y1"])])
+        for o in self.ovals:
+            cx, cy, rx, ry = float(o["cx"]), float(o["cy"]), float(o["rx"]), float(o["ry"])
+            xs.extend([cx - rx, cx + rx])
+            ys.extend([cy - ry, cy + ry])
+        for p in self.polygons:
+            for px_p, py_p in p.get("points") or ():
+                xs.append(float(px_p))
+                ys.append(float(py_p))
+        for c in self.curves:
+            for px_c, py_c in c.get("points") or ():
+                xs.append(float(px_c))
+                ys.append(float(py_c))
+        for ln in self.lines:
+            xs.extend([float(ln["x0"]), float(ln["x1"])])
+            ys.extend([float(ln["y0"]), float(ln["y1"])])
+        for a in self.arrows:
+            xs.extend([float(a["tail"][0]), float(a["head"][0])])
+            ys.extend([float(a["tail"][1]), float(a["head"][1])])
+        for t in self.texts:
+            tb = t.bbox()
+            xs.extend([tb[0], tb[2]])
+            ys.extend([tb[1], tb[3]])
+        for m in self.mols:
+            mb = m.visual_bbox()
+            xs.extend([mb[0], mb[2]])
+            ys.extend([mb[1], mb[3]])
+        if not xs:
+            return (0.0, 0.0, 10.0, 10.0)
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    def translate(self, dx: float, dy: float) -> None:
+        for r in self.rects:
+            r["x0"] = float(r["x0"]) + dx
+            r["x1"] = float(r["x1"]) + dx
+            r["y0"] = float(r["y0"]) + dy
+            r["y1"] = float(r["y1"]) + dy
+        for o in self.ovals:
+            o["cx"] = float(o["cx"]) + dx
+            o["cy"] = float(o["cy"]) + dy
+        for p in self.polygons:
+            p["points"] = [(float(px_p) + dx, float(py_p) + dy) for px_p, py_p in (p.get("points") or ())]
+        for c in self.curves:
+            c["points"] = [(float(px_c) + dx, float(py_c) + dy) for px_c, py_c in (c.get("points") or ())]
+        for ln in self.lines:
+            ln["x0"] = float(ln["x0"]) + dx
+            ln["x1"] = float(ln["x1"]) + dx
+            ln["y0"] = float(ln["y0"]) + dy
+            ln["y1"] = float(ln["y1"]) + dy
+        for a in self.arrows:
+            a["tail"] = (float(a["tail"][0]) + dx, float(a["tail"][1]) + dy)
+            a["head"] = (float(a["head"][0]) + dx, float(a["head"][1]) + dy)
+        for t in self.texts:
+            t.translate(dx, dy)
+        for m in self.mols:
+            m._translate(dx, dy)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.item_id,
+            "type": "vector_drawing",
+            "name": self.name,
+            "semantic_role": self.semantic_role,
+            "tags": list(self.tags),
+            "rects": copy.deepcopy(self.rects),
+            "ovals": copy.deepcopy(self.ovals),
+            "polygons": [
+                {**p, "points": [[float(x), float(y)] for x, y in (p.get("points") or ())]}
+                for p in self.polygons
+            ],
+            "curves": [
+                {**c, "points": [[float(x), float(y)] for x, y in (c.get("points") or ())]}
+                for c in self.curves
+            ],
+            "lines": copy.deepcopy(self.lines),
+            "arrows": [
+                {**a, "tail": [float(a["tail"][0]), float(a["tail"][1])], "head": [float(a["head"][0]), float(a["head"][1])]}
+                for a in self.arrows
+            ],
+            "texts": [t.to_dict() for t in self.texts],
+            "mols": [m.to_doc() for m in self.mols],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], *, item_id: Optional[str] = None) -> "_VectorDrawingItem":
+        polys = [
+            {**p, "points": [(float(pt[0]), float(pt[1])) for pt in (p.get("points") or ())]}
+            for p in (data.get("polygons") or ())
+        ]
+        crvs = [
+            {**c, "points": [(float(pt[0]), float(pt[1])) for pt in (c.get("points") or ())]}
+            for c in (data.get("curves") or ())
+        ]
+        arrs = [
+            {**a, "tail": (float(a["tail"][0]), float(a["tail"][1])), "head": (float(a["head"][0]), float(a["head"][1]))}
+            for a in (data.get("arrows") or ())
+        ]
+        return cls(
+            rects=data.get("rects") or [],
+            ovals=data.get("ovals") or [],
+            polygons=polys,
+            curves=crvs,
+            lines=data.get("lines") or [],
+            arrows=arrs,
+            texts=[_TextItem.from_dict(t) for t in (data.get("texts") or [])],
+            mols=[Mol.from_doc(md) for md in (data.get("mols") or [])],
+            name=data.get("name"),
+            item_id=item_id or data.get("id"),
+            semantic_role=data.get("semantic_role") or "vector_drawing",
             tags=data.get("tags"),
         )
 
@@ -1904,6 +2397,15 @@ class Canvas:
         head_size: int = 850,
         line_gap: Optional[float] = None,
         parallel_sep: float = 13.5,
+        parallel_waves: int = 1,
+        badge: Optional[Union[str, Dict[str, Any], Sequence[Any]]] = None,
+        badge_t: float = 0.5,
+        badge_style: str = "circle",
+        badge_fill: str = "#111827",
+        badge_color: str = "#FFFFFF",
+        badge_border: Optional[str] = None,
+        badge_size: float = 9.5,
+        badge_offset: float = 0.0,
         name: Optional[str] = None,
         semantic_role: Optional[str] = "reaction_arrow",
         tags: Optional[Sequence[str]] = None,
@@ -2066,6 +2568,51 @@ class Canvas:
                     "head_size": head_size,
                 }
             )
+        elif st in ("wavy", "hv", "photon", "light", "wave"):
+            dx_a, dy_a = x2 - x1, y2 - y1
+            L_a = math.hypot(dx_a, dy_a) or 1.0
+            nx_a, ny_a = dy_a / L_a, -dx_a / L_a
+            n_beams = max(1, min(4, int(parallel_waves or 1)))
+            beam_sep = 6.0
+            for bi in range(n_beams):
+                off_b = (bi - 0.5 * (n_beams - 1)) * beam_sep
+                shafts.append(
+                    {
+                        "tail": (x1 + nx_a * off_b, y1 + ny_a * off_b),
+                        "head": (x2 + nx_a * off_b, y2 + ny_a * off_b),
+                        "head_type": "Full",
+                        "tail_type": "",
+                        "arrow_style": "Solid",
+                        "line_type": "Wavy",
+                        "wavy": True,
+                        "color": col_hex,
+                        "line_width": line_width,
+                        "head_size": head_size,
+                    }
+                )
+        elif st in ("triple_step", "steps", "multi_arrow", "multistep_3"):
+            dx_a, dy_a = x2 - x1, y2 - y1
+            L_a = math.hypot(dx_a, dy_a) or 1.0
+            ux_a, uy_a = dx_a / L_a, dy_a / L_a
+            n_seg = 3
+            seg_gap = min(6.0, 0.08 * L_a)
+            seg_len = max(8.0, (L_a - (n_seg - 1) * seg_gap) / float(n_seg))
+            for si_a in range(n_seg):
+                p_start = si_a * (seg_len + seg_gap)
+                p_end = min(L_a, p_start + seg_len)
+                shafts.append(
+                    {
+                        "tail": (x1 + ux_a * p_start, y1 + uy_a * p_start),
+                        "head": (x1 + ux_a * p_end, y1 + uy_a * p_end),
+                        "head_type": "Full",
+                        "tail_type": "",
+                        "arrow_style": "Solid",
+                        "line_type": "",
+                        "color": col_hex,
+                        "line_width": line_width,
+                        "head_size": min(head_size, 750),
+                    }
+                )
         else:
             shafts.append(
                 {
@@ -2085,11 +2632,47 @@ class Canvas:
                 d = 6.5
                 cross_lines.append((mx - d, my - d, mx + d, my + d, col_hex, max(1.5, line_width)))
                 cross_lines.append((mx - d, my + d, mx + d, my - d, col_hex, max(1.5, line_width)))
+            elif st in ("double_slash", "multistep", "omitted", "broken"):
+                mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+                dx_a, dy_a = x2 - x1, y2 - y1
+                L_a = math.hypot(dx_a, dy_a) or 1.0
+                ux_a, uy_a = dx_a / L_a, dy_a / L_a
+                nx_a, ny_a = -uy_a, ux_a
+                # Two parallel slanted slashes (—//—>) centered on the shaft
+                sl_dx = ux_a * 2.8 + nx_a * 6.0
+                sl_dy = uy_a * 2.8 + ny_a * 6.0
+                for sgn in (-1.0, 1.0):
+                    cx_s = mx + sgn * ux_a * 2.6
+                    cy_s = my + sgn * uy_a * 2.6
+                    cross_lines.append((cx_s - sl_dx, cy_s - sl_dy, cx_s + sl_dx, cy_s + sl_dy, col_hex, max(1.4, line_width)))
+
+        badges_out: List[Dict[str, Any]] = []
+        if badge is not None and shafts:
+            sh0_b = shafts[0]
+            bx1, by1 = sh0_b["tail"]
+            bx2, by2 = sh0_b["head"]
+            dx_b, dy_b = bx2 - bx1, by2 - by1
+            L_b = math.hypot(dx_b, dy_b) or 1.0
+            nx_b, ny_b = dy_b / L_b, -dx_b / L_b
+            badges_out = _make_badge_specs(
+                badge,
+                default_t=badge_t,
+                default_style=badge_style,
+                default_fill=badge_fill,
+                default_color=badge_color,
+                default_border=badge_border,
+                default_size=badge_size,
+                default_offset=badge_offset,
+                point_fn=lambda tv: (bx1 + tv * dx_b, by1 + tv * dy_b),
+                normal_fn=lambda _tv: (nx_b, ny_b),
+            )
 
         if st != "parallel_2" and not (paths is not None and len(paths) >= 2):
             mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
             is_diag = abs(y2 - y1) > 12.0 and abs(x2 - x1) > 12.0
             nogo_extra = 4.5 if cross_lines else 0.0
+            if badges_out:
+                nogo_extra = max(nogo_extra, max(float(b["ry"]) for b in badges_out) + 1.5)
             labels.extend(
                 self._build_arrow_label_items(
                     above,
@@ -2128,6 +2711,7 @@ class Canvas:
             shafts,
             labels,
             cross_lines=cross_lines,
+            badges=badges_out,
             name=name,
             item_id=item_id,
             semantic_role=semantic_role,
@@ -2364,6 +2948,14 @@ class Canvas:
         label_color: Optional[str] = None,
         label_size: Optional[float] = None,
         label_bold: bool = False,
+        badge: Optional[Union[str, Dict[str, Any], Sequence[Any]]] = None,
+        badge_t: float = 0.5,
+        badge_style: str = "circle",
+        badge_fill: str = "#111827",
+        badge_color: str = "#FFFFFF",
+        badge_border: Optional[str] = None,
+        badge_size: float = 9.5,
+        badge_offset: float = 0.0,
         name: Optional[str] = None,
         semantic_role: Optional[str] = "cycle_arc",
         tags: Optional[Sequence[str]] = None,
@@ -2460,6 +3052,20 @@ class Canvas:
             tags=tags,
         )
 
+        if badge is not None:
+            item.badges = _make_badge_specs(
+                badge,
+                default_t=badge_t,
+                default_style=badge_style,
+                default_fill=badge_fill,
+                default_color=badge_color,
+                default_border=badge_border,
+                default_size=badge_size,
+                default_offset=badge_offset,
+                point_fn=item.point,
+                normal_fn=item.normal,
+            )
+
         if label is not None and str(label).strip():
             lsz = float(label_size if label_size is not None else self._default_text_size())
             lcol = normalize_hex_color(label_color if label_color is not None else color)
@@ -2469,7 +3075,10 @@ class Canvas:
                 default_bold=bool(label_bold),
                 default_size=lsz,
             )
-            lx, ly = item.offset_point(label_t, dist=label_offset, side=label_side)
+            eff_loff = float(label_offset)
+            if item.badges and abs(float(label_t) - float(badge_t)) < 0.22:
+                eff_loff = max(eff_loff, max(float(b["ry"]) for b in item.badges) + 8.0)
+            lx, ly = item.offset_point(label_t, dist=eff_loff, side=label_side)
             nx, ny = item.normal(label_t)
             sgn_n = -1.0 if str(label_side or "outside").strip().lower() in ("inside", "in", "inner") else 1.0
             nx, ny = sgn_n * nx, sgn_n * ny
@@ -2514,6 +3123,14 @@ class Canvas:
         label_color: Optional[str] = None,
         label_size: Optional[float] = None,
         label_bold: bool = False,
+        badge: Optional[Union[str, Dict[str, Any]]] = None,
+        badge_t: float = 0.5,
+        badge_style: str = "circle",
+        badge_fill: str = "#111827",
+        badge_color: str = "#FFFFFF",
+        badge_border: Optional[str] = None,
+        badge_size: float = 9.5,
+        badge_offset: float = 0.0,
         name: Optional[str] = None,
         semantic_role: Optional[str] = "cycle_branch",
         tags: Optional[Sequence[str]] = None,
@@ -2583,6 +3200,14 @@ class Canvas:
                 label_color=label_color,
                 label_size=label_size,
                 label_bold=label_bold,
+                badge=badge,
+                badge_t=badge_t,
+                badge_style=badge_style,
+                badge_fill=badge_fill,
+                badge_color=badge_color,
+                badge_border=badge_border,
+                badge_size=badge_size,
+                badge_offset=badge_offset,
                 name=name,
                 semantic_role=semantic_role,
                 tags=tags,
@@ -2615,12 +3240,1330 @@ class Canvas:
             label_color=label_color,
             label_size=label_size,
             label_bold=label_bold,
+            badge=badge,
+            badge_t=badge_t,
+            badge_style=badge_style,
+            badge_fill=badge_fill,
+            badge_color=badge_color,
+            badge_border=badge_border,
+            badge_size=badge_size,
+            badge_offset=badge_offset,
             name=name,
             semantic_role=semantic_role,
             tags=tags,
         )
 
     branch_from = branch_at
+
+    # ------------------------------------------------------------------
+    # 5b. High-Level Catalytic Cycles (Single, Dual Figure-8, Tangent, Relay)
+    # ------------------------------------------------------------------
+
+    def _place_cycle_node(
+        self,
+        spec: Any,
+        xy: Tuple[float, float],
+        *,
+        default_color: str = "black",
+        font: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> HandleLike:
+        """Resolve or create a catalytic cycle node centered cleanly at `xy`."""
+        px, py = float(xy[0]), float(xy[1])
+        if _is_handle(spec):
+            return spec
+        if isinstance(spec, Mol):
+            return self.place(spec, align_cx=px, align_y=py, semantic_role="cycle_node", tags=tags)
+        if isinstance(spec, str):
+            s_val = spec.strip()
+            if s_val in self._named:
+                return self._named[s_val]
+            if s_val in self._by_id:
+                return self._by_id[s_val]
+            sz = self._default_text_size()
+            return self.text(
+                s_val,
+                at=(px, py + 0.34 * sz),
+                just="Center",
+                size=sz,
+                bold=True,
+                color=default_color,
+                font=font,
+                semantic_role="cycle_node",
+                tags=tags,
+            )
+        if isinstance(spec, dict):
+            if spec.get("handle") is not None:
+                return self.resolve(spec["handle"])
+            n_name = spec.get("name") or spec.get("as")
+            n_col = str(spec.get("color", default_color))
+            n_font = spec.get("font") or font
+            n_sz = float(spec["size"]) if spec.get("size") is not None else self._default_text_size()
+            n_bold = bool(spec.get("bold", True))
+            if spec.get("mol") is not None and isinstance(spec["mol"], Mol):
+                hm = self.place(
+                    spec["mol"],
+                    name=str(n_name) if (n_name and not spec.get("caption") and not spec.get("box")) else None,
+                    align_cx=px,
+                    align_y=py,
+                    semantic_role="cycle_node",
+                    tags=tags,
+                )
+                parts: List[HandleLike] = [hm]
+                if spec.get("caption"):
+                    hc = self.text(
+                        str(spec["caption"]),
+                        below=hm,
+                        gap=float(spec.get("caption_gap", 5.0)),
+                        size=float(spec.get("caption_size", max(9.5, n_sz - 1.0))),
+                        bold=bool(spec.get("caption_bold", True)),
+                        color=str(spec.get("caption_color", n_col)),
+                        font=n_font,
+                    )
+                    parts.append(hc)
+                if spec.get("box"):
+                    hb = self.box(
+                        parts,
+                        padding=float(spec.get("padding", 8.0)),
+                        fill=spec.get("fill", "#FFFFFF"),
+                        border=spec.get("border", "#94A3B8"),
+                        rounded=bool(spec.get("rounded", True)),
+                        layer="background",
+                    )
+                    parts = [hb, *parts]
+                return parts[0] if len(parts) == 1 else self.group(parts, name=str(n_name) if n_name else None)
+            lbl = str(spec.get("text") or spec.get("label") or "").strip()
+            if spec.get("sphere"):
+                return self.sphere(
+                    at=(px, py),
+                    label=lbl or None,
+                    radius=float(spec["radius"]) if spec.get("radius") is not None else None,
+                    color=str(spec.get("fill") or spec.get("sphere_color") or "#E6D5F7"),
+                    border=spec.get("border"),
+                    label_color=str(spec.get("label_color", n_col)),
+                    label_size=n_sz,
+                    label_bold=n_bold,
+                    name=str(n_name) if n_name else None,
+                    semantic_role="cycle_node",
+                    tags=tags,
+                )
+            if spec.get("box") or spec.get("fill") is not None or spec.get("border") is not None:
+                return self.box(
+                    at=(px, py),
+                    width=float(spec["width"]) if spec.get("width") is not None else None,
+                    height=float(spec["height"]) if spec.get("height") is not None else None,
+                    pad_x=float(spec.get("pad_x", 10.0)),
+                    pad_y=float(spec.get("pad_y", 6.0)),
+                    fill=spec.get("fill", "#FFFFFF"),
+                    border=spec.get("border", "#334155"),
+                    line_width=float(spec.get("line_width", 1.25)),
+                    rounded=bool(spec.get("rounded", True)),
+                    layer="foreground",
+                    label=lbl or None,
+                    label_pos="center",
+                    label_color=str(spec.get("label_color", n_col)),
+                    label_size=n_sz,
+                    label_bold=n_bold,
+                    font=n_font,
+                    name=str(n_name) if n_name else None,
+                    semantic_role="cycle_node",
+                    tags=tags,
+                )
+            return self.text(
+                lbl,
+                at=(px, py + 0.34 * n_sz),
+                just="Center",
+                size=n_sz,
+                bold=n_bold,
+                color=n_col,
+                font=n_font,
+                name=str(n_name) if n_name else None,
+                semantic_role="cycle_node",
+                tags=tags,
+            )
+        raise ValueError(f"Unsupported catalytic cycle node spec: {spec!r}")
+
+    def cycle(
+        self,
+        nodes: Sequence[Any],
+        *,
+        center: Tuple[float, float] = (0.0, 0.0),
+        radius: float = 108.0,
+        rx: Optional[float] = None,
+        ry: Optional[float] = None,
+        start_angle: float = -90.0,
+        cw: bool = True,
+        steps: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
+        title: Optional[str] = None,
+        title_color: str = "black",
+        title_size: Optional[float] = None,
+        title_bold: bool = True,
+        bg_fill: Optional[str] = None,
+        bg_opacity: float = 0.14,
+        bg_border: Optional[str] = None,
+        bg_dashed: bool = False,
+        bg_scale: float = 0.90,
+        color: str = "black",
+        line_width: float = 1.55,
+        head_size: int = 850,
+        pad: float = 10.0,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "catalytic_cycle",
+        tags: Optional[Sequence[str]] = None,
+    ) -> GroupHandle:
+        """Build a publication-grade circular/elliptical catalytic cycle with exact arc alignment, badges, and branches."""
+        if len(nodes) < 2:
+            raise ValueError("Canvas.cycle requires at least 2 nodes.")
+        cx, cy = float(center[0]), float(center[1])
+        r_x = float(rx if rx is not None else radius)
+        r_y = float(ry if ry is not None else radius)
+        n_nodes = len(nodes)
+        step_deg = (360.0 / float(n_nodes)) * (1.0 if cw else -1.0)
+
+        members: List[HandleLike] = []
+        if bg_fill or bg_border:
+            bg_h = self.box(
+                at=(cx, cy),
+                width=2.0 * r_x * float(bg_scale),
+                height=2.0 * r_y * float(bg_scale),
+                shape="oval",
+                fill=bg_fill,
+                fill_opacity=bg_opacity,
+                border=bg_border,
+                line_width=1.0 if bg_border else 0.0,
+                dashed=bg_dashed,
+                layer="background",
+                semantic_role="cycle_backdrop",
+                tags=tags,
+            )
+            members.append(bg_h)
+
+        node_handles: List[HandleLike] = []
+        node_angles: List[float] = []
+        for i, n_spec in enumerate(nodes):
+            if isinstance(n_spec, dict) and n_spec.get("angle") is not None:
+                ang_d = float(n_spec["angle"])
+            else:
+                ang_d = float(start_angle) + i * step_deg
+            rad = math.radians(ang_d)
+            px, py = cx + r_x * math.cos(rad), cy + r_y * math.sin(rad)
+            is_existing = _is_handle(n_spec) or (isinstance(n_spec, str) and (n_spec.strip() in self._named or n_spec.strip() in self._by_id)) or (isinstance(n_spec, dict) and n_spec.get("handle") is not None)
+            nh = self._place_cycle_node(n_spec, (px, py), default_color=color, font=font, tags=tags)
+            if is_existing:
+                ang_d = math.degrees(math.atan2((nh.cy - cy) / max(1.0, r_y), (nh.cx - cx) / max(1.0, r_x)))
+            node_handles.append(nh)
+            node_angles.append(ang_d)
+            if not is_existing:
+                members.append(nh)
+
+        arc_handles: List[ItemHandle] = []
+        branch_handles: List[HandleLike] = []
+        steps_list = list(steps or [])
+        for i in range(n_nodes):
+            h_src = node_handles[i]
+            h_dst = node_handles[(i + 1) % n_nodes]
+            st_cfg = dict(steps_list[i]) if (i < len(steps_list) and isinstance(steps_list[i], dict)) else {}
+
+            a1 = node_angles[i]
+            a2 = node_angles[(i + 1) % n_nodes]
+            if cw:
+                sweep_d = (a2 - a1) % 360.0
+                if sweep_d < 1.0:
+                    sweep_d = 360.0 / float(n_nodes)
+                mid_a = math.radians(a1 + 0.5 * sweep_d)
+            else:
+                sweep_d = (a1 - a2) % 360.0
+                if sweep_d < 1.0:
+                    sweep_d = 360.0 / float(n_nodes)
+                mid_a = math.radians(a1 - 0.5 * sweep_d)
+            p_mid = (cx + r_x * math.cos(mid_a), cy + r_y * math.sin(mid_a))
+
+            # Trim source/destination endpoints along the outward chord toward orbital midpoint p_mid
+            ep_pad = float(st_cfg.get("pad", pad))
+            p1 = self._resolve_arc_endpoint(h_src, p_mid, ep_pad)
+            p2 = self._resolve_arc_endpoint(h_dst, p_mid, ep_pad)
+            chord_dx, chord_dy = p2[0] - p1[0], p2[1] - p1[1]
+            chord_L = math.hypot(chord_dx, chord_dy)
+            if chord_L < 4.0:
+                continue
+            mx_c, my_c = 0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])
+            # Outward unit normal for screen y-down arc sweeping cw vs ccw
+            if cw:
+                onx, ony = chord_dy / chord_L, -chord_dx / chord_L
+            else:
+                onx, ony = -chord_dy / chord_L, chord_dx / chord_L
+            proj_sag = (p_mid[0] - mx_c) * onx + (p_mid[1] - my_c) * ony
+            eff_sag = float(st_cfg["sagitta"]) if st_cfg.get("sagitta") is not None else max(6.0, proj_sag)
+            eff_bulge = float(st_cfg["bulge"]) if st_cfg.get("bulge") is not None else None
+            if eff_bulge is not None:
+                eff_sag = None  # let explicit bulge win
+
+            arc_h = self.arc_arrow(
+                p1,
+                p2,
+                sagitta=eff_sag,
+                bulge=eff_bulge,
+                cw=bool(st_cfg.get("cw", cw)),
+                style=str(st_cfg.get("style", "full")),
+                arrowhead=st_cfg.get("arrowhead"),
+                tail_head=str(st_cfg.get("tail_head", "")),
+                dashed=bool(st_cfg.get("dashed", False)),
+                color=str(st_cfg.get("color", color)),
+                line_width=float(st_cfg.get("line_width", line_width)),
+                head_size=int(st_cfg.get("head_size", head_size)),
+                pad=0.0,
+                label=st_cfg.get("label"),
+                label_t=float(st_cfg.get("label_t", 0.5)),
+                label_offset=float(st_cfg.get("label_offset", 14.0)),
+                label_side=str(st_cfg.get("label_side", "outside")),
+                label_color=st_cfg.get("label_color"),
+                label_size=float(st_cfg["label_size"]) if st_cfg.get("label_size") is not None else None,
+                label_bold=bool(st_cfg.get("label_bold", False)),
+                badge=st_cfg.get("badge"),
+                badge_t=float(st_cfg.get("badge_t", 0.5)),
+                badge_style=str(st_cfg.get("badge_style", "circle")),
+                badge_fill=str(st_cfg.get("badge_fill", "#111827")),
+                badge_color=str(st_cfg.get("badge_color", "#FFFFFF")),
+                badge_border=st_cfg.get("badge_border"),
+                badge_size=float(st_cfg.get("badge_size", 9.5)),
+                badge_offset=float(st_cfg.get("badge_offset", 0.0)),
+                name=st_cfg.get("name"),
+                semantic_role="cycle_arc",
+                tags=tags,
+            )
+            arc_handles.append(arc_h)
+            members.append(arc_h)
+
+            # Optional entering / exiting branches attached seamlessly to this arc
+            br_specs: List[Tuple[str, Dict[str, Any]]] = []
+            if isinstance(st_cfg.get("in_branch"), dict):
+                br_specs.append(("enter", st_cfg["in_branch"]))
+            elif isinstance(st_cfg.get("in_branch"), str):
+                br_specs.append(("enter", {"label": st_cfg["in_branch"]}))
+            if isinstance(st_cfg.get("out_branch"), dict):
+                br_specs.append(("exit", st_cfg["out_branch"]))
+            elif isinstance(st_cfg.get("out_branch"), str):
+                br_specs.append(("exit", {"label": st_cfg["out_branch"]}))
+            for extra_br in st_cfg.get("branches") or ():
+                if isinstance(extra_br, dict):
+                    br_specs.append((str(extra_br.get("direction", "exit")), extra_br))
+
+            for br_dir, br_cfg in br_specs:
+                t_b = float(br_cfg.get("t", 0.38 if br_dir == "enter" else 0.62))
+                dist_b = float(br_cfg.get("dist", 42.0))
+                tx_b, ty_b = arc_h.tangent(t_b)
+                tang_shift = float(br_cfg.get("tang_shift", -18.0 if br_dir == "enter" else 18.0))
+                bx_p, by_p = arc_h.offset_point(t_b, dist=dist_b, side=str(br_cfg.get("side", "outside")))
+                bx_p += tx_b * tang_shift
+                by_p += ty_b * tang_shift
+                if br_cfg.get("target") is not None:
+                    sp_h = self.resolve(br_cfg["target"])
+                elif br_cfg.get("mol") is not None:
+                    sp_h = self._place_cycle_node(br_cfg, (bx_p, by_p), default_color=str(br_cfg.get("color", color)), font=font, tags=tags)
+                    members.append(sp_h)
+                else:
+                    br_lbl = str(br_cfg.get("text") or br_cfg.get("label") or "").strip()
+                    sp_h = self._place_cycle_node(
+                        {"text": br_lbl, "color": br_cfg.get("text_color") or br_cfg.get("color") or color, "size": br_cfg.get("size"), "bold": br_cfg.get("bold", False), "box": br_cfg.get("box", False), "sphere": br_cfg.get("sphere", False), "fill": br_cfg.get("fill")},
+                        (bx_p, by_p),
+                        default_color=color,
+                        font=font,
+                        tags=tags,
+                    )
+                    members.append(sp_h)
+                br_arc = self.branch_at(
+                    arc_h,
+                    t_b,
+                    to=sp_h if br_dir in ("exit", "out") else None,
+                    from_pt=sp_h if br_dir in ("enter", "in") else None,
+                    direction="exit" if br_dir in ("exit", "out") else "enter",
+                    bulge=float(br_cfg["bulge"]) if br_cfg.get("bulge") is not None else 0.22,
+                    color=br_cfg.get("arrow_color") or br_cfg.get("color"),
+                    dashed=bool(br_cfg.get("dashed", False)),
+                    pad=float(br_cfg.get("pad", 8.0)),
+                    label=br_cfg.get("arc_label"),
+                    tags=tags,
+                )
+                branch_handles.append(br_arc)
+                members.append(br_arc)
+
+        if title and str(title).strip():
+            tsz = float(title_size if title_size is not None else max(11.0, self._default_text_size()))
+            h_t = self.text(
+                str(title).strip(),
+                at=(cx, cy + 0.34 * tsz),
+                just="Center",
+                size=tsz,
+                bold=title_bold,
+                color=title_color,
+                font=font,
+                semantic_role="cycle_title",
+                tags=tags,
+            )
+            members.append(h_t)
+
+        gh = self.group(members, name=name)
+        gh.nodes = node_handles  # type: ignore[attr-defined]
+        gh.arcs = arc_handles  # type: ignore[attr-defined]
+        gh.branches = branch_handles  # type: ignore[attr-defined]
+        gh.center = (cx, cy)  # type: ignore[attr-defined]
+        return gh
+
+    def dual_cycle(
+        self,
+        left: Dict[str, Any],
+        right: Dict[str, Any],
+        *,
+        shared: Optional[Any] = None,
+        mode: str = "auto",
+        center: Tuple[float, float] = (0.0, 0.0),
+        gap: float = 52.0,
+        bridge: Optional[Union[Dict[str, Any], Sequence[Dict[str, Any]]]] = None,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> GroupHandle:
+        """Build interlocking figure-8 (shared-node) or tangent SET/HAT-bridged dual catalytic cycles."""
+        cx, cy = float(center[0]), float(center[1])
+        m_k = str(mode or "auto").strip().lower()
+        if m_k == "auto":
+            m_k = "shared" if shared is not None else "tangent"
+
+        r_l = float(left.get("rx", left.get("radius", 96.0)))
+        r_r = float(right.get("rx", right.get("radius", 96.0)))
+        members: List[HandleLike] = []
+        shared_h: Optional[HandleLike] = None
+        bridge_handles: List[ItemHandle] = []
+
+        if m_k == "shared":
+            if shared is None:
+                raise ValueError("Canvas.dual_cycle(mode='shared') requires `shared` node.")
+            shared_h = self._place_cycle_node(shared, (cx, cy), font=font, tags=tags)
+            members.append(shared_h)
+            c_l = (cx - r_l, cy)
+            c_r = (cx + r_r, cy)
+            l_cfg = dict(left)
+            r_cfg = dict(right)
+            l_nodes = [shared_h, *list(l_cfg.pop("nodes", []))]
+            r_nodes = [shared_h, *list(r_cfg.pop("nodes", []))]
+            l_cfg.setdefault("center", c_l)
+            l_cfg.setdefault("start_angle", 0.0)
+            l_cfg.setdefault("cw", True)
+            r_cfg.setdefault("center", c_r)
+            r_cfg.setdefault("start_angle", 180.0)
+            r_cfg.setdefault("cw", False)
+            if font and "font" not in l_cfg:
+                l_cfg["font"] = font
+            if font and "font" not in r_cfg:
+                r_cfg["font"] = font
+            gh_l = self.cycle(l_nodes, tags=tags, **l_cfg)
+            gh_r = self.cycle(r_nodes, tags=tags, **r_cfg)
+            members.extend([gh_l, gh_r])
+        else:
+            c_l = (cx - r_l - 0.5 * float(gap), cy)
+            c_r = (cx + r_r + 0.5 * float(gap), cy)
+            l_cfg = dict(left)
+            r_cfg = dict(right)
+            l_nodes = list(l_cfg.pop("nodes", []))
+            r_nodes = list(r_cfg.pop("nodes", []))
+            l_cfg.setdefault("center", c_l)
+            l_cfg.setdefault("start_angle", -90.0)
+            l_cfg.setdefault("cw", True)
+            r_cfg.setdefault("center", c_r)
+            r_cfg.setdefault("start_angle", -90.0)
+            r_cfg.setdefault("cw", True)
+            if font and "font" not in l_cfg:
+                l_cfg["font"] = font
+            if font and "font" not in r_cfg:
+                r_cfg["font"] = font
+            gh_l = self.cycle(l_nodes, tags=tags, **l_cfg)
+            gh_r = self.cycle(r_nodes, tags=tags, **r_cfg)
+
+            # Enforce true visual clearance >= gap between left and right cycle bounding boxes
+            cur_gap = gh_r.left - gh_l.right
+            req_gap = max(float(gap), 72.0 if bridge else float(gap))
+            if cur_gap < req_gap:
+                shift_x = req_gap - cur_gap
+                self.move(gh_r, dx=shift_x, dy=0.0)
+                if hasattr(gh_r, "center"):
+                    gh_r.center = (gh_r.center[0] + shift_x, gh_r.center[1])  # type: ignore[attr-defined]
+            members.extend([gh_l, gh_r])
+
+            br_list: List[Dict[str, Any]] = []
+            if isinstance(bridge, dict):
+                br_list = [bridge]
+            elif isinstance(bridge, (list, tuple)):
+                br_list = [dict(b) for b in bridge if isinstance(b, dict)]
+            elif bridge is None:
+                br_list = []
+
+            x_l_edge = gh_l.right
+            x_r_edge = gh_r.left
+            mid_cy = 0.5 * (gh_l.cy + gh_r.cy)
+            for bi, bcfg in enumerate(br_list):
+                dy_b = float(bcfg.get("dy", (bi - 0.5 * (len(br_list) - 1)) * 28.0 if len(br_list) > 1 else 0.0))
+                x_left = x_l_edge + float(bcfg.get("pad_left", 10.0))
+                x_right = x_r_edge - float(bcfg.get("pad_right", 10.0))
+                if x_right <= x_left + 16.0:
+                    xm = 0.5 * (x_l_edge + x_r_edge)
+                    x_left, x_right = xm - 22.0, xm + 22.0
+                b_dir = str(bcfg.get("direction", "right")).strip().lower()
+                p_s = (x_left, mid_cy + dy_b) if b_dir != "left" else (x_right, mid_cy + dy_b)
+                p_d = (x_right, mid_cy + dy_b) if b_dir != "left" else (x_left, mid_cy + dy_b)
+                raw_badge = bcfg.get("badge")
+                raw_above = bcfg.get("above") if bcfg.get("above") is not None else bcfg.get("label")
+                if raw_badge and raw_above and str(raw_badge).strip() == str(raw_above).strip():
+                    raw_above = None
+                bh = self.arrow(
+                    p_s,
+                    p_d,
+                    above=raw_above,
+                    below=bcfg.get("below"),
+                    style=str(bcfg.get("style", "eq" if b_dir == "both" else "solid")),
+                    color=str(bcfg.get("color", "#000000")),
+                    line_width=float(bcfg.get("line_width", 1.45)),
+                    badge=raw_badge,
+                    badge_style=str(bcfg.get("badge_style", "pill")),
+                    badge_fill=str(bcfg.get("badge_fill", "#111827")),
+                    badge_color=str(bcfg.get("badge_color", "#FFFFFF")),
+                    tags=tags,
+                )
+                bridge_handles.append(bh)
+                members.append(bh)
+
+        gh = self.group(members, name=name)
+        gh.left_cycle = gh_l  # type: ignore[attr-defined]
+        gh.right_cycle = gh_r  # type: ignore[attr-defined]
+        gh.shared_node = shared_h  # type: ignore[attr-defined]
+        gh.bridges = bridge_handles  # type: ignore[attr-defined]
+        return gh
+
+    # ------------------------------------------------------------------
+    # 5c. Non-Covalent / NMR Arcs, Multi-Branch & Radial Topologies, Icons, PES & Scale Axis, Bio-Cartoons
+    # ------------------------------------------------------------------
+
+    def _spec_to_vector_drawing(
+        self,
+        spec: Dict[str, Any],
+        *,
+        at: Optional[Any] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        align_cx: Optional[Union[HandleLike, float, int]] = None,
+        align_y: Optional[Union[HandleLike, float, int]] = None,
+        align_left: Optional[Union[HandleLike, float, int]] = None,
+        align_x: str = "center",
+        gap: float = 16.0,
+        center_at: bool = False,
+        name: Optional[str] = None,
+        semantic_role: str = "vector_drawing",
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Instantiate and position a `_VectorDrawingItem` from a pure-vector builder spec dict."""
+        text_items: List[_TextItem] = []
+        for ts in spec.get("texts") or ():
+            if isinstance(ts, _TextItem):
+                text_items.append(ts)
+            elif isinstance(ts, dict):
+                t_sz = float(ts.get("size", 9.5))
+                t_col = normalize_hex_color(str(ts.get("color", "#000000")))
+                t_bold = bool(ts.get("bold", False))
+                t_it = bool(ts.get("italic", False))
+                t_ff = normalize_font_name(ts.get("font_family"))
+                t_raw = str(ts.get("content", ""))
+                spans = parse_workbench_text(
+                    t_raw,
+                    default_color=t_col,
+                    default_bold=t_bold,
+                    default_italic=t_it,
+                    default_size=t_sz,
+                    default_font=t_ff,
+                    auto_chem=bool(ts.get("auto_chem", True)),
+                )
+                text_items.append(
+                    _TextItem(
+                        spans,
+                        float(ts["x"]),
+                        float(ts["y"]),
+                        just=str(ts.get("just", "Center")),
+                        size=t_sz,
+                        raw_content=t_raw,
+                        default_color=t_col,
+                        default_bold=t_bold,
+                        default_italic=t_it,
+                        font_family=t_ff,
+                    )
+                )
+        item_id = self._alloc_item_id(semantic_role, name)
+        item = _VectorDrawingItem(
+            rects=spec.get("rects") or [],
+            ovals=spec.get("ovals") or [],
+            polygons=spec.get("polygons") or [],
+            curves=spec.get("curves") or [],
+            lines=spec.get("lines") or [],
+            arrows=spec.get("arrows") or [],
+            texts=text_items,
+            mols=spec.get("mols") or [],
+            name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+        )
+
+        x0, y0, x1, y1 = item.bbox()
+        cur_cx, cur_cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        dx_m, dy_m = 0.0, 0.0
+        if at is not None:
+            ax, ay = self._resolve_anchor_xy(at)
+            if center_at:
+                dx_m, dy_m = ax - cur_cx, ay - cur_cy
+            else:
+                dx_m, dy_m = ax - x0, ay - y0
+        elif right_of is not None:
+            ref = self.resolve(right_of)
+            dx_m = (ref.right + float(gap)) - x0
+            dy_m = ref.cy - cur_cy
+        elif left_of is not None:
+            ref = self.resolve(left_of)
+            dx_m = (ref.left - float(gap)) - x1
+            dy_m = ref.cy - cur_cy
+        elif below is not None:
+            ref = self.resolve(below)
+            dy_m = (ref.bottom + float(gap)) - y0
+            ax_l = str(align_x or "center").strip().lower()
+            if ax_l == "left":
+                dx_m = ref.left - x0
+            elif ax_l == "right":
+                dx_m = ref.right - x1
+            else:
+                dx_m = ref.cx - cur_cx
+        elif above is not None:
+            ref = self.resolve(above)
+            dy_m = (ref.top - float(gap)) - y1
+            ax_l = str(align_x or "center").strip().lower()
+            if ax_l == "left":
+                dx_m = ref.left - x0
+            elif ax_l == "right":
+                dx_m = ref.right - x1
+            else:
+                dx_m = ref.cx - cur_cx
+
+        if align_left is not None:
+            tx = float(align_left) if isinstance(align_left, (int, float)) else self.resolve(align_left).left
+            dx_m = tx - x0
+        if align_cx is not None:
+            tx = float(align_cx) if isinstance(align_cx, (int, float)) else self.resolve(align_cx).cx
+            dx_m = tx - cur_cx
+        if align_y is not None:
+            ty = float(align_y) if isinstance(align_y, (int, float)) else self.resolve(align_y).cy
+            dy_m = ty - cur_cy
+
+        if abs(dx_m) > 1e-6 or abs(dy_m) > 1e-6:
+            item.translate(dx_m, dy_m)
+
+        self._items.append(item)
+        h = ItemHandle(item, self)
+        self._register_handle(h, name)
+        return h
+
+    def noncovalent(
+        self,
+        src: Any,
+        dst: Any,
+        *,
+        kind: str = "hbond",
+        color: Optional[str] = None,
+        line_width: Optional[float] = None,
+        bend: Optional[float] = None,
+        bow: Optional[float] = None,
+        dashed: Optional[bool] = None,
+        double_headed: Optional[bool] = None,
+        head_size: int = 620,
+        trim: float = 4.0,
+        label: Optional[str] = None,
+        label_offset: float = 9.0,
+        label_size: float = 9.0,
+        label_color: Optional[str] = None,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "noncovalent",
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Draw H-bond/halogen/TS dashed interaction, red steric-clash zigzag, or ChemDraw-safe cubic-Bezier NOESY/HMBC arc."""
+        from .diagrams import build_noncovalent_spec
+
+        p1 = self._resolve_anchor_xy(src)
+        p2 = self._resolve_anchor_xy(dst)
+        eff_bend = bend if bend is not None else bow
+        spec = build_noncovalent_spec(
+            p1,
+            p2,
+            kind=kind,
+            color=color,
+            line_width=line_width,
+            bend=eff_bend,
+            dashed=dashed,
+            double_headed=double_headed,
+            head_size=head_size,
+            trim=trim,
+            label=label,
+            label_offset=label_offset,
+            label_size=label_size,
+            label_color=label_color,
+            font_family=font,
+        )
+        return self._spec_to_vector_drawing(
+            spec,
+            name=name,
+            semantic_role=semantic_role or "noncovalent",
+            tags=tags,
+        )
+
+    def noe_arc(
+        self,
+        src: Any,
+        dst: Any,
+        *,
+        bow: Optional[float] = None,
+        bend: Optional[float] = None,
+        color: str = "#2563EB",
+        dashed: bool = True,
+        double_headed: bool = True,
+        line_width: float = 1.25,
+        head_size: int = 620,
+        trim: float = 3.5,
+        label: Optional[str] = None,
+        label_offset: float = 9.0,
+        label_size: float = 9.0,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """ChemDraw 19/22-safe double-headed curved NOESY/ROESY arc (cubic <curve> + straight tangent arrowheads)."""
+        return self.noncovalent(
+            src,
+            dst,
+            kind="noe",
+            color=color,
+            line_width=line_width,
+            bend=bend if bend is not None else bow,
+            dashed=dashed,
+            double_headed=double_headed,
+            head_size=head_size,
+            trim=trim,
+            label=label,
+            label_offset=label_offset,
+            label_size=label_size,
+            name=name,
+            semantic_role="noe_arc",
+            tags=tags,
+        )
+
+    double_curved_arrow = noe_arc
+
+    def fork(
+        self,
+        src: Union[HandleLike, str],
+        targets: Sequence[Union[HandleLike, str]],
+        *,
+        labels: Optional[Sequence[Optional[Union[str, Dict[str, Any]]]]] = None,
+        style: str = "elbow",
+        color: str = "black",
+        line_width: float = 1.4,
+        gap: float = 16.0,
+        stub_ratio: float = 0.35,
+        label_size: Optional[float] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> GroupHandle:
+        """Draw a 1-to-N divergent reaction fork (elbow orthogonal bus or straight Y-rays)."""
+        h_src = self.resolve(src)
+        h_tgts = [self.resolve(t) for t in targets]
+        if not h_tgts:
+            raise ValueError("Canvas.fork requires at least one target handle.")
+        st_k = str(style or "elbow").strip().lower()
+        lbl_list = list(labels or [])
+        members: List[HandleLike] = []
+
+        def _parse_lbl(idx_l: int) -> Dict[str, Any]:
+            if idx_l >= len(lbl_list) or lbl_list[idx_l] is None:
+                return {}
+            val = lbl_list[idx_l]
+            return dict(val) if isinstance(val, dict) else {"above": str(val)}
+
+        if st_k in ("straight", "y", "rays"):
+            for i, ht in enumerate(h_tgts):
+                lc = _parse_lbl(i)
+                members.append(
+                    self.arrow(
+                        h_src,
+                        ht,
+                        above=lc.get("above"),
+                        below=lc.get("below"),
+                        style=str(lc.get("style", "solid")),
+                        color=str(lc.get("color", color)),
+                        line_width=float(lc.get("line_width", line_width)),
+                        gap=gap,
+                        label_size=label_size,
+                        badge=lc.get("badge"),
+                        tags=tags,
+                    )
+                )
+            return self.group(members, name=name)
+
+        # Orthogonal elbow bus: detect horizontal (targets right/left) vs vertical (targets below)
+        avg_cx = sum(t.cx for t in h_tgts) / float(len(h_tgts))
+        avg_cy = sum(t.cy for t in h_tgts) / float(len(h_tgts))
+        if abs(avg_cx - h_src.cx) >= abs(avg_cy - h_src.cy):
+            going_right = avg_cx >= h_src.cx
+            x_start = (h_src.right + float(gap)) if going_right else (h_src.left - float(gap))
+            x_edge = (min(t.left for t in h_tgts) - float(gap)) if going_right else (max(t.right for t in h_tgts) + float(gap))
+            x_bus = x_start + float(stub_ratio) * (x_edge - x_start)
+            ys = [t.ring_cy for t in h_tgts]
+            y_src = h_src.ring_cy
+            y_min, y_max = min(min(ys), y_src), max(max(ys), y_src)
+            members.append(self.divider(x0=x_start, x1=x_bus, y=y_src, orient="h", color=color, line_width=line_width, tags=tags))
+            members.append(self.divider(x=x_bus, y0=y_min, y1=y_max, orient="v", color=color, line_width=line_width, tags=tags))
+            for i, ht in enumerate(h_tgts):
+                lc = _parse_lbl(i)
+                x_tip = (ht.left - float(gap)) if going_right else (ht.right + float(gap))
+                members.append(
+                    self.arrow(
+                        (x_bus, ht.ring_cy),
+                        (x_tip, ht.ring_cy),
+                        above=lc.get("above"),
+                        below=lc.get("below"),
+                        style=str(lc.get("style", "solid")),
+                        color=str(lc.get("color", color)),
+                        line_width=float(lc.get("line_width", line_width)),
+                        label_size=label_size,
+                        badge=lc.get("badge"),
+                        tags=tags,
+                    )
+                )
+        else:
+            going_down = avg_cy >= h_src.cy
+            y_start = (h_src.bottom + float(gap)) if going_down else (h_src.top - float(gap))
+            y_edge = (min(t.top for t in h_tgts) - float(gap)) if going_down else (max(t.bottom for t in h_tgts) + float(gap))
+            y_bus = y_start + float(stub_ratio) * (y_edge - y_start)
+            xs = [t.cx for t in h_tgts]
+            x_src = h_src.cx
+            x_min, x_max = min(min(xs), x_src), max(max(xs), x_src)
+            members.append(self.divider(x=x_src, y0=y_start, y1=y_bus, orient="v", color=color, line_width=line_width, tags=tags))
+            members.append(self.divider(x0=x_min, x1=x_max, y=y_bus, orient="h", color=color, line_width=line_width, tags=tags))
+            for i, ht in enumerate(h_tgts):
+                lc = _parse_lbl(i)
+                y_tip = (ht.top - float(gap)) if going_down else (ht.bottom + float(gap))
+                members.append(
+                    self.arrow(
+                        (ht.cx, y_bus),
+                        (ht.cx, y_tip),
+                        above=lc.get("above"),
+                        below=lc.get("below"),
+                        style=str(lc.get("style", "solid")),
+                        color=str(lc.get("color", color)),
+                        line_width=float(lc.get("line_width", line_width)),
+                        label_size=label_size,
+                        badge=lc.get("badge"),
+                        tags=tags,
+                    )
+                )
+        return self.group(members, name=name)
+
+    def converge(
+        self,
+        sources: Sequence[Union[HandleLike, str]],
+        dst: Union[HandleLike, str],
+        *,
+        above: Optional[str] = None,
+        below: Optional[str] = None,
+        style: str = "elbow",
+        color: str = "black",
+        line_width: float = 1.4,
+        gap: float = 16.0,
+        stub_ratio: float = 0.38,
+        label_size: Optional[float] = None,
+        badge: Optional[Any] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> GroupHandle:
+        """Draw an N-to-1 convergent reaction bus (orthogonal elbow or straight rays) into `dst`."""
+        h_srcs = [self.resolve(s) for s in sources]
+        h_dst = self.resolve(dst)
+        if not h_srcs:
+            raise ValueError("Canvas.converge requires at least one source handle.")
+        st_k = str(style or "elbow").strip().lower()
+        members: List[HandleLike] = []
+
+        if st_k in ("straight", "y", "rays"):
+            for i, hs in enumerate(h_srcs):
+                members.append(
+                    self.arrow(
+                        hs,
+                        h_dst,
+                        above=above if i == 0 else None,
+                        below=below if i == 0 else None,
+                        color=color,
+                        line_width=line_width,
+                        gap=gap,
+                        label_size=label_size,
+                        badge=badge if i == 0 else None,
+                        tags=tags,
+                    )
+                )
+            return self.group(members, name=name)
+
+        x_edge = max(s.right for s in h_srcs) + float(gap)
+        x_end = h_dst.left - float(gap)
+        x_bus = x_edge + float(stub_ratio) * max(18.0, x_end - x_edge)
+        ys = [s.ring_cy for s in h_srcs]
+        y_dst = h_dst.ring_cy
+        y_min, y_max = min(min(ys), y_dst), max(max(ys), y_dst)
+        for hs in h_srcs:
+            members.append(self.divider(x0=hs.right + float(gap), x1=x_bus, y=hs.ring_cy, orient="h", color=color, line_width=line_width, tags=tags))
+        members.append(self.divider(x=x_bus, y0=y_min, y1=y_max, orient="v", color=color, line_width=line_width, tags=tags))
+        members.append(
+            self.arrow(
+                (x_bus, y_dst),
+                (x_end, y_dst),
+                above=above,
+                below=below,
+                color=color,
+                line_width=line_width,
+                label_size=label_size,
+                badge=badge,
+                tags=tags,
+            )
+        )
+        return self.group(members, name=name)
+
+    def radial(
+        self,
+        center_item: Any,
+        items: Sequence[Any],
+        *,
+        center: Tuple[float, float] = (0.0, 0.0),
+        radius: float = 148.0,
+        rx: Optional[float] = None,
+        ry: Optional[float] = None,
+        start_angle: float = -90.0,
+        cw: bool = True,
+        arrow_mode: str = "out",
+        color: str = "black",
+        line_width: float = 1.4,
+        pad: float = 12.0,
+        orbit_border: Optional[str] = None,
+        orbit_fill: Optional[str] = None,
+        orbit_opacity: float = 0.08,
+        orbit_dashed: bool = True,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> GroupHandle:
+        """Build a starburst / radial wheel divergent reaction scope around a central hub."""
+        if not items:
+            raise ValueError("Canvas.radial requires at least one outer item.")
+        is_existing_hub = _is_handle(center_item) or (isinstance(center_item, str) and (center_item.strip() in self._named or center_item.strip() in self._by_id))
+        hub_h = self._place_cycle_node(center_item, center, default_color=color, font=font, tags=tags)
+        cx, cy = (hub_h.cx, hub_h.cy) if is_existing_hub else (float(center[0]), float(center[1]))
+        r_x = float(rx if rx is not None else radius)
+        r_y = float(ry if ry is not None else radius)
+
+        members: List[HandleLike] = []
+        if not is_existing_hub:
+            members.append(hub_h)
+
+        if orbit_border or orbit_fill:
+            members.append(
+                self.box(
+                    at=(cx, cy),
+                    width=2.0 * r_x * 0.62,
+                    height=2.0 * r_y * 0.62,
+                    shape="oval",
+                    fill=orbit_fill,
+                    fill_opacity=orbit_opacity,
+                    border=orbit_border,
+                    line_width=1.0 if orbit_border else 0.0,
+                    dashed=orbit_dashed,
+                    layer="background",
+                    tags=tags,
+                )
+            )
+
+        n_it = len(items)
+        step_deg = (360.0 / float(n_it)) * (1.0 if cw else -1.0)
+        mode_k = str(arrow_mode or "out").strip().lower()
+        spoke_handles: List[HandleLike] = []
+        arrow_handles: List[ItemHandle] = []
+
+        # First place outer spokes at candidate radius, then auto-push outward if any spoke
+        # leaves less than min_arrow_len (46 pt) clear shaft between hub and spoke boxes!
+        min_arrow_len = 46.0
+        spoke_angles: List[float] = []
+        for i, raw_it in enumerate(items):
+            ang_d = float(raw_it["angle"]) if (isinstance(raw_it, dict) and raw_it.get("angle") is not None) else (float(start_angle) + i * step_deg)
+            spoke_angles.append(ang_d)
+            rad = math.radians(ang_d)
+            px, py = cx + r_x * math.cos(rad), cy + r_y * math.sin(rad)
+            sp_h = self._place_cycle_node(raw_it, (px, py), default_color=color, font=font, tags=tags)
+            spoke_handles.append(sp_h)
+
+        # Compute uniform radial expansion factor so every ray has clean >= min_arrow_len shaft
+        scale_push = 1.0
+        if mode_k != "none":
+            for sp_h, ang_d in zip(spoke_handles, spoke_angles):
+                rad = math.radians(ang_d)
+                ux_r, uy_r = math.cos(rad), math.sin(rad)
+                p_hub_t = self._resolve_arc_endpoint(hub_h, (cx + ux_r * 500.0, cy + uy_r * 500.0), pad)
+                p_sp_t = self._resolve_arc_endpoint(sp_h, (cx, cy), pad)
+                d_hub = math.hypot(p_hub_t[0] - cx, p_hub_t[1] - cy)
+                d_sp_half = math.hypot(p_sp_t[0] - sp_h.cx, p_sp_t[1] - sp_h.cy)
+                cur_dist = math.hypot(sp_h.cx - cx, sp_h.cy - cy)
+                req_dist = d_hub + d_sp_half + min_arrow_len
+                if cur_dist > 1e-3 and req_dist > cur_dist:
+                    scale_push = max(scale_push, req_dist / cur_dist)
+        if scale_push > 1.01:
+            r_x *= scale_push
+            r_y *= scale_push
+            for sp_h, ang_d in zip(spoke_handles, spoke_angles):
+                rad = math.radians(ang_d)
+                tx_n, ty_n = cx + r_x * math.cos(rad), cy + r_y * math.sin(rad)
+                self.move(sp_h, dx=tx_n - sp_h.cx, dy=ty_n - sp_h.cy)
+
+        for sp_h in spoke_handles:
+            members.append(sp_h)
+
+        for i, (raw_it, sp_h) in enumerate(zip(items, spoke_handles)):
+            if mode_k != "none":
+                p_hub = self._resolve_arc_endpoint(hub_h, (sp_h.cx, sp_h.cy), pad)
+                p_out = self._resolve_arc_endpoint(sp_h, (hub_h.cx, hub_h.cy), pad)
+                a_src, a_dst = (p_out, p_hub) if mode_k == "in" else (p_hub, p_out)
+                a_col = str(raw_it.get("arrow_color") or raw_it.get("color") or color) if isinstance(raw_it, dict) else color
+                a_above = raw_it.get("arrow_label") or raw_it.get("above") if isinstance(raw_it, dict) else None
+                a_below = raw_it.get("below") if isinstance(raw_it, dict) else None
+                a_style = str(raw_it.get("arrow_style", "eq" if mode_k == "both" else "solid")) if isinstance(raw_it, dict) else ("eq" if mode_k == "both" else "solid")
+                a_badge = raw_it.get("badge") if isinstance(raw_it, dict) else None
+                ah = self.arrow(
+                    a_src,
+                    a_dst,
+                    above=a_above,
+                    below=a_below,
+                    style=a_style,
+                    color=a_col,
+                    line_width=line_width,
+                    label_size=9.5,
+                    badge=a_badge,
+                    tags=tags,
+                )
+                arrow_handles.append(ah)
+                members.append(ah)
+
+        gh = self.group(members, name=name)
+        gh.hub = hub_h  # type: ignore[attr-defined]
+        gh.spokes = spoke_handles  # type: ignore[attr-defined]
+        gh.arrows = arrow_handles  # type: ignore[attr-defined]
+        return gh
+
+    def icon(
+        self,
+        icon_name: str,
+        *,
+        at: Optional[Any] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        align_cx: Optional[Union[HandleLike, float, int]] = None,
+        align_y: Optional[Union[HandleLike, float, int]] = None,
+        gap: float = 12.0,
+        size: float = 28.0,
+        color: Optional[str] = None,
+        accent: Optional[str] = None,
+        label: Optional[str] = None,
+        label_size: float = 9.0,
+        label_color: Optional[str] = None,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Place a pure-vector CDXML-exportable scientific mini-icon (led, sun, electrodes, battery, flow_coil, flask, etc.)."""
+        from .diagrams import build_icon_spec
+
+        spec = build_icon_spec(
+            icon_name,
+            cx=0.0,
+            cy=0.0,
+            size=size,
+            color=color,
+            accent=accent,
+            label=label,
+            label_size=label_size,
+            label_color=label_color,
+            font_family=font,
+        )
+        return self._spec_to_vector_drawing(
+            spec,
+            at=at,
+            right_of=right_of,
+            left_of=left_of,
+            below=below,
+            above=above,
+            align_cx=align_cx,
+            align_y=align_y,
+            gap=gap,
+            center_at=True,
+            name=name,
+            semantic_role="icon",
+            tags=tags,
+        )
+
+    def energy_profile(
+        self,
+        paths: Sequence[Any],
+        *,
+        at: Optional[Any] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        align_left: Optional[Union[HandleLike, float, int]] = None,
+        align_cx: Optional[Union[HandleLike, float, int]] = None,
+        align_x: str = "left",
+        gap: float = 24.0,
+        width: float = 420.0,
+        height: float = 210.0,
+        y_label: str = "ΔG (kcal/mol)",
+        x_label: str = "Reaction Coordinate",
+        title: Optional[str] = None,
+        y_min: Optional[float] = None,
+        y_max: Optional[float] = None,
+        show_values: bool = True,
+        value_fmt: str = "{:.1f}",
+        show_zero_line: bool = True,
+        step_width: Optional[float] = None,
+        callouts: Optional[Sequence[Dict[str, Any]]] = None,
+        font_size: float = 9.5,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Draw a DFT free-energy step profile (PES) with direct Mol anchoring and ΔG‡ callouts."""
+        from .diagrams import build_energy_profile_spec
+
+        spec = build_energy_profile_spec(
+            paths,
+            width=width,
+            height=height,
+            y_label=y_label,
+            x_label=x_label,
+            title=title,
+            y_min=y_min,
+            y_max=y_max,
+            show_values=show_values,
+            value_fmt=value_fmt,
+            show_zero_line=show_zero_line,
+            step_width=step_width,
+            callouts=callouts,
+            font_size=font_size,
+            font_family=font,
+        )
+        return self._spec_to_vector_drawing(
+            spec,
+            at=at,
+            right_of=right_of,
+            left_of=left_of,
+            below=below,
+            above=above,
+            align_left=align_left,
+            align_cx=align_cx,
+            align_x=align_x,
+            gap=gap,
+            name=name,
+            semantic_role="energy_profile",
+            tags=tags,
+        )
+
+    def scale_axis(
+        self,
+        entries: Sequence[Dict[str, Any]],
+        *,
+        at: Optional[Any] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        align_left: Optional[Union[HandleLike, float, int]] = None,
+        align_cx: Optional[Union[HandleLike, float, int]] = None,
+        align_x: str = "left",
+        gap: float = 24.0,
+        orient: str = "h",
+        length: float = 480.0,
+        vmin: Optional[float] = None,
+        vmax: Optional[float] = None,
+        ticks: Optional[Sequence[float]] = None,
+        unit: str = "",
+        title: Optional[str] = None,
+        gradient: Optional[Sequence[str]] = None,
+        bar_thickness: float = 9.0,
+        axis_color: str = "#1E293B",
+        arrow_ends: str = "end",
+        stem_len: float = 20.0,
+        font_size: float = 9.5,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Draw a 1D graduated/gradient scale axis anchoring Mols & labels at exact coordinates (Redox/BDE/pKa/RRV/Timeline)."""
+        from .diagrams import build_scale_axis_spec
+
+        spec = build_scale_axis_spec(
+            entries,
+            orient=orient,
+            length=length,
+            vmin=vmin,
+            vmax=vmax,
+            ticks=ticks,
+            unit=unit,
+            title=title,
+            gradient=gradient,
+            bar_thickness=bar_thickness,
+            axis_color=axis_color,
+            arrow_ends=arrow_ends,
+            stem_len=stem_len,
+            font_size=font_size,
+            font_family=font,
+        )
+        return self._spec_to_vector_drawing(
+            spec,
+            at=at,
+            right_of=right_of,
+            left_of=left_of,
+            below=below,
+            above=above,
+            align_left=align_left,
+            align_cx=align_cx,
+            align_x=align_x,
+            gap=gap,
+            name=name,
+            semantic_role="scale_axis",
+            tags=tags,
+        )
+
+    def snfg_chain(
+        self,
+        chain: Union[Sequence[Any], Dict[str, Any]],
+        *,
+        at: Optional[Any] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        align_left: Optional[Union[HandleLike, float, int]] = None,
+        align_cx: Optional[Union[HandleLike, float, int]] = None,
+        align_y: Optional[Union[HandleLike, float, int]] = None,
+        align_x: str = "left",
+        gap: float = 20.0,
+        direction: str = "rtl",
+        step_x: float = 44.0,
+        step_y: float = 38.0,
+        symbol_radius: float = 10.5,
+        show_labels: bool = False,
+        reducing_end_label: Optional[str] = None,
+        reducing_end_mol: Optional[Mol] = None,
+        link_size: float = 8.5,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Draw an official NCBI/SNFG glycan cartoon (linear or branched tree, with optional reducing-end Mol)."""
+        from .packs_3d import build_snfg_chain_spec
+
+        spec = build_snfg_chain_spec(
+            chain,
+            direction=direction,
+            step_x=step_x,
+            step_y=step_y,
+            symbol_radius=symbol_radius,
+            show_labels=show_labels,
+            reducing_end_label=reducing_end_label,
+            reducing_end_mol=reducing_end_mol,
+            link_size=link_size,
+            font_family=font,
+        )
+        return self._spec_to_vector_drawing(
+            spec,
+            at=at,
+            right_of=right_of,
+            left_of=left_of,
+            below=below,
+            above=above,
+            align_left=align_left,
+            align_cx=align_cx,
+            align_y=align_y,
+            align_x=align_x,
+            gap=gap,
+            name=name,
+            semantic_role="snfg_chain",
+            tags=tags,
+        )
+
+    def peptide_beads(
+        self,
+        sequence: Union[str, Sequence[Any]],
+        *,
+        at: Optional[Any] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        align_left: Optional[Union[HandleLike, float, int]] = None,
+        align_cx: Optional[Union[HandleLike, float, int]] = None,
+        align_y: Optional[Union[HandleLike, float, int]] = None,
+        align_x: str = "left",
+        gap: float = 20.0,
+        spacing: float = 34.0,
+        radius: float = 12.0,
+        shape: str = "sphere",
+        n_term: Optional[str] = "H2N",
+        c_term: Optional[str] = "CO2H",
+        disulfides: Optional[Sequence[Tuple[int, int]]] = None,
+        font_size: float = 10.0,
+        font: Optional[str] = None,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Draw a peptide bead-on-a-string cartoon with optional disulfide bridges and side-chain Mol attachments."""
+        from .packs_3d import build_peptide_beads_spec
+
+        spec = build_peptide_beads_spec(
+            sequence,
+            spacing=spacing,
+            radius=radius,
+            shape=shape,
+            n_term=n_term,
+            c_term=c_term,
+            disulfides=disulfides,
+            font_size=font_size,
+            font_family=font,
+        )
+        return self._spec_to_vector_drawing(
+            spec,
+            at=at,
+            right_of=right_of,
+            left_of=left_of,
+            below=below,
+            above=above,
+            align_left=align_left,
+            align_cx=align_cx,
+            align_y=align_y,
+            align_x=align_x,
+            gap=gap,
+            name=name,
+            semantic_role="peptide_beads",
+            tags=tags,
+        )
 
     # ------------------------------------------------------------------
     # 6. Rich Chemistry Text & Captions
@@ -2646,6 +4589,8 @@ class Canvas:
         bold: bool = False,
         italic: bool = False,
         color: str = "black",
+        font: Optional[str] = None,
+        font_family: Optional[str] = None,
         just: Optional[str] = None,
         line_height: Optional[float] = None,
         dx: float = 0.0,
@@ -2659,12 +4604,14 @@ class Canvas:
         """Place formatted chemistry rich text using relative handles or explicit coordinates."""
         explicit_sz = size is not None
         size = float(self._default_text_size() if size is None else size)
+        eff_font = normalize_font_name(font_family if font_family is not None else font)
         spans = parse_workbench_text(
             content,
             default_color=color,
             default_bold=bold,
             default_italic=italic,
             default_size=float(size),
+            default_font=eff_font,
             auto_chem=auto_chem,
             literal=literal,
         )
@@ -2754,6 +4701,7 @@ class Canvas:
             default_bold=bold,
             default_italic=italic,
             explicit_size=explicit_sz,
+            font_family=eff_font,
         )
         self._items.append(item)
         handle = ItemHandle(item, self)
@@ -2761,7 +4709,7 @@ class Canvas:
         return handle
 
     # ------------------------------------------------------------------
-    # 7. Hairline Panel Dividers
+    # 7. Hairline & Labeled Section Dividers
     # ------------------------------------------------------------------
 
     def divider(
@@ -2780,11 +4728,22 @@ class Canvas:
         color: str = "black",
         line_width: float = 0.9,
         dashed: bool = False,
+        label: Optional[str] = None,
+        label_pos: str = "center",
+        label_color: Optional[str] = None,
+        label_size: Optional[float] = None,
+        label_bold: bool = True,
+        label_pad: float = 5.0,
+        pill: bool = False,
+        pill_fill: Optional[str] = None,
+        pill_border: Optional[str] = None,
+        font: Optional[str] = None,
+        font_family: Optional[str] = None,
         name: Optional[str] = None,
         semantic_role: Optional[str] = "divider",
         tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
-        """Draw a horizontal or vertical hairline divider between panels or at explicit coordinates."""
+        """Draw a horizontal/vertical hairline or centered/left text-interrupted section divider (——— Title ———)."""
         ori = str(orient or "h").strip().lower()
         span_canvas = str(span or "").strip().lower() in ("canvas", "full", "page")
 
@@ -2811,6 +4770,8 @@ class Canvas:
                 ly1 = float(y1 if y1 is not None else 100.0)
             lx0, lx1 = xx, xx
 
+        eff_lsz = float(label_size if label_size is not None else max(10.0, self._default_text_size() - 1.0))
+        eff_font = normalize_font_name(font_family if font_family is not None else font)
         item_id = self._alloc_item_id("divider", name)
         item = _DividerItem(
             lx0,
@@ -2823,6 +4784,187 @@ class Canvas:
             dashed=dashed,
             span_canvas=span_canvas,
             span_pad=float(pad),
+            label_text=label,
+            label_pos=label_pos,
+            label_color=label_color,
+            label_size=eff_lsz,
+            label_bold=label_bold,
+            label_pad=label_pad,
+            pill=pill,
+            pill_fill=pill_fill,
+            pill_border=pill_border,
+            font_family=eff_font,
+            name=name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+        )
+        self._items.append(item)
+        handle = ItemHandle(item, self)
+        self._register_handle(handle, name)
+        return handle
+
+    # ------------------------------------------------------------------
+    # 7a. External Raster / 3D / Chart Image Slot
+    # ------------------------------------------------------------------
+
+    def image(
+        self,
+        path: Union[str, Path],
+        *,
+        at: Optional[Tuple[float, float]] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        align_cx: Optional[Union[HandleLike, float, int]] = None,
+        align_y: Optional[Union[HandleLike, float, int]] = None,
+        align_ring_y: Optional[Union[HandleLike, float, int]] = None,
+        width: Optional[float] = None,
+        height: Optional[float] = None,
+        gap: float = 16.0,
+        clip: str = "none",
+        corner_radius: float = 8.0,
+        border: Optional[str] = None,
+        border_width: float = 1.0,
+        opacity: float = 1.0,
+        caption: Optional[str] = None,
+        caption_size: Optional[float] = None,
+        caption_color: str = "black",
+        caption_gap: float = 6.0,
+        symbol: Optional[str] = None,
+        symbol_size: Optional[float] = None,
+        symbol_color: str = "black",
+        font: Optional[str] = None,
+        font_family: Optional[str] = None,
+        layer: str = "foreground",
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "image",
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Embed an external raster/3D/chart image (ORTEP crystal, DFT surface, spectrum, photo) on Canvas."""
+        p_str = str(Path(path).expanduser())
+        nat_w, nat_h = 120.0, 90.0
+        try:
+            from PIL import Image as _PILImage
+
+            if Path(p_str).is_file():
+                with _PILImage.open(p_str) as _im:
+                    iw_px, ih_px = _im.size
+                    if iw_px > 0 and ih_px > 0:
+                        nat_w, nat_h = float(iw_px), float(ih_px)
+        except Exception:
+            pass
+        aspect = nat_w / max(1.0, nat_h)
+        if width is not None and height is not None:
+            w_pt, h_pt = float(width), float(height)
+        elif width is not None:
+            w_pt = float(width)
+            h_pt = w_pt / max(0.05, aspect)
+        elif height is not None:
+            h_pt = float(height)
+            w_pt = h_pt * aspect
+        else:
+            w_pt = 120.0
+            h_pt = w_pt / max(0.05, aspect)
+        if str(clip or "").strip().lower() == "circle" and height is None and width is not None:
+            h_pt = w_pt
+
+        eff_font = normalize_font_name(font_family if font_family is not None else font)
+        sym_str = str(symbol).strip() if symbol and str(symbol).strip() else None
+        sym_extra_gap = 18.0 if sym_str else 0.0
+        eff_gap = float(gap) + sym_extra_gap
+
+        if at is not None:
+            cx, cy = self._resolve_anchor_xy(at)
+            x0, y0 = cx - 0.5 * w_pt, cy - 0.5 * h_pt
+        elif right_of is not None:
+            x0 = right_of.right + eff_gap
+            cy_ref = right_of.ring_cy if align_ring_y is None else (align_ring_y.ring_cy if _is_handle(align_ring_y) else float(align_ring_y))
+            if align_y is not None:
+                cy_ref = align_y.cy if _is_handle(align_y) else float(align_y)
+            y0 = cy_ref - 0.5 * h_pt
+        elif left_of is not None:
+            x0 = left_of.left - eff_gap - w_pt
+            cy_ref = left_of.ring_cy if align_ring_y is None else (align_ring_y.ring_cy if _is_handle(align_ring_y) else float(align_ring_y))
+            if align_y is not None:
+                cy_ref = align_y.cy if _is_handle(align_y) else float(align_y)
+            y0 = cy_ref - 0.5 * h_pt
+        elif below is not None:
+            cx_ref = below.cx if align_cx is None else (align_cx.cx if _is_handle(align_cx) else float(align_cx))
+            x0 = cx_ref - 0.5 * w_pt
+            y0 = below.bottom + float(gap)
+        elif above is not None:
+            cx_ref = above.cx if align_cx is None else (align_cx.cx if _is_handle(align_cx) else float(align_cx))
+            x0 = cx_ref - 0.5 * w_pt
+            y0 = above.top - float(gap) - h_pt
+        else:
+            x0, y0 = 0.0, 0.0
+        x1, y1 = x0 + w_pt, y0 + h_pt
+
+        cap_item: Optional[_TextItem] = None
+        if caption and str(caption).strip():
+            csz = float(caption_size if caption_size is not None else max(9.5, self._default_text_size() - 1.5))
+            cspans = parse_workbench_text(
+                str(caption).strip(),
+                default_color=caption_color,
+                default_size=csz,
+                default_font=eff_font,
+                auto_chem=True,
+            )
+            cap_item = _TextItem(
+                cspans,
+                0.5 * (x0 + x1),
+                y1 + float(caption_gap) + 0.74 * csz,
+                just="Center",
+                size=csz,
+                raw_content=str(caption).strip(),
+                default_color=caption_color,
+                font_family=eff_font,
+            )
+
+        sym_item: Optional[_TextItem] = None
+        if sym_str and (right_of is not None or left_of is not None):
+            ssz = float(symbol_size if symbol_size is not None else max(13.0, self._default_text_size()))
+            sspans = parse_workbench_text(
+                sym_str,
+                default_color=symbol_color,
+                default_bold=True,
+                default_size=ssz,
+                default_font=eff_font,
+                auto_chem=False,
+            )
+            if right_of is not None:
+                sx_m = 0.5 * (right_of.right + x0)
+            else:
+                sx_m = 0.5 * (x1 + left_of.left)
+            sym_item = _TextItem(
+                sspans,
+                sx_m,
+                0.5 * (y0 + y1) + 0.34 * ssz,
+                just="Center",
+                size=ssz,
+                raw_content=sym_str,
+                default_color=symbol_color,
+                default_bold=True,
+                font_family=eff_font,
+            )
+
+        item_id = self._alloc_item_id("image", name)
+        item = _ImageItem(
+            p_str,
+            x0,
+            y0,
+            x1,
+            y1,
+            clip=clip,
+            corner_radius=corner_radius,
+            border=border,
+            border_width=border_width,
+            opacity=opacity,
+            layer=layer,
+            caption_item=cap_item,
+            symbol_item=sym_item,
             name=name,
             item_id=item_id,
             semantic_role=semantic_role,
@@ -2890,7 +5032,7 @@ class Canvas:
 
     def table(
         self,
-        headers: Sequence[str],
+        headers: Sequence[Any],
         rows: Sequence[Union[Sequence[Any], Dict[str, Any]]],
         *,
         below: Optional[HandleLike] = None,
@@ -2913,8 +5055,12 @@ class Canvas:
         footnote_size: Optional[float] = None,
         header_bg: str = "#EDEDED",
         highlight_bg: str = "#EFF5FB",
+        zebra: bool = False,
+        zebra_bg: str = "#F8FAFC",
         monochrome: bool = False,
         color: str = "black",
+        font: Optional[str] = None,
+        font_family: Optional[str] = None,
         rule_width: float = 1.25,
         mid_rule_width: float = 0.85,
         col_pad_x: float = 14.0,
@@ -2925,21 +5071,119 @@ class Canvas:
         semantic_role: Optional[str] = "screening_table",
         tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
-        """Render a publication-grade ChemDraw vector screening/optimization table on the Canvas."""
-        hdr_list = [str(h) for h in headers]
-        if not hdr_list:
+        """Render a publication-grade ChemDraw vector screening/optimization table (supports text, embedded Mol cells, cell shading, and section rows)."""
+        raw_hdrs = list(headers)
+        if not raw_hdrs:
             raise ValueError("Canvas.table requires at least one header column.")
-        n_cols = len(hdr_list)
+        n_cols = len(raw_hdrs)
 
         base_sz = float(size if size is not None else (13.0 if self.preset == "slide_16_9" else 11.0))
         hdr_sz = float(header_size if header_size is not None else base_sz)
         fn_sz = float(footnote_size if footnote_size is not None else max(9.5, base_sz - 1.0))
         col_hex = normalize_hex_color(color)
+        eff_font = normalize_font_name(font_family if font_family is not None else font)
         hl_set = {int(i) for i in (highlight_rows or ())}
         style_k = str(style or "three_line").strip().lower().replace("-", "_")
+        zebra_hex = normalize_hex_color(zebra_bg) if (zebra and not monochrome and zebra_bg) else ""
+
+        def _parse_cell(
+            raw_c: Any,
+            *,
+            def_color: str,
+            def_bold: bool,
+            def_size: float,
+        ) -> Dict[str, Any]:
+            c_mol: Optional[Mol] = None
+            c_txt = ""
+            c_lpos = "below"
+            c_bg = ""
+            c_col = def_color
+            c_bold = def_bold
+            c_align: Optional[str] = None
+            if isinstance(raw_c, Mol):
+                c_mol = raw_c.clone()
+            elif isinstance(raw_c, dict):
+                if isinstance(raw_c.get("mol"), Mol):
+                    c_mol = raw_c["mol"].clone()
+                c_txt = str(raw_c.get("text") if raw_c.get("text") is not None else (raw_c.get("label") if raw_c.get("label") is not None else (raw_c.get("value") or "")))
+                c_lpos = str(raw_c.get("label_pos", "below") or "below").strip().lower()
+                if raw_c.get("bg") and not monochrome:
+                    c_bg = normalize_hex_color(str(raw_c["bg"]))
+                if raw_c.get("color"):
+                    c_col = normalize_hex_color(str(raw_c["color"]))
+                if raw_c.get("bold") is not None:
+                    c_bold = bool(raw_c["bold"])
+                if raw_c.get("align"):
+                    c_align = str(raw_c["align"]).strip().capitalize()
+            else:
+                c_txt = str(raw_c)
+            spans = (
+                parse_workbench_text(c_txt, default_color=c_col, default_bold=c_bold, default_size=def_size, default_font=eff_font)
+                if c_txt
+                else []
+            )
+            tw, th = measure_rich_spans(spans, default_size=def_size) if spans else (0.0, 0.0)
+            if c_mol is not None:
+                mb = c_mol.visual_bbox()
+                mw, mh = max(1.0, mb[2] - mb[0]), max(1.0, mb[3] - mb[1])
+                if spans:
+                    if c_lpos == "right":
+                        cw_t, ch_t = mw + 7.0 + tw, max(mh, th)
+                    else:
+                        cw_t, ch_t = max(mw, tw), mh + 4.5 + th
+                else:
+                    cw_t, ch_t = mw, mh
+            else:
+                cw_t, ch_t = tw, th
+            return {
+                "mol": c_mol,
+                "text": c_txt,
+                "spans": spans,
+                "label_pos": c_lpos,
+                "bg": c_bg,
+                "color": c_col,
+                "bold": c_bold,
+                "align": c_align,
+                "size": def_size,
+                "w": float(cw_t),
+                "h": float(ch_t),
+                "tw": float(tw),
+                "th": float(th),
+            }
+
+        hdr_cells = [_parse_cell(h, def_color=col_hex, def_bold=True, def_size=hdr_sz) for h in raw_hdrs]
+        hdr_list = [hc["text"] for hc in hdr_cells]
+        has_mol_cells = any(hc["mol"] is not None for hc in hdr_cells)
+        has_section_rows = False
 
         norm_rows: List[Dict[str, Any]] = []
+        data_row_seq = 0
         for idx_r, raw_r in enumerate(rows):
+            if isinstance(raw_r, dict) and raw_r.get("section") is not None:
+                has_section_rows = True
+                sec_txt = str(raw_r["section"]).strip()
+                sec_col = normalize_hex_color(str(raw_r.get("color", col_hex)))
+                sec_bg = normalize_hex_color(str(raw_r.get("bg", "#F1F5F9"))) if (not monochrome and raw_r.get("bg", "#F1F5F9")) else ""
+                sec_bold = bool(raw_r.get("bold", True))
+                sec_align = str(raw_r.get("align", "Left")).strip().capitalize()
+                sec_spans = parse_workbench_text(sec_txt, default_color=sec_col, default_bold=sec_bold, default_size=base_sz, default_font=eff_font)
+                sw, sh = measure_rich_spans(sec_spans, default_size=base_sz)
+                norm_rows.append(
+                    {
+                        "is_section": True,
+                        "section_text": sec_txt,
+                        "section_spans": sec_spans,
+                        "section_w": sw,
+                        "section_h": sh,
+                        "align": sec_align,
+                        "bold": sec_bold,
+                        "color": sec_col,
+                        "bg": sec_bg,
+                        "cells": [],
+                    }
+                )
+                continue
+
             if isinstance(raw_r, dict):
                 cells_raw = list(raw_r.get("cells") or raw_r.get("values") or [])
                 r_bold = bool(raw_r.get("bold", idx_r in hl_set))
@@ -2947,48 +5191,48 @@ class Canvas:
                 r_bg_raw = raw_r.get("bg")
                 if r_bg_raw is None and idx_r in hl_set and not monochrome and highlight_bg:
                     r_bg = normalize_hex_color(highlight_bg)
-                elif r_bg_raw:
+                elif r_bg_raw and not monochrome:
                     r_bg = normalize_hex_color(str(r_bg_raw))
+                elif zebra_hex and (data_row_seq % 2 == 1):
+                    r_bg = zebra_hex
                 else:
                     r_bg = ""
             else:
                 cells_raw = list(raw_r)
                 r_bold = idx_r in hl_set
                 r_col = col_hex
-                r_bg = normalize_hex_color(highlight_bg) if (idx_r in hl_set and not monochrome and highlight_bg) else ""
+                if idx_r in hl_set and not monochrome and highlight_bg:
+                    r_bg = normalize_hex_color(highlight_bg)
+                elif zebra_hex and (data_row_seq % 2 == 1):
+                    r_bg = zebra_hex
+                else:
+                    r_bg = ""
+            data_row_seq += 1
             if len(cells_raw) < n_cols:
                 cells_raw.extend([""] * (n_cols - len(cells_raw)))
             elif len(cells_raw) > n_cols:
                 cells_raw = cells_raw[:n_cols]
+            parsed_cells = [_parse_cell(c, def_color=r_col, def_bold=r_bold, def_size=base_sz) for c in cells_raw]
+            if any(pc["mol"] is not None for pc in parsed_cells):
+                has_mol_cells = True
             norm_rows.append(
                 {
-                    "cells": [str(c) for c in cells_raw],
+                    "is_section": False,
+                    "cells": parsed_cells,
                     "bold": r_bold,
                     "color": r_col,
                     "bg": r_bg,
                 }
             )
 
-        hdr_spans = [
-            parse_workbench_text(h, default_color=col_hex, default_bold=True, default_size=hdr_sz)
-            for h in hdr_list
-        ]
-        hdr_dims = [measure_rich_spans(sp, default_size=hdr_sz) for sp in hdr_spans]
-
-        row_spans_all: List[List[List[RichSpan]]] = []
-        row_dims_all: List[List[Tuple[float, float]]] = []
-        for rd in norm_rows:
-            r_sps = [
-                parse_workbench_text(c, default_color=rd["color"], default_bold=rd["bold"], default_size=base_sz)
-                for c in rd["cells"]
-            ]
-            row_spans_all.append(r_sps)
-            row_dims_all.append([measure_rich_spans(sp, default_size=base_sz) for sp in r_sps])
-
+        data_rows_only = [rd for rd in norm_rows if not rd["is_section"]]
         aligns: List[str] = []
         for ci in range(n_cols):
             if col_aligns is not None and ci < len(col_aligns) and col_aligns[ci]:
                 aligns.append(str(col_aligns[ci]).strip().capitalize())
+                continue
+            if hdr_cells[ci]["mol"] is not None or any(rd["cells"][ci]["mol"] is not None for rd in data_rows_only):
+                aligns.append("Center")
                 continue
             h_low = hdr_list[ci].strip().lower()
             if ci == 0 and re.search(r"^(entry|#|no\.?|run|序号)$", h_low):
@@ -2999,15 +5243,18 @@ class Canvas:
                 aligns.append("Left")
             else:
                 avg_w = (
-                    sum(row_dims_all[ri][ci][0] for ri in range(len(norm_rows))) / max(1, len(norm_rows))
-                    if norm_rows
-                    else hdr_dims[ci][0]
+                    sum(rd["cells"][ci]["w"] for rd in data_rows_only) / max(1, len(data_rows_only))
+                    if data_rows_only
+                    else hdr_cells[ci]["w"]
                 )
                 aligns.append("Center" if avg_w < 54.0 else "Left")
 
         if isinstance(two_column, str):
             tc_s = two_column.strip().lower()
-            use_two_col = (len(norm_rows) > int(split_after)) if tc_s == "auto" else (tc_s in ("true", "yes", "1"))
+            if tc_s == "auto":
+                use_two_col = (len(norm_rows) > int(split_after)) and (not has_mol_cells) and (not has_section_rows)
+            else:
+                use_two_col = tc_s in ("true", "yes", "1")
         else:
             use_two_col = bool(two_column)
         if len(norm_rows) < 2:
@@ -3021,15 +5268,20 @@ class Canvas:
 
         col_w: List[float] = []
         for ci in range(n_cols):
-            w_max = hdr_dims[ci][0]
-            for ri in range(len(norm_rows)):
-                w_max = max(w_max, row_dims_all[ri][ci][0])
+            w_max = hdr_cells[ci]["w"]
+            for rd in data_rows_only:
+                w_max = max(w_max, rd["cells"][ci]["w"])
             w_eff = w_max + float(col_pad_x)
             if col_widths is not None and ci < len(col_widths) and col_widths[ci] is not None:
                 w_eff = max(w_eff, float(col_widths[ci]))
             col_w.append(max(24.0, w_eff))
 
         half_w = sum(col_w)
+        for rd in norm_rows:
+            if rd["is_section"] and rd["section_w"] + float(col_pad_x) > half_w:
+                extra_s = (rd["section_w"] + float(col_pad_x) - half_w) / float(n_cols)
+                col_w = [w + extra_s for w in col_w]
+                half_w = sum(col_w)
         n_panels = len(panel_indices)
         total_w = half_w if n_panels == 1 else (2.0 * half_w + float(gutter_x))
         if min_width is not None and float(min_width) > total_w:
@@ -3041,10 +5293,11 @@ class Canvas:
         rects: List[Dict[str, Any]] = []
         lines: List[Dict[str, Any]] = []
         texts: List[_TextItem] = []
+        table_mols: List[Mol] = []
 
         y_cur = 0.0
         if title:
-            t_spans = parse_workbench_text(str(title), default_color=col_hex, default_bold=True, default_size=hdr_sz + 0.5)
+            t_spans = parse_workbench_text(str(title), default_color=col_hex, default_bold=True, default_size=hdr_sz + 0.5, default_font=eff_font)
             _, th = measure_rich_spans(t_spans, default_size=hdr_sz + 0.5)
             texts.append(
                 _TextItem(
@@ -3056,15 +5309,16 @@ class Canvas:
                     raw_content=str(title),
                     default_color=col_hex,
                     default_bold=True,
+                    font_family=eff_font,
                 )
             )
             y_cur += th + 7.0
 
         y_top_rule = y_cur
-        hdr_h_text = max((d[1] for d in hdr_dims), default=hdr_sz * 1.15)
+        hdr_h_text = max((hc["h"] for hc in hdr_cells), default=hdr_sz * 1.15)
         hdr_row_h = max(hdr_sz * 1.65, hdr_h_text + 2.0 * float(row_pad_y))
 
-        if style_k == "shaded_header" and header_bg:
+        if style_k == "shaded_header" and header_bg and not monochrome:
             rects.append(
                 {
                     "x0": 0.0,
@@ -3102,25 +5356,73 @@ class Canvas:
             text_span_h = (n_ln - 1) * lh + 0.90 * sz_c
             return ry0 + 0.5 * (rh - text_span_h) + 0.72 * sz_c
 
+        def _emit_cell(cell: Dict[str, Any], cx0: float, ry0: float, cw: float, rh: float, default_just: str) -> None:
+            just_c = cell["align"] or default_just
+            if cell["bg"]:
+                rects.append({"x0": cx0, "y0": ry0, "x1": cx0 + cw, "y1": ry0 + rh, "color": cell["bg"]})
+            if cell["mol"] is not None:
+                m_c: Mol = cell["mol"].clone()
+                mb = m_c.visual_bbox()
+                mw, mh = max(1.0, mb[2] - mb[0]), max(1.0, mb[3] - mb[1])
+                hp = 0.5 * float(col_pad_x)
+                if just_c == "Left":
+                    bx0 = cx0 + hp
+                elif just_c == "Right":
+                    bx0 = cx0 + cw - hp - cell["w"]
+                else:
+                    bx0 = cx0 + 0.5 * (cw - cell["w"])
+                by0 = ry0 + 0.5 * (rh - cell["h"])
+                if cell["spans"] and cell["label_pos"] == "right":
+                    mx_t = bx0
+                    my_t = by0 + 0.5 * (cell["h"] - mh)
+                    m_c._translate(mx_t - mb[0], my_t - mb[1])
+                    table_mols.append(m_c)
+                    lx = bx0 + mw + 7.0
+                    ly = _cell_baseline_y(ry0, rh, cell["spans"], cell["size"])
+                    texts.append(
+                        _TextItem(
+                            cell["spans"], lx, ly, just="Left", size=cell["size"],
+                            raw_content=cell["text"], default_color=cell["color"],
+                            default_bold=cell["bold"], font_family=eff_font,
+                        )
+                    )
+                else:
+                    mx_t = bx0 + 0.5 * (cell["w"] - mw)
+                    my_t = by0
+                    m_c._translate(mx_t - mb[0], my_t - mb[1])
+                    table_mols.append(m_c)
+                    if cell["spans"]:
+                        lx = bx0 + 0.5 * cell["w"]
+                        ly = by0 + mh + 4.5 + 0.72 * cell["size"]
+                        texts.append(
+                            _TextItem(
+                                cell["spans"], lx, ly, just="Center", size=cell["size"],
+                                raw_content=cell["text"], default_color=cell["color"],
+                                default_bold=cell["bold"], font_family=eff_font,
+                            )
+                        )
+            elif cell["spans"]:
+                tx = _cell_x_for_just(cx0, cw, just_c)
+                ty = _cell_baseline_y(ry0, rh, cell["spans"], cell["size"])
+                texts.append(
+                    _TextItem(
+                        cell["spans"],
+                        tx,
+                        ty,
+                        just=just_c,
+                        size=cell["size"],
+                        raw_content=cell["text"],
+                        default_color=cell["color"],
+                        default_bold=cell["bold"],
+                        font_family=eff_font,
+                    )
+                )
+
         for pi in range(n_panels):
             px0 = 0.0 if pi == 0 else (half_w + float(gutter_x))
             cx = px0
             for ci in range(n_cols):
-                just_c = aligns[ci]
-                tx = _cell_x_for_just(cx, col_w[ci], just_c)
-                ty = _cell_baseline_y(y_top_rule, hdr_row_h, hdr_spans[ci], hdr_sz)
-                texts.append(
-                    _TextItem(
-                        hdr_spans[ci],
-                        tx,
-                        ty,
-                        just=just_c,
-                        size=hdr_sz,
-                        raw_content=hdr_list[ci],
-                        default_color=col_hex,
-                        default_bold=True,
-                    )
-                )
+                _emit_cell(hdr_cells[ci], cx, y_top_rule, col_w[ci], hdr_row_h, aligns[ci])
                 cx += col_w[ci]
 
         y_mid_rule = y_top_rule + hdr_row_h
@@ -3144,8 +5446,12 @@ class Canvas:
             for idxs in panel_indices:
                 if si < len(idxs):
                     ri = idxs[si]
-                    for ci in range(n_cols):
-                        h_max = max(h_max, row_dims_all[ri][ci][1])
+                    rd = norm_rows[ri]
+                    if rd["is_section"]:
+                        h_max = max(h_max, rd["section_h"])
+                    else:
+                        for ci in range(n_cols):
+                            h_max = max(h_max, rd["cells"][ci]["h"])
             slot_heights.append(max(base_sz * 1.55, h_max + 2.0 * float(row_pad_y)))
 
         y_row = y_mid_rule + 1.5
@@ -3166,24 +5472,39 @@ class Canvas:
                             "color": rd["bg"],
                         }
                     )
-                cx = px0
-                for ci in range(n_cols):
-                    just_c = aligns[ci]
-                    tx = _cell_x_for_just(cx, col_w[ci], just_c)
-                    ty = _cell_baseline_y(y_row, rh, row_spans_all[ri][ci], base_sz)
+                if rd["is_section"]:
+                    if si > 0 and style_k != "plain":
+                        lines.append(
+                            {
+                                "x0": px0,
+                                "y0": y_row,
+                                "x1": px0 + half_w,
+                                "y1": y_row,
+                                "color": "#CBD5E1" if not monochrome else col_hex,
+                                "line_width": max(0.6, float(mid_rule_width) * 0.8),
+                                "dashed": False,
+                            }
+                        )
+                    sx_t = _cell_x_for_just(px0, half_w, rd["align"])
+                    sy_t = _cell_baseline_y(y_row, rh, rd["section_spans"], base_sz)
                     texts.append(
                         _TextItem(
-                            row_spans_all[ri][ci],
-                            tx,
-                            ty,
-                            just=just_c,
+                            rd["section_spans"],
+                            sx_t,
+                            sy_t,
+                            just=rd["align"],
                             size=base_sz,
-                            raw_content=rd["cells"][ci],
+                            raw_content=rd["section_text"],
                             default_color=rd["color"],
                             default_bold=rd["bold"],
+                            font_family=eff_font,
                         )
                     )
-                    cx += col_w[ci]
+                else:
+                    cx = px0
+                    for ci in range(n_cols):
+                        _emit_cell(rd["cells"][ci], cx, y_row, col_w[ci], rh, aligns[ci])
+                        cx += col_w[ci]
             y_row += rh
 
         y_bot_rule = y_row + 1.5
@@ -3226,13 +5547,14 @@ class Canvas:
                 wrapped_all.extend(self._wrap_table_footnote(f_raw, total_w, fn_sz))
             if wrapped_all:
                 fn_joined = "\n".join(wrapped_all)
-                fn_spans = parse_workbench_text(fn_joined, default_color=col_hex, default_size=fn_sz)
+                fn_spans = parse_workbench_text(fn_joined, default_color=col_hex, default_size=fn_sz, default_font=eff_font)
                 fn_y = y_bot_rule + 5.5 + 0.78 * fn_sz
                 fn_ti = _TextItem(
                     fn_spans,
                     0.0,
                     fn_y,
                     just="Left",
+                    font_family=eff_font,
                     size=fn_sz,
                     raw_content=fn_joined,
                     default_color=col_hex,
@@ -3277,6 +5599,7 @@ class Canvas:
             rects=rects,
             lines=lines,
             texts=texts,
+            mols=table_mols,
             spec={
                 "headers": hdr_list,
                 "row_count": len(norm_rows),
@@ -3286,6 +5609,7 @@ class Canvas:
                 "title": title,
                 "footnotes": fn_list,
                 "highlight_rows": sorted(hl_set),
+                "has_mol_cells": has_mol_cells,
             },
             name=name,
             item_id=item_id,
@@ -3326,25 +5650,37 @@ class Canvas:
         pad_x: Optional[float] = None,
         pad_y: Optional[float] = None,
         fill: Optional[str] = None,
+        fill_opacity: float = 1.0,
+        fill_gradient: Optional[Sequence[str]] = None,
+        gradient_orient: str = "v",
         border: Optional[str] = "#94A3B8",
         line_width: float = 1.2,
         dashed: bool = False,
         rounded: bool = True,
         corner_radius: float = 600.0,
         shadow: bool = False,
+        shape: str = "rect",
         layer: str = "background",
         label: Optional[str] = None,
         label_pos: str = "auto",
         label_color: str = "black",
         label_size: Optional[float] = None,
         label_bold: bool = True,
+        header_bar: Optional[str] = None,
+        header_bg: str = "#1E3A8A",
+        header_color: str = "#FFFFFF",
+        header_size: Optional[float] = None,
+        header_bold: bool = True,
+        header_align: str = "left",
+        font: Optional[str] = None,
+        font_family: Optional[str] = None,
         name: Optional[str] = None,
         semantic_role: Optional[str] = None,
         tags: Optional[Sequence[str]] = None,
         auto_chem: bool = True,
         literal: bool = False,
     ) -> ItemHandle:
-        """Draw a rounded or plain vector box/card/mask with explicit layer semantics ('background'|'foreground'|'mask')."""
+        """Draw a rounded/plain card, oval backdrop, gradient panel, or header-bar card."""
         px = float(padding if pad_x is None else pad_x)
         py = float(padding if pad_y is None else pad_y)
         norm_layer = str(layer or "background").strip().lower()
@@ -3353,6 +5689,7 @@ class Canvas:
         elif norm_layer in ("fg", "front"):
             norm_layer = "foreground"
 
+        eff_font = normalize_font_name(font_family if font_family is not None else font)
         lbl_sz = float(label_size if label_size is not None else (self.caption_size if norm_layer == "mask" else max(11.0, self.caption_size - 1.0)))
         lbl_col = normalize_hex_color(label_color)
         lbl_spans = (
@@ -3361,12 +5698,34 @@ class Canvas:
                 default_color=lbl_col,
                 default_size=lbl_sz,
                 default_bold=label_bold,
+                default_font=eff_font,
                 auto_chem=auto_chem,
                 literal=literal,
             )
             if (label is not None and str(label).strip())
             else None
         )
+
+        hb_text = str(header_bar).strip() if (header_bar is not None and str(header_bar).strip()) else None
+        hb_sz = float(header_size if header_size is not None else max(10.5, lbl_sz))
+        hb_col = normalize_hex_color(header_color)
+        hb_spans = (
+            parse_workbench_text(
+                hb_text,
+                default_color=hb_col,
+                default_size=hb_sz,
+                default_bold=header_bold,
+                default_font=eff_font,
+                auto_chem=auto_chem,
+                literal=literal,
+            )
+            if hb_text
+            else None
+        )
+        hb_tw, hb_th, hb_bar_h = 0.0, 0.0, 0.0
+        if hb_spans is not None:
+            hb_tw, hb_th = measure_rich_spans(hb_spans, default_size=hb_sz)
+            hb_bar_h = max(21.0, hb_th + 10.0)
 
         eff_lpos = str(label_pos or "auto").strip().lower()
         if eff_lpos == "auto":
@@ -3384,11 +5743,13 @@ class Canvas:
             if not t_list:
                 raise ValueError("Canvas.box(targets=...) requires at least one handle.")
             bbs = [self.resolve(t).bbox for t in t_list]
-            header_extra = (lbl_th + 10.0) if (lbl_spans is not None and eff_lpos in ("top_left", "top_center")) else 0.0
+            header_extra = hb_bar_h if hb_spans is not None else ((lbl_th + 10.0) if (lbl_spans is not None and eff_lpos in ("top_left", "top_center")) else 0.0)
             x0 = min(b[0] for b in bbs) - px
             y0 = min(b[1] for b in bbs) - py - header_extra
             x1 = max(b[2] for b in bbs) + px
             y1 = max(b[3] for b in bbs) + py
+            if hb_spans is not None:
+                x1 = max(x1, x0 + hb_tw + 22.0)
             if lbl_spans is not None and eff_lpos in ("top_left", "top_center"):
                 x1 = max(x1, x0 + lbl_tw + 18.0)
         elif at is not None:
@@ -3397,30 +5758,57 @@ class Canvas:
                 bw, bh = float(width), float(height)
             elif lbl_spans is not None:
                 bw = float(width) if width is not None else max(48.0, lbl_tw + 2.0 * px)
-                bh = float(height) if height is not None else max(22.0, lbl_th + 1.4 * py)
+                bh = float(height) if height is not None else max(22.0, lbl_th + 1.4 * py + hb_bar_h)
             else:
-                bw = float(width) if width is not None else 96.0
-                bh = float(height) if height is not None else 36.0
+                bw = float(width) if width is not None else max(96.0, hb_tw + 24.0)
+                bh = float(height) if height is not None else max(36.0, 28.0 + hb_bar_h)
             x0, y0, x1, y1 = cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh
         else:
             raise ValueError("Canvas.box requires targets=..., bounds=(x0,y0,x1,y1), or at=(cx,cy).")
 
         lbl_item: Optional[_TextItem] = None
         if lbl_spans is not None:
+            y_body0 = y0 + hb_bar_h
             if eff_lpos == "center":
                 lx = 0.5 * (x0 + x1)
-                ly = 0.5 * (y0 + y1) + 0.34 * lbl_sz
-                lbl_item = _TextItem(lbl_spans, lx, ly, just="Center", size=lbl_sz)
+                ly = 0.5 * (y_body0 + y1) + 0.34 * lbl_sz
+                lbl_item = _TextItem(lbl_spans, lx, ly, just="Center", size=lbl_sz, font_family=eff_font)
             elif eff_lpos == "top_center":
                 lx = 0.5 * (x0 + x1)
-                ly = y0 + lbl_th + 5.0
-                lbl_item = _TextItem(lbl_spans, lx, ly, just="Center", size=lbl_sz)
+                ly = y_body0 + lbl_th + 5.0
+                lbl_item = _TextItem(lbl_spans, lx, ly, just="Center", size=lbl_sz, font_family=eff_font)
             else:
                 lx = x0 + 9.0
-                ly = y0 + lbl_th + 5.0
-                lbl_item = _TextItem(lbl_spans, lx, ly, just="Left", size=lbl_sz)
+                ly = y_body0 + lbl_th + 5.0
+                lbl_item = _TextItem(lbl_spans, lx, ly, just="Left", size=lbl_sz, font_family=eff_font)
 
-        fill_hex = normalize_hex_color(fill) if fill else None
+        hb_obj: Optional[Dict[str, Any]] = None
+        if hb_spans is not None:
+            h_al = str(header_align or "left").strip().lower()
+            if h_al == "center":
+                hx = 0.5 * (x0 + x1)
+                h_just = "Center"
+            else:
+                hx = x0 + 10.0
+                h_just = "Left"
+            hy_mid = y0 + 0.5 * hb_bar_h + 0.34 * hb_sz
+            hb_obj = {
+                "y1": y0 + hb_bar_h,
+                "bg": normalize_hex_color(header_bg),
+                "text_item": _TextItem(
+                    hb_spans,
+                    hx,
+                    hy_mid,
+                    just=h_just,
+                    size=hb_sz,
+                    raw_content=hb_text,
+                    default_color=hb_col,
+                    default_bold=header_bold,
+                    font_family=eff_font,
+                ),
+            }
+
+        fill_hex = normalize_hex_color(fill) if fill else (normalize_hex_color(fill_gradient[0]) if fill_gradient else None)
         border_hex = normalize_hex_color(border) if border else None
         item_id = self._alloc_item_id("box", name)
         item = _BoxItem(
@@ -3429,14 +5817,19 @@ class Canvas:
             x1,
             y1,
             fill=fill_hex,
+            fill_opacity=fill_opacity,
+            fill_gradient=fill_gradient,
+            gradient_orient=gradient_orient,
             border=border_hex,
             line_width=line_width,
             dashed=dashed,
             rounded=rounded,
             corner_radius=corner_radius,
             shadow=shadow,
+            shape=shape,
             layer=norm_layer,
             label_item=lbl_item,
+            header_bar=hb_obj,
             name=name,
             item_id=item_id,
             semantic_role=semantic_role,
@@ -3814,6 +6207,7 @@ class Canvas:
                         "label_dy_below": float(it.label_dy_below),
                         "shafts": shafts_ser,
                         "labels": [lb.to_dict() for lb in it.labels],
+                        "badges": [copy.deepcopy(bd) for bd in it.badges],
                         "cross_lines": [
                             [float(x1), float(y1), float(x2), float(y2), str(col), float(lw)]
                             for x1, y1, x2, y2, col, lw in it.cross_lines
@@ -3837,6 +6231,7 @@ class Canvas:
                         "tail_type": it.tail_type,
                         "dashed": bool(it.dashed),
                         "labels": [lb.to_dict() for lb in it.labels],
+                        "badges": [copy.deepcopy(bd) for bd in it.badges],
                         "color": it.color,
                         "line_width": float(it.line_width),
                         "head_size": int(it.head_size),
@@ -3860,13 +6255,27 @@ class Canvas:
                         "dashed": bool(it.dashed),
                         "span_canvas": bool(it.span_canvas),
                         "span_pad": float(it.span_pad),
+                        "label_text": it.label_text,
+                        "label_pos": it.label_pos,
+                        "label_color": it.label_color,
+                        "label_size": float(it.label_size),
+                        "label_bold": bool(it.label_bold),
+                        "label_pad": float(it.label_pad),
+                        "pill": bool(it.pill),
+                        "pill_fill": it.pill_fill,
+                        "pill_border": it.pill_border,
+                        "font_family": it.font_family,
                     }
                 )
+            elif isinstance(it, _ImageItem):
+                objects_out.append(it.to_dict())
             elif isinstance(it, _BoxItem):
                 objects_out.append(it.to_dict())
             elif isinstance(it, _SphereItem):
                 objects_out.append(it.to_dict())
             elif isinstance(it, _TableItem):
+                objects_out.append(it.to_dict())
+            elif isinstance(it, _VectorDrawingItem):
                 objects_out.append(it.to_dict())
 
         groups_out: List[Dict[str, Any]] = []
@@ -4015,6 +6424,7 @@ class Canvas:
                     shafts=shafts,
                     labels=labels,
                     cross_lines=cross,
+                    badges=obj.get("badges"),
                     name=oname,
                     item_id=item_id,
                     semantic_role=orole,
@@ -4048,6 +6458,7 @@ class Canvas:
                     tail_type=str(obj.get("tail_type", "")),
                     dashed=bool(obj.get("dashed", False)),
                     labels=[_TextItem.from_dict(ld) for ld in (obj.get("labels") or [])],
+                    badges=obj.get("badges"),
                     color=str(obj.get("color", "#000000")),
                     line_width=float(obj.get("line_width", 1.35)),
                     head_size=int(obj.get("head_size", 800)),
@@ -4069,11 +6480,24 @@ class Canvas:
                     dashed=bool(obj.get("dashed", False)),
                     span_canvas=bool(obj.get("span_canvas", False)),
                     span_pad=float(obj.get("span_pad", 0.0)),
+                    label_text=obj.get("label_text"),
+                    label_pos=str(obj.get("label_pos", "center")),
+                    label_color=obj.get("label_color"),
+                    label_size=float(obj.get("label_size", 11.0)),
+                    label_bold=bool(obj.get("label_bold", True)),
+                    label_pad=float(obj.get("label_pad", 8.0)),
+                    pill=bool(obj.get("pill", False)),
+                    pill_fill=obj.get("pill_fill"),
+                    pill_border=obj.get("pill_border"),
+                    font_family=obj.get("font_family"),
                     name=oname,
                     item_id=item_id,
                     semantic_role=orole,
                     tags=otags,
                 )
+            elif otype == "image":
+                item_id = oid or cv._alloc_item_id("image", oname)
+                item = _ImageItem.from_dict(obj, item_id=item_id)
             elif otype == "box":
                 item_id = oid or cv._alloc_item_id("box", oname)
                 item = _BoxItem.from_dict(obj, item_id=item_id)
@@ -4083,6 +6507,9 @@ class Canvas:
             elif otype == "table":
                 item_id = oid or cv._alloc_item_id("table", oname)
                 item = _TableItem.from_dict(obj, item_id=item_id)
+            elif otype == "vector_drawing":
+                item_id = oid or cv._alloc_item_id("vector_drawing", oname)
+                item = _VectorDrawingItem.from_dict(obj, item_id=item_id)
             else:
                 raise ValueError(f"Unsupported canvas document object type {otype!r}.")
 
@@ -4450,6 +6877,7 @@ class Canvas:
                 page_h = max(eff_frame_h, page_h)
 
         color_table = ColorTable()
+        font_table = FontTable()
         id_ctr = [100]
         z_ctr = [1]
 
@@ -4499,7 +6927,7 @@ class Canvas:
             elif any("\n" in sp.text for sp in ti.spans):
                 attrs["LineHeight"] = "auto"
             t_el = ET.Element("t", attrs)
-            spans_to_s_elements(t_el, ti.spans, color_table, default_size=ti.size)
+            spans_to_s_elements(t_el, ti.spans, color_table, default_size=ti.size, font_table=font_table)
             return t_el
 
         def emit_line_elem(
@@ -4511,6 +6939,8 @@ class Canvas:
             color_hex: str,
             line_width: float,
             dashed: bool = False,
+            wavy: bool = False,
+            layer: Optional[str] = None,
         ) -> ET.Element:
             cidx = color_table.register(color_hex)
             attrs: Dict[str, str] = {
@@ -4521,23 +6951,197 @@ class Canvas:
                 "color": str(cidx),
                 "LineWidth": f"{line_width:.2f}",
             }
-            if dashed:
+            if wavy:
+                attrs["LineType"] = "Wavy"
+            elif dashed:
                 attrs["LineType"] = "Dashed"
+            if layer:
+                attrs["ChemSmithLayer"] = str(layer)
             return ET.Element("graphic", attrs)
+
+        def emit_badge_elems(badges: Sequence[Dict[str, Any]]) -> None:
+            for bd in badges:
+                bx, by = float(bd["x"]) + dx, float(bd["y"]) + dy
+                rx_b, ry_b = float(bd["rx"]), float(bd["ry"])
+                f_idx = color_table.register(str(bd.get("fill", "#111827")))
+                if str(bd.get("style", "circle")) == "pill":
+                    bb_b = f"{bx - rx_b:.2f} {by - ry_b:.2f} {bx + rx_b:.2f} {by + ry_b:.2f}"
+                    page_fg.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Rectangle",
+                                "RectangleType": "RoundEdge Filled",
+                                "FillType": "Solid",
+                                "CornerRadius": "900",
+                                "BoundingBox": bb_b,
+                                "color": str(f_idx),
+                                "LineWidth": "0.00",
+                                "ChemSmithLayer": "badge",
+                            },
+                        )
+                    )
+                    if bd.get("border"):
+                        b_idx = color_table.register(str(bd["border"]))
+                        page_fg.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Rectangle",
+                                    "RectangleType": "RoundEdge",
+                                    "CornerRadius": "900",
+                                    "BoundingBox": bb_b,
+                                    "color": str(b_idx),
+                                    "LineWidth": f"{float(bd.get('line_width', 1.0)):.2f}",
+                                    "ChemSmithLayer": "badge",
+                                },
+                            )
+                        )
+                else:
+                    bb_b = f"{bx - rx_b:.2f} {by - ry_b:.2f} {bx + rx_b:.2f} {by + ry_b:.2f}"
+                    page_fg.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Oval",
+                                "OvalType": "Circle Filled",
+                                "FillType": "Solid",
+                                "FillOpacity": "1.0",
+                                "Center3D": f"{bx:.2f} {by:.2f} 0",
+                                "MajorAxisEnd3D": f"{bx + rx_b:.2f} {by:.2f} 0",
+                                "MinorAxisEnd3D": f"{bx:.2f} {by + ry_b:.2f} 0",
+                                "BoundingBox": bb_b,
+                                "color": str(f_idx),
+                                "LineWidth": "0.00",
+                                "ChemSmithLayer": "badge",
+                            },
+                        )
+                    )
+                    if bd.get("border"):
+                        b_idx = color_table.register(str(bd["border"]))
+                        page_fg.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Oval",
+                                    "OvalType": "Circle",
+                                    "Center3D": f"{bx:.2f} {by:.2f} 0",
+                                    "MajorAxisEnd3D": f"{bx + rx_b:.2f} {by:.2f} 0",
+                                    "MinorAxisEnd3D": f"{bx:.2f} {by + ry_b:.2f} 0",
+                                    "BoundingBox": bb_b,
+                                    "color": str(b_idx),
+                                    "LineWidth": f"{float(bd.get('line_width', 1.0)):.2f}",
+                                    "ChemSmithLayer": "badge",
+                                },
+                            )
+                        )
+                b_sz = float(bd.get("size", 9.5))
+                b_col = str(bd.get("color", "#FFFFFF"))
+                b_sp = parse_workbench_text(str(bd.get("text", "")), default_color=b_col, default_bold=bool(bd.get("bold", True)), default_size=b_sz, auto_chem=True)
+                b_ti = _TextItem(b_sp, float(bd["x"]), float(bd["y"]) + 0.34 * b_sz, just="Center", size=b_sz)
+                page_fg.append(emit_text_elem(b_ti))
 
         for it in self._items:
             if isinstance(it, _DividerItem):
-                page_bg.append(
-                    emit_line_elem(
-                        it.x0,
-                        it.y0,
-                        it.x1,
-                        it.y1,
-                        color_hex=it.color,
-                        line_width=it.line_width,
-                        dashed=it.dashed,
+                lay_dv = it._compute_label_layout()
+                if lay_dv is not None:
+                    for seg in lay_dv["segments"]:
+                        page_bg.append(
+                            emit_line_elem(
+                                seg[0],
+                                seg[1],
+                                seg[2],
+                                seg[3],
+                                color_hex=it.color,
+                                line_width=it.line_width,
+                                dashed=it.dashed,
+                            )
+                        )
+                    if lay_dv["pill_box"] is not None:
+                        px0, py0, px1, py1 = lay_dv["pill_box"]
+                        bb_p = f"{px0 + dx:.2f} {py0 + dy:.2f} {px1 + dx:.2f} {py1 + dy:.2f}"
+                        if it.pill_fill:
+                            pfc = color_table.register(it.pill_fill)
+                            page_bg.append(
+                                ET.Element(
+                                    "graphic",
+                                    {
+                                        "id": alloc_id(),
+                                        "Z": alloc_z(),
+                                        "GraphicType": "Rectangle",
+                                        "RectangleType": "RoundEdge Filled",
+                                        "FillType": "Solid",
+                                        "CornerRadius": "900",
+                                        "BoundingBox": bb_p,
+                                        "color": str(pfc),
+                                        "LineWidth": "0.00",
+                                    },
+                                )
+                            )
+                        if it.pill_border:
+                            pbc = color_table.register(it.pill_border)
+                            page_mid.append(
+                                ET.Element(
+                                    "graphic",
+                                    {
+                                        "id": alloc_id(),
+                                        "Z": alloc_z(),
+                                        "GraphicType": "Rectangle",
+                                        "RectangleType": "RoundEdge",
+                                        "CornerRadius": "900",
+                                        "BoundingBox": bb_p,
+                                        "color": str(pbc),
+                                        "LineWidth": f"{max(0.85, it.line_width):.2f}",
+                                    },
+                                )
+                            )
+                    page_fg.append(emit_text_elem(lay_dv["text_item"]))
+                else:
+                    page_bg.append(
+                        emit_line_elem(
+                            it.x0,
+                            it.y0,
+                            it.x1,
+                            it.y1,
+                            color_hex=it.color,
+                            line_width=it.line_width,
+                            dashed=it.dashed,
+                        )
                     )
-                )
+            elif isinstance(it, _ImageItem):
+                img_bucket = page_bg if it.layer == "background" else page_mid
+                bc_hex = it.border or "#CBD5E1"
+                bc_idx = color_table.register(bc_hex)
+                img_attrs: Dict[str, str] = {
+                    "id": alloc_id(),
+                    "Z": alloc_z(),
+                    "GraphicType": "Rectangle",
+                    "FillType": "None",
+                    "BoundingBox": f"{it.x0 + dx:.2f} {it.y0 + dy:.2f} {it.x1 + dx:.2f} {it.y1 + dy:.2f}",
+                    "color": str(bc_idx),
+                    "LineWidth": f"{it.border_width:.2f}" if it.border else "0.00",
+                    "ChemSmithImagePath": it.path,
+                    "ChemSmithImageClip": it.clip,
+                    "ChemSmithImageRx": f"{it.corner_radius:.2f}",
+                    "ChemSmithImageOpacity": f"{it.opacity:.3f}",
+                    "ChemSmithImageLayer": it.layer,
+                }
+                if it.border:
+                    img_attrs["ChemSmithImageBorder"] = it.border
+                    img_attrs["ChemSmithImageBorderWidth"] = f"{it.border_width:.2f}"
+                img_bucket.append(ET.Element("graphic", img_attrs))
+                if it.caption_item is not None:
+                    page_fg.append(emit_text_elem(it.caption_item))
+                if it.symbol_item is not None:
+                    page_fg.append(emit_text_elem(it.symbol_item))
             elif isinstance(it, _MolItem):
                 bgs, frag, fgs = it.mol.to_xml_elements(alloc_id, alloc_z, color_table, dx=dx, dy=dy)
                 page_bg.extend(bgs)
@@ -4571,6 +7175,38 @@ class Canvas:
                     cidx = color_table.register(sh["color"])
                     tx, ty = sh["tail"]
                     hx, hy = sh["head"]
+                    if sh.get("wavy") or str(sh.get("line_type", "")).lower() == "wavy":
+                        dx_w, dy_w = hx - tx, hy - ty
+                        L_w = math.hypot(dx_w, dy_w) or 1.0
+                        ux_w, uy_w = dx_w / L_w, dy_w / L_w
+                        head_trim = min(7.0, 0.35 * L_w)
+                        wx2, wy2 = hx - ux_w * head_trim, hy - uy_w * head_trim
+                        page_mid.append(
+                            emit_line_elem(
+                                tx,
+                                ty,
+                                wx2,
+                                wy2,
+                                color_hex=sh["color"],
+                                line_width=float(sh.get("line_width", 1.4)),
+                                wavy=True,
+                            )
+                        )
+                        a_attr_w: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "Tail3D": f"{wx2 + dx:.2f} {wy2 + dy:.2f} 0",
+                            "Head3D": f"{hx + dx:.2f} {hy + dy:.2f} 0",
+                            "ArrowheadHead": sh.get("head_type", "Full"),
+                            "ArrowheadType": "Solid",
+                            "HeadSize": str(int(sh.get("head_size", 850))),
+                            "HeadCenterSize": "750",
+                            "HeadWidth": "300",
+                            "LineWidth": f"{float(sh.get('line_width', 1.4)):.2f}",
+                            "color": str(cidx),
+                        }
+                        page_mid.append(ET.Element("arrow", a_attr_w))
+                        continue
                     a_attr: Dict[str, str] = {
                         "id": alloc_id(),
                         "Z": alloc_z(),
@@ -4595,6 +7231,8 @@ class Canvas:
                     page_mid.append(
                         emit_line_elem(cx1, cy1, cx2, cy2, color_hex=c_hex, line_width=c_lw)
                     )
+                if it.badges:
+                    emit_badge_elems(it.badges)
                 for lb in it.labels:
                     page_fg.append(emit_text_elem(lb))
             elif isinstance(it, _CurvedArrowItem):
@@ -4623,51 +7261,144 @@ class Canvas:
                 if it.dashed:
                     a_attr["LineType"] = "Dashed"
                 page_mid.append(ET.Element("arrow", a_attr))
+                if it.badges:
+                    emit_badge_elems(it.badges)
                 for lb in it.labels:
                     page_fg.append(emit_text_elem(lb))
             elif isinstance(it, _TextItem):
                 page_fg.append(emit_text_elem(it))
             elif isinstance(it, _BoxItem):
                 target_bucket = page_bg if it.layer == "background" else page_fg
+                layer_tag = "bg" if it.layer == "background" else ("badge" if it.layer == "mask" else "foreground")
                 bb_str = (
                     f"{it.x0 + dx:.2f} {it.y0 + dy:.2f} "
                     f"{it.x1 + dx:.2f} {it.y1 + dy:.2f}"
                 )
-                if it.fill:
-                    fcidx = color_table.register(it.fill)
-                    f_attr: Dict[str, str] = {
-                        "id": alloc_id(),
-                        "Z": alloc_z(),
-                        "GraphicType": "Rectangle",
-                        "FillType": "Solid",
-                        "BoundingBox": bb_str,
-                        "color": str(fcidx),
-                        "LineWidth": "0.00",
-                    }
-                    if it.rounded:
-                        f_attr["RectangleType"] = "RoundEdge Filled"
-                        f_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
-                    elif it.shadow:
-                        f_attr["RectangleType"] = "Shadow Filled"
-                    target_bucket.append(ET.Element("graphic", f_attr))
-                if it.border and it.line_width > 0.0:
-                    bcidx = color_table.register(it.border)
-                    b_attr: Dict[str, str] = {
-                        "id": alloc_id(),
-                        "Z": alloc_z(),
-                        "GraphicType": "Rectangle",
-                        "BoundingBox": bb_str,
-                        "color": str(bcidx),
-                        "LineWidth": f"{it.line_width:.2f}",
-                    }
-                    if it.rounded:
-                        b_attr["RectangleType"] = "RoundEdge"
-                        b_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
-                    elif it.shadow:
-                        b_attr["RectangleType"] = "Shadow"
-                    if it.dashed:
-                        b_attr["LineType"] = "Dashed"
-                    target_bucket.append(ET.Element("graphic", b_attr))
+                if it.shape == "oval":
+                    ocx = 0.5 * (it.x0 + it.x1) + dx
+                    ocy = 0.5 * (it.y0 + it.y1) + dy
+                    orx = 0.5 * (it.x1 - it.x0)
+                    ory = 0.5 * (it.y1 - it.y0)
+                    if it.fill:
+                        fcidx = color_table.register(it.fill)
+                        target_bucket.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Oval",
+                                    "OvalType": "Circle Filled",
+                                    "FillType": "Solid",
+                                    "FillOpacity": f"{it.fill_opacity:.3f}",
+                                    "Center3D": f"{ocx:.2f} {ocy:.2f} 0",
+                                    "MajorAxisEnd3D": f"{ocx + orx:.2f} {ocy:.2f} 0",
+                                    "MinorAxisEnd3D": f"{ocx:.2f} {ocy + ory:.2f} 0",
+                                    "BoundingBox": bb_str,
+                                    "color": str(fcidx),
+                                    "LineWidth": "0.00",
+                                    "ChemSmithLayer": layer_tag,
+                                },
+                            )
+                        )
+                    if it.border and it.line_width > 0.0:
+                        bcidx = color_table.register(it.border)
+                        ov_b_attr: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Oval",
+                            "OvalType": "Circle",
+                            "Center3D": f"{ocx:.2f} {ocy:.2f} 0",
+                            "MajorAxisEnd3D": f"{ocx + orx:.2f} {ocy:.2f} 0",
+                            "MinorAxisEnd3D": f"{ocx:.2f} {ocy + ory:.2f} 0",
+                            "BoundingBox": bb_str,
+                            "color": str(bcidx),
+                            "LineWidth": f"{it.line_width:.2f}",
+                            "ChemSmithLayer": layer_tag,
+                        }
+                        if it.dashed:
+                            ov_b_attr["LineType"] = "Dashed"
+                        target_bucket.append(ET.Element("graphic", ov_b_attr))
+                else:
+                    if it.fill or it.fill_gradient:
+                        fcidx = color_table.register(it.fill or it.fill_gradient[0])
+                        f_attr: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Rectangle",
+                            "FillType": "Solid",
+                            "BoundingBox": bb_str,
+                            "color": str(fcidx),
+                            "LineWidth": "0.00",
+                            "ChemSmithLayer": layer_tag,
+                        }
+                        if it.fill_opacity < 0.999:
+                            f_attr["FillOpacity"] = f"{it.fill_opacity:.3f}"
+                        if it.fill_gradient:
+                            f_attr["ChemSmithGradient"] = ",".join(it.fill_gradient)
+                            f_attr["ChemSmithGradientOrient"] = it.gradient_orient
+                        if it.rounded:
+                            f_attr["RectangleType"] = "RoundEdge Filled"
+                            f_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
+                        elif it.shadow:
+                            f_attr["RectangleType"] = "Shadow Filled"
+                        target_bucket.append(ET.Element("graphic", f_attr))
+                    if it.header_bar is not None:
+                        hy1_abs = float(it.header_bar["y1"]) + dy
+                        hbc_idx = color_table.register(str(it.header_bar["bg"]))
+                        hb_top_attr: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Rectangle",
+                            "FillType": "Solid",
+                            "BoundingBox": f"{it.x0 + dx:.2f} {it.y0 + dy:.2f} {it.x1 + dx:.2f} {hy1_abs:.2f}",
+                            "color": str(hbc_idx),
+                            "LineWidth": "0.00",
+                            "ChemSmithLayer": layer_tag,
+                        }
+                        if it.rounded:
+                            hb_top_attr["RectangleType"] = "RoundEdge Filled"
+                            hb_top_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
+                        target_bucket.append(ET.Element("graphic", hb_top_attr))
+                        if it.rounded and (hy1_abs - (it.y0 + dy)) > 8.0:
+                            # Square off only the lower seam of the top header bar
+                            sq_y0 = max(it.y0 + dy + 4.0, hy1_abs - 6.0)
+                            target_bucket.append(
+                                ET.Element(
+                                    "graphic",
+                                    {
+                                        "id": alloc_id(),
+                                        "Z": alloc_z(),
+                                        "GraphicType": "Rectangle",
+                                        "FillType": "Solid",
+                                        "BoundingBox": f"{it.x0 + dx:.2f} {sq_y0:.2f} {it.x1 + dx:.2f} {hy1_abs:.2f}",
+                                        "color": str(hbc_idx),
+                                        "LineWidth": "0.00",
+                                        "ChemSmithLayer": layer_tag,
+                                    },
+                                )
+                            )
+                        if isinstance(it.header_bar.get("text_item"), _TextItem):
+                            page_fg.append(emit_text_elem(it.header_bar["text_item"]))
+                    if it.border and it.line_width > 0.0:
+                        bcidx = color_table.register(it.border)
+                        b_attr: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Rectangle",
+                            "BoundingBox": bb_str,
+                            "color": str(bcidx),
+                            "LineWidth": f"{it.line_width:.2f}",
+                            "ChemSmithLayer": layer_tag,
+                        }
+                        if it.rounded:
+                            b_attr["RectangleType"] = "RoundEdge"
+                            b_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
+                        elif it.shadow:
+                            b_attr["RectangleType"] = "Shadow"
+                        if it.dashed:
+                            b_attr["LineType"] = "Dashed"
+                        target_bucket.append(ET.Element("graphic", b_attr))
                 if it.label_item is not None:
                     page_fg.append(emit_text_elem(it.label_item))
             elif isinstance(it, _SphereItem):
@@ -4749,6 +7480,257 @@ class Canvas:
                     )
                 for t_cell in it.texts:
                     page_fg.append(emit_text_elem(t_cell))
+                for m_cell in it.mols:
+                    mbgs, mfrag, mfgs = m_cell.to_xml_elements(alloc_id, alloc_z, color_table, dx=dx, dy=dy)
+                    page_bg.extend(mbgs)
+                    page_mid.append(mfrag)
+                    page_fg.extend(mfgs)
+            elif isinstance(it, _VectorDrawingItem):
+                def _poly_to_cdx_curve_pts_str(pts_list: Sequence[Tuple[float, float]]) -> str:
+                    """Encode a closed polygon in native ChemDraw 3*N node-triplet format (in, anchor, out)."""
+                    out_pts: List[Tuple[float, float]] = []
+                    for pt_v in pts_list:
+                        vx, vy = float(pt_v[0]) + dx, float(pt_v[1]) + dy
+                        out_pts.extend([(vx, vy), (vx, vy), (vx, vy)])
+                    return " ".join(f"{px_v:.2f} {py_v:.2f}" for px_v, py_v in out_pts)
+
+                def _cubic_to_cdx_curve_pts_str(pts_list: Sequence[Tuple[float, float]]) -> str:
+                    """Convert cubic Bezier control points (3*k+1) or existing 3*N triplets to native ChemDraw 3*N triplets."""
+                    shifted = [(float(px_c) + dx, float(py_c) + dy) for px_c, py_c in pts_list]
+                    n_in = len(shifted)
+                    if n_in >= 6 and n_in % 3 == 0:
+                        triplets = shifted
+                    elif n_in >= 4 and (n_in - 1) % 3 == 0:
+                        k_segs = (n_in - 1) // 3
+                        triplets = [shifted[0], shifted[0], shifted[1]]
+                        for seg_i in range(1, k_segs):
+                            base_i = 3 * seg_i
+                            triplets.extend([shifted[base_i - 1], shifted[base_i], shifted[base_i + 1]])
+                        triplets.extend([shifted[-2], shifted[-1], shifted[-1]])
+                    else:
+                        triplets = []
+                        for vx, vy in shifted:
+                            triplets.extend([(vx, vy), (vx, vy), (vx, vy)])
+                    return " ".join(f"{px_v:.2f} {py_v:.2f}" for px_v, py_v in triplets)
+
+                for r in it.rects:
+                    rx0, ry0, rx1, ry1 = float(r["x0"]) + dx, float(r["y0"]) + dy, float(r["x1"]) + dx, float(r["y1"]) + dy
+                    bb_r = f"{min(rx0, rx1):.2f} {min(ry0, ry1):.2f} {max(rx0, rx1):.2f} {max(ry0, ry1):.2f}"
+                    rlay = str(r.get("layer", "mid") or "mid").strip().lower()
+                    rbucket = page_fg if rlay == "foreground" else (page_bg if rlay == "bg" else page_mid)
+                    cl_r = rlay if rlay in ("bg", "mid", "foreground", "badge") else "mid"
+                    if r.get("fill") or r.get("fill_gradient"):
+                        fc_r = color_table.register(str(r.get("fill") or r["fill_gradient"][0]))
+                        ra: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Rectangle",
+                            "FillType": "Solid",
+                            "BoundingBox": bb_r,
+                            "color": str(fc_r),
+                            "LineWidth": "0.00",
+                            "ChemSmithLayer": cl_r,
+                        }
+                        if float(r.get("fill_opacity", 1.0)) < 0.999:
+                            ra["FillOpacity"] = f"{float(r['fill_opacity']):.3f}"
+                        if r.get("fill_gradient"):
+                            ra["ChemSmithGradient"] = ",".join(str(c) for c in r["fill_gradient"])
+                            ra["ChemSmithGradientOrient"] = str(r.get("gradient_orient", "h"))
+                        if r.get("rounded"):
+                            ra["RectangleType"] = "RoundEdge Filled"
+                            ra["CornerRadius"] = str(int(round(float(r.get("corner_radius", 400)))))
+                        rbucket.append(ET.Element("graphic", ra))
+                    if r.get("stroke") and float(r.get("line_width", 1.0)) > 0.0:
+                        sc_r = color_table.register(str(r["stroke"]))
+                        sa: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Rectangle",
+                            "BoundingBox": bb_r,
+                            "color": str(sc_r),
+                            "LineWidth": f"{float(r.get('line_width', 1.0)):.2f}",
+                            "ChemSmithLayer": cl_r,
+                        }
+                        if r.get("rounded"):
+                            sa["RectangleType"] = "RoundEdge"
+                            sa["CornerRadius"] = str(int(round(float(r.get("corner_radius", 400)))))
+                        if r.get("dashed"):
+                            sa["LineType"] = "Dashed"
+                        rbucket.append(ET.Element("graphic", sa))
+                for o in it.ovals:
+                    ocx, ocy = float(o["cx"]) + dx, float(o["cy"]) + dy
+                    orx, ory = float(o["rx"]), float(o["ry"])
+                    bb_o = f"{ocx - orx:.2f} {ocy - ory:.2f} {ocx + orx:.2f} {ocy + ory:.2f}"
+                    olay = str(o.get("layer", "foreground") or "foreground").strip().lower()
+                    obucket = page_bg if olay == "bg" else (page_mid if olay == "mid" else page_fg)
+                    cl_o = olay if olay in ("bg", "mid", "foreground", "badge") else "foreground"
+                    if o.get("fill"):
+                        fc_o = color_table.register(str(o["fill"]))
+                        is_sh_o = bool(o.get("gradient_sphere", False))
+                        oa: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Orbital" if is_sh_o else "Oval",
+                            "OvalType": "Circle Shaded" if is_sh_o else "Circle Filled",
+                            "FillType": "Shaded" if is_sh_o else "Solid",
+                            "Center3D": f"{ocx:.2f} {ocy:.2f} 0",
+                            "MajorAxisEnd3D": f"{ocx + orx:.2f} {ocy:.2f} 0",
+                            "MinorAxisEnd3D": f"{ocx:.2f} {ocy + ory:.2f} 0",
+                            "BoundingBox": bb_o,
+                            "color": str(fc_o),
+                            "LineWidth": "0.00",
+                            "ChemSmithLayer": cl_o,
+                        }
+                        if is_sh_o:
+                            oa["OrbitalType"] = "sShaded"
+                        if float(o.get("fill_opacity", 1.0)) < 0.999:
+                            oa["FillOpacity"] = f"{float(o['fill_opacity']):.3f}"
+                        obucket.append(ET.Element("graphic", oa))
+                    if o.get("stroke") and float(o.get("line_width", 1.0)) > 0.0:
+                        sc_o = color_table.register(str(o["stroke"]))
+                        osa: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "GraphicType": "Oval",
+                            "OvalType": "Circle",
+                            "Center3D": f"{ocx:.2f} {ocy:.2f} 0",
+                            "MajorAxisEnd3D": f"{ocx + orx:.2f} {ocy:.2f} 0",
+                            "MinorAxisEnd3D": f"{ocx:.2f} {ocy + ory:.2f} 0",
+                            "BoundingBox": bb_o,
+                            "color": str(sc_o),
+                            "LineWidth": f"{float(o.get('line_width', 1.0)):.2f}",
+                            "ChemSmithLayer": cl_o,
+                        }
+                        if o.get("dashed"):
+                            osa["LineType"] = "Dashed"
+                        obucket.append(ET.Element("graphic", osa))
+                for p in it.polygons:
+                    pts_p = p.get("points") or ()
+                    if len(pts_p) < 2:
+                        continue
+                    closed_p = bool(p.get("closed", True))
+                    play = str(p.get("layer", "foreground") or "foreground").strip().lower()
+                    pbucket = page_bg if play == "bg" else (page_mid if play == "mid" else page_fg)
+                    if not closed_p or len(pts_p) == 2:
+                        sc_p = str(p.get("stroke") or p.get("color") or "#000000")
+                        lw_p = float(p.get("line_width", 1.3))
+                        ln_lay = "foreground" if play == "foreground" else None
+                        for pi_l in range(len(pts_p) - 1):
+                            pbucket.append(
+                                emit_line_elem(
+                                    float(pts_p[pi_l][0]), float(pts_p[pi_l][1]),
+                                    float(pts_p[pi_l + 1][0]), float(pts_p[pi_l + 1][1]),
+                                    color_hex=sc_p, line_width=lw_p, layer=ln_lay,
+                                )
+                            )
+                        continue
+                    cpts_str = _poly_to_cdx_curve_pts_str(pts_p)
+                    xs_p = [float(px_p) + dx for px_p, _ in pts_p]
+                    ys_p = [float(py_p) + dy for _, py_p in pts_p]
+                    bb_p = f"{min(xs_p):.2f} {min(ys_p):.2f} {max(xs_p):.2f} {max(ys_p):.2f}"
+                    cl_p = play if play in ("bg", "mid", "foreground", "arrow", "badge") else "foreground"
+                    if p.get("fill"):
+                        fc_p = color_table.register(str(p["fill"]))
+                        pa: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "Closed": "yes",
+                            "CurveType": "129",
+                            "FillType": "Solid",
+                            "ArrowheadType": "Solid",
+                            "FillOpacity": f"{float(p.get('fill_opacity', 1.0)):.3f}",
+                            "CurvePoints": cpts_str,
+                            "BoundingBox": bb_p,
+                            "color": str(fc_p),
+                            "LineWidth": "0.00",
+                            "ChemSmithLayer": cl_p,
+                        }
+                        pbucket.append(ET.Element("curve", pa))
+                    if p.get("stroke") and float(p.get("line_width", 1.0)) > 0.0:
+                        sc_p = color_table.register(str(p["stroke"]))
+                        pbucket.append(
+                            ET.Element(
+                                "curve",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "Closed": "yes",
+                                    "CurveType": "1",
+                                    "FillType": "None",
+                                    "ArrowheadType": "Solid",
+                                    "CurvePoints": cpts_str,
+                                    "BoundingBox": bb_p,
+                                    "color": str(sc_p),
+                                    "LineWidth": f"{float(p.get('line_width', 1.0)):.2f}",
+                                    "ChemSmithLayer": cl_p,
+                                },
+                            )
+                        )
+                for c in it.curves:
+                    pts_c = c.get("points") or ()
+                    if len(pts_c) >= 4:
+                        cc_idx = color_table.register(str(c.get("color", "#000000")))
+                        cpts_c = _cubic_to_cdx_curve_pts_str(pts_c)
+                        xs_c = [float(px_c) + dx for px_c, _ in pts_c]
+                        ys_c = [float(py_c) + dy for _, py_c in pts_c]
+                        c_attr: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "FillType": "None",
+                            "ArrowheadType": "Solid",
+                            "CurvePoints": cpts_c,
+                            "BoundingBox": f"{min(xs_c):.2f} {min(ys_c):.2f} {max(xs_c):.2f} {max(ys_c):.2f}",
+                            "color": str(cc_idx),
+                            "LineWidth": f"{float(c.get('line_width', 1.25)):.2f}",
+                            "ChemSmithLayer": "arrow",
+                        }
+                        if c.get("dashed"):
+                            c_attr["CurveType"] = "2"
+                            c_attr["LineType"] = "Dashed"
+                        page_mid.append(ET.Element("curve", c_attr))
+                for ln in it.lines:
+                    ln_l = str(ln.get("layer", "") or "").strip().lower()
+                    ln_b = page_fg if ln_l == "foreground" else page_mid
+                    ln_b.append(
+                        emit_line_elem(
+                            float(ln["x0"]),
+                            float(ln["y0"]),
+                            float(ln["x1"]),
+                            float(ln["y1"]),
+                            color_hex=str(ln.get("color", "#000000")),
+                            line_width=float(ln.get("line_width", 1.3)),
+                            dashed=bool(ln.get("dashed", False)),
+                            wavy=bool(ln.get("wavy", False)),
+                            layer=ln_l or None,
+                        )
+                    )
+                for ar in it.arrows:
+                    ac_idx = color_table.register(str(ar.get("color", "#000000")))
+                    tx_a, ty_a = float(ar["tail"][0]), float(ar["tail"][1])
+                    hx_a, hy_a = float(ar["head"][0]), float(ar["head"][1])
+                    ar_attr: Dict[str, str] = {
+                        "id": alloc_id(),
+                        "Z": alloc_z(),
+                        "Tail3D": f"{tx_a + dx:.2f} {ty_a + dy:.2f} 0",
+                        "Head3D": f"{hx_a + dx:.2f} {hy_a + dy:.2f} 0",
+                        "ArrowheadHead": str(ar.get("head_type", "Full")),
+                        "ArrowheadType": "Solid",
+                        "HeadSize": str(int(ar.get("head_size", 650))),
+                        "HeadCenterSize": "750",
+                        "HeadWidth": "300",
+                        "LineWidth": f"{float(ar.get('line_width', 1.3)):.2f}",
+                        "color": str(ac_idx),
+                    }
+                    if ar.get("tail_type"):
+                        ar_attr["ArrowheadTail"] = str(ar["tail_type"])
+                    page_mid.append(ET.Element("arrow", ar_attr))
+                for m_v in it.mols:
+                    vbgs, vfrag, vfgs = m_v.to_xml_elements(alloc_id, alloc_z, color_table, dx=dx, dy=dy)
+                    page_bg.extend(vbgs)
+                    page_mid.append(vfrag)
+                    page_fg.extend(vfgs)
+                for t_v in it.texts:
+                    page_fg.append(emit_text_elem(t_v))
 
         root = ET.Element(
             "CDXML",
@@ -4772,10 +7754,7 @@ class Canvas:
             },
         )
         root.append(color_table.to_xml_element())
-
-        ft = ET.SubElement(root, "fonttable")
-        ET.SubElement(ft, "font", {"id": "3", "charset": "iso-8859-1", "name": "Arial"})
-        ET.SubElement(ft, "font", {"id": "7", "charset": "x-mac-roman", "name": "Symbol"})
+        root.append(font_table.to_xml_element())
 
         page = ET.SubElement(
             root,

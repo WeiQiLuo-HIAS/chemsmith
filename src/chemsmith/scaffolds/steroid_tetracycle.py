@@ -531,6 +531,146 @@ class SteroidPlugin:
                     ):
                         protected_tail_ids.append(sub_id)
 
+        # 1b. Clean textbook 120-deg horizontal zigzag for classic acyclic C17 hydrocarbon side chains
+        # (e.g. cholesterol isooctyl tail C20(Me)-C22-C23-C24-C25(Me)2) so C20-Me never clashes with C18-Me.
+        c17_id = amap["C17"]
+        c17_exos = sorted(n for n in ir.neighbor_ids(c17_id) if n not in core_ids)
+        if len(c17_exos) == 1:
+            c20_id = c17_exos[0]
+            c20_air = ir.atom_by_id(c20_id)
+            if (
+                c20_air.element == "C"
+                and abs(bond_ord.get((c17_id, c20_id), 1.0) - 1.0) <= 1e-4
+                and not ir.has_non_closed_shell_features()
+            ):
+                # Collect entire acyclic substituent subtree rooted at c20_id
+                tail_nodes: Set[str] = set()
+                tail_queue = [c20_id]
+                has_ring_or_non_c = False
+                while tail_queue:
+                    cur_t = tail_queue.pop(0)
+                    if cur_t in tail_nodes:
+                        has_ring_or_non_c = True
+                        break
+                    tail_nodes.add(cur_t)
+                    if ir.atom_by_id(cur_t).element != "C":
+                        has_ring_or_non_c = True
+                        break
+                    for nb_t in ir.neighbor_ids(cur_t):
+                        if nb_t == c17_id:
+                            continue
+                        if nb_t in core_ids:
+                            has_ring_or_non_c = True
+                            break
+                        if nb_t not in tail_nodes:
+                            tail_queue.append(nb_t)
+                    if has_ring_or_non_c:
+                        break
+                # Verify pure tree (edges == nodes - 1) and length >= 4 carbons (e.g. >= butyl / isooctyl)
+                if not has_ring_or_non_c and len(tail_nodes) >= 4:
+                    tail_edges = sum(
+                        1
+                        for u in tail_nodes
+                        for v in ir.neighbor_ids(u)
+                        if v in tail_nodes and u < v
+                    )
+                    if tail_edges == len(tail_nodes) - 1:
+                        # Find longest path from c20_id inside tail_nodes
+                        def _longest_chain(u: str, parent: str) -> List[str]:
+                            children = [w for w in sorted(ir.neighbor_ids(u)) if w in tail_nodes and w != parent]
+                            if not children:
+                                return [u]
+                            best: List[str] = []
+                            for w in children:
+                                cand = _longest_chain(w, u)
+                                if len(cand) > len(best):
+                                    best = cand
+                            return [u] + best
+
+                        main_chain = _longest_chain(c20_id, c17_id)
+                        # Only handle clean aliphatic chains where every side branch off main_chain has <= 2 carbons
+                        branch_ok = True
+                        for m_idx, m_id in enumerate(main_chain):
+                            prev_m = c17_id if m_idx == 0 else main_chain[m_idx - 1]
+                            next_m = main_chain[m_idx + 1] if m_idx + 1 < len(main_chain) else None
+                            side_nbs = [w for w in ir.neighbor_ids(m_id) if w in tail_nodes and w not in (prev_m, next_m)]
+                            if len(side_nbs) > 2:
+                                branch_ok = False
+                                break
+                            for s_nb in side_nbs:
+                                sub_ch = _longest_chain(s_nb, m_id)
+                                if len(sub_ch) > 2:
+                                    branch_ok = False
+                                    break
+                            if not branch_ok:
+                                break
+                        if branch_ok and len(main_chain) >= 3:
+                            # Place C17 -> C20 at -30 deg (outward right-up, clear of C18-Me at C13 -90 deg),
+                            # then alternate +30 / -30 deg for a textbook 120-deg horizontal zigzag!
+                            c17_xy = coords[c17_id]
+                            ux0, uy0 = _uvec_deg(-30.0)
+                            coords[c20_id] = (c17_xy[0] + ux0 * bond_len, c17_xy[1] + uy0 * bond_len)
+                            # Re-verify C17 stereo display with updated C20 angle
+                            if c17_id in truth_chiral:
+                                t_tag17, t_nbrs17 = truth_chiral[c17_id]
+                                dm17 = _verify_star_bond_dirs(c17_id, t_tag17, t_nbrs17, coords, [c20_id])
+                                disp17 = dm17.get(c20_id, "")
+                                bond_styles[(c17_id, c20_id)] = {"display": disp17, "b": c17_id, "e": c20_id}
+                                for es in exocyclic_sites:
+                                    if es.core_atom_id == c17_id and es.sub_atom_id == c20_id:
+                                        es.sub_xy = coords[c20_id]
+                                        es.dir_vec = (ux0, uy0)
+                                        es.display = disp17
+
+                            # Extract chiral ground truth for tail carbons (e.g. C20, C24)
+                            tail_chiral = _extract_ground_truth_chiral(ir, tail_nodes)
+                            step_degs = [-30.0]
+                            for m_idx in range(1, len(main_chain)):
+                                prev_id = main_chain[m_idx - 1]
+                                cur_id = main_chain[m_idx]
+                                deg_step = 30.0 if (m_idx % 2 == 1) else -30.0
+                                step_degs.append(deg_step)
+                                ux_s, uy_s = _uvec_deg(deg_step)
+                                px_p, py_p = coords[prev_id]
+                                coords[cur_id] = (px_p + ux_s * bond_len, py_p + uy_s * bond_len)
+                                bond_styles[(prev_id, cur_id)] = {"display": "", "b": prev_id, "e": cur_id}
+
+                            # Place side branches (e.g. C20-Me upward -90 deg, terminal gem-Me at 120 deg)
+                            for m_idx, m_id in enumerate(main_chain):
+                                prev_m = c17_id if m_idx == 0 else main_chain[m_idx - 1]
+                                next_m = main_chain[m_idx + 1] if m_idx + 1 < len(main_chain) else None
+                                side_nbs = sorted(w for w in ir.neighbor_ids(m_id) if w in tail_nodes and w not in (prev_m, next_m))
+                                if not side_nbs:
+                                    continue
+                                # Outward 120-deg bisector of the zigzag vertex (peak -> -90 up, valley -> +90 down)
+                                is_peak = (m_idx % 2 == 0)
+                                bis_deg = -90.0 if is_peak else 90.0
+                                if len(side_nbs) == 1:
+                                    s_degs = [bis_deg]
+                                else:
+                                    s_degs = [bis_deg - 28.0, bis_deg + 28.0]
+                                mx_p, my_p = coords[m_id]
+                                for s_nb, s_deg in zip(side_nbs, s_degs):
+                                    ux_b, uy_b = _uvec_deg(s_deg)
+                                    coords[s_nb] = (mx_p + ux_b * bond_len, my_p + uy_b * bond_len)
+                                    sub_children = [w for w in sorted(ir.neighbor_ids(s_nb)) if w in tail_nodes and w != m_id]
+                                    for c_idx_s, c_nb in enumerate(sub_children):
+                                        c_deg = s_deg + (60.0 if (is_peak == (c_idx_s == 0)) else -60.0)
+                                        ux_c, uy_c = _uvec_deg(c_deg)
+                                        coords[c_nb] = (coords[s_nb][0] + ux_c * bond_len, coords[s_nb][1] + uy_c * bond_len)
+                                        bond_styles[(s_nb, c_nb)] = {"display": "", "b": s_nb, "e": c_nb}
+                                # Verify chiral wedge/hash for branched chiral center (e.g. C20-Me)
+                                s_disp_map: Dict[str, str] = {}
+                                if m_id in tail_chiral:
+                                    tt_m, tn_m = tail_chiral[m_id]
+                                    s_disp_map = _verify_star_bond_dirs(m_id, tt_m, tn_m, coords, side_nbs)
+                                for s_nb in side_nbs:
+                                    disp_s = s_disp_map.get(s_nb, "")
+                                    if bond_ord.get((m_id, s_nb), 1.0) > 1.25:
+                                        disp_s = ""
+                                    bond_styles[(m_id, s_nb)] = {"display": disp_s, "b": m_id, "e": s_nb}
+                            protected_tail_ids.extend(sorted(tail_nodes))
+
         # 2. Emit explicit bridgehead H's (0.88 * bond_len) on chiral sp3 degree-3 junctions (C8, C9, C14, C5)
         for role, h_deg in _BRIDGEHEAD_H_ROLES:
             cid = amap[role]

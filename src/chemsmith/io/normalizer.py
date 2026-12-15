@@ -44,14 +44,17 @@ _CDX_OBJ_TO_TAG: Dict[int, str] = {
     0x8005: "b",
     0x8006: "t",
     0x8007: "graphic",
-    0x8008: "bracketedgroup",
-    0x8009: "bracketattachment",
-    0x800A: "crossingbond",
-    0x800B: "curve",
-    0x800C: "embeddedobject",
+    0x8008: "curve",
+    0x8009: "embeddedobject",
+    0x800A: "altgroup",
+    0x800B: "templategrid",
+    0x800C: "regnum",
     0x800D: "scheme",
     0x800E: "step",
     0x8011: "objecttag",
+    0x8017: "bracketedgroup",
+    0x8018: "bracketattachment",
+    0x8019: "crossingbond",
     0x8021: "arrow",
     0x8024: "orbital",
 }
@@ -254,6 +257,19 @@ _OVAL_TYPE_BITS: Tuple[Tuple[int, str], ...] = (
     (0x0020, "Shadowed"),
 )
 
+_CURVE_TYPE_BITS: Tuple[Tuple[int, str], ...] = (
+    (0x0001, "Closed"),
+    (0x0002, "Dashed"),
+    (0x0004, "Bold"),
+    (0x0008, "ArrowAtEnd"),
+    (0x0010, "ArrowAtStart"),
+    (0x0020, "HalfArrowAtEnd"),
+    (0x0040, "HalfArrowAtStart"),
+    (0x0080, "Filled"),
+    (0x0100, "Shaded"),
+    (0x0200, "Doubled"),
+)
+
 _ORBITAL_TYPE_MAP: Dict[int, str] = {
     0: "s",
     1: "oval",
@@ -415,6 +431,8 @@ def _encode_bitmask(text: str, bits: Tuple[Tuple[int, str], ...]) -> int:
     low = str(text or "").strip().lower()
     if not low or low == "plain" or low == "solid":
         return 0
+    if low.isdigit():
+        return int(low) & 0xFFFF
     out = 0
     tokens = set(low.split())
     for mask, name in bits:
@@ -577,6 +595,9 @@ def cdx_bytes_to_cdxml_text(data: bytes) -> str:
                 root_elem = el
                 stack.append((tag, el, {}))
             else:
+                if root_elem is None and not stack:
+                    root_elem = ET.Element("CDXML")
+                    stack.append((0x8000, root_elem, {}))
                 parent_skip = bool(stack and stack[-1][2].get("skip"))
                 if parent_skip or not stack:
                     dummy = ET.Element(xml_tag)
@@ -602,6 +623,11 @@ def cdx_bytes_to_cdxml_text(data: bytes) -> str:
             break
         val = data[pos : pos + length]
         pos += length
+
+        if root_elem is None and not stack:
+            # Style sheets (.cds) and legacy CDX files omit the explicit 0x8000 Document marker
+            root_elem = ET.Element("CDXML")
+            stack.append((0x8000, root_elem, {}))
 
         if not stack or stack[-1][2].get("skip"):
             continue
@@ -662,6 +688,8 @@ def cdx_bytes_to_cdxml_text(data: bytes) -> str:
             el.attrib["color"] = str(_uint_from_bytes(val))
         elif tag == 0x0302:
             el.attrib["bgcolor"] = str(_uint_from_bytes(val))
+        elif tag == 0x0303:
+            el.attrib["FadePercent"] = str(_uint_from_bytes(val))
         elif tag == 0x0200 and len(val) >= 8:
             y_raw, x_raw = struct.unpack_from("<ii", val, 0)
             el.attrib["p"] = f"{_fmt2(_coord_from_i32(x_raw))} {_fmt2(_coord_from_i32(y_raw))}"
@@ -671,7 +699,10 @@ def cdx_bytes_to_cdxml_text(data: bytes) -> str:
                 f"{_fmt2(_coord_from_i32(left))} {_fmt2(_coord_from_i32(top))} "
                 f"{_fmt2(_coord_from_i32(right))} {_fmt2(_coord_from_i32(bottom))}"
             )
-        elif tag == 0x0206 and len(val) >= 2:
+        elif tag == 0x0205 and len(val) >= 4:
+            rot_deg = _sint_from_bytes(val) / 65536.0
+            el.attrib["RotationAngle"] = f"{rot_deg:g}"
+        elif tag in (0x0A23, 0x0206) and len(val) >= 2:
             n_pts = struct.unpack_from("<H", val, 0)[0]
             cpos = 2
             coords: List[str] = []
@@ -817,7 +848,7 @@ def cdx_bytes_to_cdxml_text(data: bytes) -> str:
                 lh = _uint_from_bytes(val)
                 el.attrib["CaptionLineHeight"] = "variable" if lh == 0 else ("auto" if lh == 1 else _fmt1(lh / 20.0))
         # Graphic / Arrow / Orbital / Curve properties
-        elif obj_tag in (0x8007, 0x8021, 0x8024, 0x800B):
+        elif obj_tag in (0x8007, 0x8008, 0x8021, 0x8024):
             if tag == 0x0A00:
                 gt = _GRAPHIC_TYPE_MAP.get(_uint_from_bytes(val))
                 if gt:
@@ -845,9 +876,13 @@ def cdx_bytes_to_cdxml_text(data: bytes) -> str:
                 st = _SYMBOL_TYPE_MAP.get(_uint_from_bytes(val))
                 if st:
                     el.attrib["SymbolType"] = st
+            elif tag == 0x0A08:
+                ct_raw = _uint_from_bytes(val)
+                if ct_raw:
+                    el.attrib["CurveType"] = str(ct_raw)
             elif tag == 0x0A09:
                 el.attrib["ShadowSize"] = str(_uint_from_bytes(val))
-            elif tag == 0x0A0D:
+            elif tag in (0x0A37, 0x0A0D):
                 ft = _FILL_TYPE_MAP.get(_uint_from_bytes(val))
                 if ft and ft not in ("Unspecified", "None"):
                     el.attrib["FillType"] = ft
@@ -873,10 +908,12 @@ def cdx_bytes_to_cdxml_text(data: bytes) -> str:
                 at_tail = _ARROWHEAD_STYLE_MAP.get(_uint_from_bytes(val))
                 if at_tail and at_tail not in ("Unspecified", "None"):
                     el.attrib["ArrowheadTail"] = at_tail
-            elif tag == 0x0A37:
+            elif tag == 0x0A38:
                 ng = _NOGO_MAP.get(_uint_from_bytes(val))
                 if ng and ng not in ("Unspecified", "None"):
                     el.attrib["NoGo"] = ng
+            elif tag == 0x0A39:
+                el.attrib["Closed"] = "yes"
             elif tag == 0x0A3A:
                 el.attrib["ArrowShaftSpacing"] = str(_uint_from_bytes(val))
             elif tag == 0x0A3C:
@@ -1046,6 +1083,8 @@ def cdxml_text_to_cdx_bytes(cdxml_text: str) -> bytes:
             out.append(_pack_prop(0x0301, struct.pack("<H" if obj_tag == 0x8000 else "<I", max(0, col_v))))
         if "bgcolor" in a and a["bgcolor"].lstrip("-").isdigit():
             out.append(_pack_prop(0x0302, struct.pack("<H", max(0, int(a["bgcolor"])) & 0xFFFF)))
+        if "FadePercent" in a and a["FadePercent"].isdigit():
+            out.append(_pack_prop(0x0303, struct.pack("<H", int(a["FadePercent"]) & 0xFFFF)))
         if "p" in a:
             px, py = _parse_xy(a["p"])
             out.append(_pack_prop(0x0200, struct.pack("<ii", _i32_from_coord(py), _i32_from_coord(px))))
@@ -1063,6 +1102,13 @@ def cdxml_text_to_cdx_bytes(cdxml_text: str) -> bytes:
                     ),
                 )
             )
+        if "RotationAngle" in a:
+            try:
+                ra = float(a["RotationAngle"])
+                raw_ra = int(round(ra)) if abs(ra) > 360.0 else _i32_from_coord(ra)
+                out.append(_pack_prop(0x0205, struct.pack("<i", raw_ra)))
+            except ValueError:
+                pass
         for attr_3d, ptag_3d in (
             ("Head3D", 0x0207),
             ("Tail3D", 0x0208),
@@ -1084,7 +1130,7 @@ def cdxml_text_to_cdx_bytes(cdxml_text: str) -> bytes:
             cparts = [struct.pack("<H", n_pairs)]
             for idx_p in range(n_pairs):
                 cparts.append(struct.pack("<ii", _i32_from_coord(nums[2 * idx_p + 1]), _i32_from_coord(nums[2 * idx_p])))
-            out.append(_pack_prop(0x0206, b"".join(cparts)))
+            out.append(_pack_prop(0x0A23, b"".join(cparts)))
 
         # Page attributes
         if obj_tag == 0x8001:
@@ -1173,7 +1219,7 @@ def cdxml_text_to_cdx_bytes(cdxml_text: str) -> bytes:
                     out.append(_pack_prop(0x0709, _encode_styled_cdx_runs(runs, as_utf8=True)))
 
         # Graphic / Arrow / Orbital / Curve attributes
-        if obj_tag in (0x8007, 0x8021, 0x8024, 0x800B):
+        if obj_tag in (0x8007, 0x8008, 0x8021, 0x8024):
             if "LineWidth" in a:
                 out.append(_pack_prop(0x0807, struct.pack("<i", _i32_from_coord(float(a["LineWidth"])))))
             if "GraphicType" in a and a["GraphicType"] in _GRAPHIC_TYPE_REV:
@@ -1192,10 +1238,14 @@ def cdxml_text_to_cdx_bytes(cdxml_text: str) -> bytes:
                 out.append(_pack_prop(0x0A06, struct.pack("<H", _BRACKET_TYPE_REV[a["BracketType"]])))
             if "SymbolType" in a and a["SymbolType"] in _SYMBOL_TYPE_REV:
                 out.append(_pack_prop(0x0A07, struct.pack("<H", _SYMBOL_TYPE_REV[a["SymbolType"]])))
+            if "CurveType" in a:
+                ct_mask = _encode_bitmask(a["CurveType"], _CURVE_TYPE_BITS)
+                if ct_mask:
+                    out.append(_pack_prop(0x0A08, struct.pack("<H", ct_mask)))
             if "ShadowSize" in a and a["ShadowSize"].isdigit():
                 out.append(_pack_prop(0x0A09, struct.pack("<H", int(a["ShadowSize"]) & 0xFFFF)))
             if "FillType" in a and a["FillType"] in _FILL_TYPE_REV:
-                out.append(_pack_prop(0x0A0D, struct.pack("<H", _FILL_TYPE_REV[a["FillType"]])))
+                out.append(_pack_prop(0x0A37, struct.pack("<H", _FILL_TYPE_REV[a["FillType"]])))
             if "HeadSize" in a and a["HeadSize"].isdigit():
                 out.append(_pack_prop(0x0A20, struct.pack("<H", int(a["HeadSize"]) & 0xFFFF)))
             if "AngularSize" in a:
@@ -1213,7 +1263,9 @@ def cdxml_text_to_cdx_bytes(cdxml_text: str) -> bytes:
             if "ArrowheadTail" in a and a["ArrowheadTail"] in _ARROWHEAD_STYLE_REV:
                 out.append(_pack_prop(0x0A36, struct.pack("<H", _ARROWHEAD_STYLE_REV[a["ArrowheadTail"]])))
             if "NoGo" in a and a["NoGo"] in _NOGO_REV:
-                out.append(_pack_prop(0x0A37, struct.pack("<H", _NOGO_REV[a["NoGo"]])))
+                out.append(_pack_prop(0x0A38, struct.pack("<H", _NOGO_REV[a["NoGo"]])))
+            if a.get("Closed", "").strip().lower() in ("yes", "true", "1"):
+                out.append(_pack_prop(0x0A39, b""))
             if "ArrowShaftSpacing" in a:
                 try:
                     out.append(_pack_prop(0x0A3A, struct.pack("<H", int(round(float(a["ArrowShaftSpacing"]))) & 0xFFFF)))

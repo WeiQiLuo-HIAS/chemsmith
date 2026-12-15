@@ -989,7 +989,7 @@ class FuranoseHaworthPlugin:
             # Canonical IUPAC junction: plain C4-C5 bond + explicit hashed/wedged H4 (avoids consecutive wedges)
             bond_styles[(c4, c5)] = {"display": "", "b": c4, "e": c5}
             h_c4 = f"__h_{c4}"
-            h4_len = 0.95 * bond_len
+            h4_len = 1.00 * bond_len
             coords[h_c4] = (
                 coords[c4][0] + math.cos(math.radians(150.0)) * h4_len,
                 coords[c4][1] + math.sin(math.radians(150.0)) * h4_len,
@@ -1080,9 +1080,9 @@ class FuranoseHaworthPlugin:
                                     is_up=None,
                                 )
                             )
-                    # Emit explicit C5-H (0.88 BL) so endocyclic 5,6-ketal (c5, o5) stays plain
+                    # Emit explicit C5-H (1.00 BL) so endocyclic 5,6-ketal (c5, o5) stays plain without visual foreshortening
                     h_c5 = f"__h_{c5}"
-                    h5_len = 0.88 * bond_len
+                    h5_len = 1.00 * bond_len
                     cand_h5_m30 = (
                         coords[c5][0] + math.cos(math.radians(-30.0)) * h5_len,
                         coords[c5][1] + math.sin(math.radians(-30.0)) * h5_len,

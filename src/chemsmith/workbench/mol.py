@@ -22,6 +22,7 @@ from .rich import (
     ColorTable,
     RichSpan,
     measure_rich_bbox,
+    measure_rich_spans,
     normalize_hex_color,
     parse_workbench_text,
     resolve_highlight_hex,
@@ -176,6 +177,46 @@ _NAMED_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "clear_c1": True,
         "strip_if_unprotected": True,
     },
+    # Verified high-order fused protected carbohydrate donor/acceptor presets (eliminating manual SMILES CIP flips)
+    "glc_46_benzylidene_ome": {
+        "smiles": "CO[C@H]1O[C@@H]2CO[C@@H](c3ccccc3)O[C@H]2[C@H](O)[C@H]1O",
+        "conformer": "4C1",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "46_benzylidene_glc_ome": {"alias": "glc_46_benzylidene_ome"},
+    "glc_46_benzylidene_2cf3_ome": {
+        "smiles": "CO[C@H]1O[C@@H]2CO[C@@H](c3ccccc3)O[C@H]2[C@H](O)[C@H]1C(F)(F)F",
+        "conformer": "4C1",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "46_benzylidene_2cf3_glc_ome": {"alias": "glc_46_benzylidene_2cf3_ome"},
+    "glc_46_benzylidene_stol": {
+        "smiles": "Cc1ccc(S[C@@H]2O[C@@H]3CO[C@@H](c4ccccc4)O[C@H]3[C@H](O)[C@H]2O)cc1",
+        "conformer": "4C1",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "man_46_benzylidene_stol": {
+        "smiles": "Cc1ccc(S[C@H]2O[C@@H]3CO[C@@H](c4ccccc4)O[C@H]3[C@H](O)[C@@H]2O)cc1",
+        "conformer": "4C1",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "gal_34_acetonide_ome": {
+        "smiles": "CO[C@H]1O[C@H](CO)[C@H]2OC(C)(C)O[C@@H]2[C@H]1O",
+        "conformer": "4C1",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "rha_23_acetonide_stol": {
+        "smiles": "Cc1ccc(S[C@@H]2O[C@@H](C)[C@H](O)[C@H]3OC(C)(C)O[C@@H]23)cc1",
+        "conformer": "1C4",
+        "clear_c1": False,
+        "strip_if_unprotected": False,
+    },
+    "23_acetonide_rha_stol": {"alias": "rha_23_acetonide_stol"},
     "generic_c1_radical": {
         "smiles": "O[C@H]1O[C@H](COCc2ccccc2)[C@@H](OCc2ccccc2)[C@H](OCc2ccccc2)[C@H]1OCc2ccccc2",
         "conformer": "4C1",
@@ -685,11 +726,32 @@ class Mol:
         style_pack: str = "thesis_minimal",
         explicit_heteroatom_me: bool = False,
         anhydride_shorthand: Optional[Union[str, bool]] = None,
+        skeleton_color: Optional[str] = None,
         **kwargs: Any,
     ) -> "Mol":
         """Stamp any molecule from a SMILES string, named template, or sugar_truth name/spec into a live editable Mol."""
         if protect is None and pg is not None:
             protect = pg
+        # Check pluggable 3D rigid scaffold pack (BCP, propellane, BCB, BCH, cubane, photocatalysts, paddlewheel, porphyrin, metallocene, POM)
+        rigid_key = str(template if template is not None else (smiles_or_template if (smiles_or_template is not None and smiles is None) else "")).strip()
+        if rigid_key and sugar_spec is None:
+            from .packs_3d import build_rigid_3d_template
+
+            bl_3d = float(kwargs.get("bond_length", _DEFAULT_BL))
+            m_3d = build_rigid_3d_template(rigid_key, bond_length=bl_3d)
+            if m_3d is not None:
+                if isinstance(subs, dict):
+                    for s_k, s_v in subs.items():
+                        if s_k in m_3d._role_ids:
+                            nid_s = m_3d._role_ids[s_k]
+                            if m_3d._nodes[nid_s].get("label_spans"):
+                                m_3d.set_label(s_k, str(s_v))
+                            else:
+                                m_3d.attach(s_k, str(s_v), dir="auto")
+                if skeleton_color is not None and str(skeleton_color).strip():
+                    m_3d.tint_skeleton(str(skeleton_color))
+                return m_3d
+
         tpl_spec: Optional[Dict[str, Any]] = None
         eff_sugar_spec: Optional[Dict[str, Any]] = copy.deepcopy(sugar_spec) if isinstance(sugar_spec, dict) else None
         raw_smi: Optional[str] = smiles
@@ -1116,6 +1178,8 @@ class Mol:
                 if c1 is not None and str(c1).strip() and eff_sugar_spec is None:
                     mol.clear_site("C1")
                     mol.attach("C1", str(c1).strip(), dir=c1_dir)
+            if skeleton_color:
+                mol._apply_recolor(str(skeleton_color), sites=None)
         finally:
             mol._replaying = False
 
@@ -1321,6 +1385,13 @@ class Mol:
             raise KeyError("Empty site name.")
         if s in self._nodes:
             return s
+        if self._role_ids:
+            if s in self._role_ids and self._role_ids[s] in self._nodes:
+                return self._role_ids[s]
+            s_low = s.lower()
+            for rk, rv in self._role_ids.items():
+                if rk.lower() == s_low and rv in self._nodes:
+                    return rv
         rinfo = self._detect_sugar_ring()
         if rinfo is not None:
             roles = rinfo["roles"]
@@ -1352,11 +1423,15 @@ class Mol:
     def sites(self) -> Dict[str, Tuple[float, float]]:
         """Return mapping of named chemical sites -> (x, y) coordinates."""
         out: Dict[str, Tuple[float, float]] = {}
+        for rname, nid in self._role_ids.items():
+            if nid in self._nodes:
+                nd = self._nodes[nid]
+                out[rname] = (nd["x"], nd["y"])
         rinfo = self._detect_sugar_ring()
         if rinfo is not None:
             for rname, nid in rinfo["roles"].items():
                 nd = self._nodes[nid]
-                out[rname] = (nd["x"], nd["y"])
+                out.setdefault(rname, (nd["x"], nd["y"]))
         for idx, (nid, nd) in enumerate(self._nodes.items()):
             out.setdefault(f"n_{idx}", (nd["x"], nd["y"]))
             ptxt = _plain_text_of_spans(nd.get("label_spans"))
@@ -1875,6 +1950,8 @@ class Mol:
         label_size: float = 14.0,
         just: str = "auto",
         anchor_site: Optional[str] = None,
+        bond_color: Optional[str] = None,
+        preserve_sub_colors: bool = True,
     ) -> "Mol":
         """Attach a substituent, chain shorthand (-CH2-R, -CH2-CF3, -O-Ph-OH), or sub-Mol onto `site`."""
         self._record_edit(
@@ -1889,6 +1966,8 @@ class Mol:
                 "label_size": label_size,
                 "just": just,
                 "anchor_site": anchor_site,
+                "bond_color": bond_color,
+                "preserve_sub_colors": preserve_sub_colors,
             },
         )
         src_id = self._resolve_site_id(site)
@@ -1898,6 +1977,7 @@ class Mol:
         bl_mult = float(length_bl) if length_bl is not None else (default_len if default_len is not None else 1.0)
         bl = self.bond_length * bl_mult
         col_hex = normalize_hex_color(color)
+        eff_bond_col = normalize_hex_color(bond_color) if bond_color else col_hex
 
         # Case 1: Attach another Mol object
         if isinstance(group, Mol):
@@ -1908,7 +1988,12 @@ class Mol:
             target_y = src["y"] + bl * math.sin(math.radians(ang_deg))
             ax, ay = sub._nodes[anc_id]["x"], sub._nodes[anc_id]["y"]
             sub._translate(target_x - ax, target_y - ay)
-            if color != "black":
+            sub_has_custom_colors = any(
+                normalize_hex_color(nd.get("color", "#000000")) != "#000000" for nd in sub._nodes.values()
+            ) or any(
+                normalize_hex_color(bd.get("color", "#000000")) != "#000000" for bd in sub._bonds
+            )
+            if color != "black" and (not preserve_sub_colors or not sub_has_custom_colors):
                 sub.recolor(col_hex)
             id_map: Dict[str, str] = {}
             for old_nid, nd in sub._nodes.items():
@@ -1930,7 +2015,7 @@ class Mol:
                     "order": str(order),
                     "display": eff_disp,
                     "double_position": "",
-                    "color": col_hex,
+                    "color": eff_bond_col,
                     "z": 5,
                     "crossing_bonds": [],
                     "is_markush": False,
@@ -2408,6 +2493,578 @@ class Mol:
         self._record_edit("dim", (col_hex,), {})
         return self._apply_recolor(col_hex, sites=None)
 
+    def tint_skeleton(
+        self,
+        color: str = "#808080",
+        *,
+        keep_sites: Optional[Sequence[str]] = None,
+        highlight_bonds: Optional[Sequence[Tuple[str, str]]] = None,
+        highlight_color: Optional[str] = None,
+    ) -> "Mol":
+        """Tint the molecule skeleton uniformly while preserving selected sites or highlighting newly formed bonds."""
+        col_hex = normalize_hex_color(color)
+        self._record_edit(
+            "tint_skeleton",
+            (col_hex,),
+            {
+                "keep_sites": list(keep_sites) if keep_sites is not None else None,
+                "highlight_bonds": [list(p) for p in highlight_bonds] if highlight_bonds is not None else None,
+                "highlight_color": highlight_color,
+            },
+        )
+        keep_ids: Set[str] = set()
+        if keep_sites:
+            for s in keep_sites:
+                try:
+                    keep_ids.add(self._resolve_site_id(str(s)))
+                except Exception:
+                    pass
+        hl_pairs: Set[Tuple[str, str]] = set()
+        if highlight_bonds:
+            for pair in highlight_bonds:
+                if len(pair) >= 2:
+                    try:
+                        u = self._resolve_site_id(str(pair[0]))
+                        v = self._resolve_site_id(str(pair[1]))
+                        hl_pairs.add((u, v))
+                        hl_pairs.add((v, u))
+                    except Exception:
+                        pass
+        hl_hex = normalize_hex_color(highlight_color) if highlight_color else None
+        for nid, nd in self._nodes.items():
+            if nid in keep_ids:
+                continue
+            nd["color"] = col_hex
+            if nd.get("label_spans"):
+                nd["label_spans"] = [sp.with_color(col_hex) for sp in nd["label_spans"]]
+        for bd in self._bonds:
+            pair = (bd["b"], bd["e"])
+            if pair in hl_pairs:
+                if hl_hex:
+                    bd["color"] = hl_hex
+                continue
+            if bd["b"] in keep_ids and bd["e"] in keep_ids:
+                continue
+            bd["color"] = col_hex
+        for dec in self._decorations:
+            if dec.get("kind") not in ("highlight", "highlight_poly", "highlight_ring", "cap_shape"):
+                dec["color"] = col_hex
+        return self
+
+    def highlight(
+        self,
+        sites: Optional[Union[str, Sequence[str]]] = None,
+        *,
+        bonds: Optional[Sequence[Tuple[str, str]]] = None,
+        ring: Optional[Sequence[str]] = None,
+        mode: str = "auto",
+        color: str = "blue",
+        opacity: float = 0.30,
+        radius_bl: float = 0.44,
+        width_bl: float = 0.50,
+        stroke: Optional[str] = None,
+        line_width: float = 1.4,
+        dashed: bool = False,
+        label: Optional[str] = None,
+        label_color: Optional[str] = None,
+        label_size: Optional[float] = None,
+    ) -> "Mol":
+        """Highlight atoms, bonds, curved fragment paths (capsule/cloud), or rings natively on Workbench Mol."""
+        self._record_edit(
+            "highlight",
+            (sites,),
+            {
+                "bonds": [list(p) for p in bonds] if bonds is not None else None,
+                "ring": list(ring) if ring is not None else None,
+                "mode": mode,
+                "color": color,
+                "opacity": opacity,
+                "radius_bl": radius_bl,
+                "width_bl": width_bl,
+                "stroke": stroke,
+                "line_width": line_width,
+                "dashed": dashed,
+                "label": label,
+                "label_color": label_color,
+                "label_size": label_size,
+            },
+        )
+        hl_col = resolve_highlight_hex(color)
+        st_col = normalize_hex_color(stroke) if stroke else None
+        op_v = max(0.05, min(1.0, float(opacity)))
+        m_low = str(mode or "auto").strip().lower().replace("-", "_")
+
+        def _make_capsule_poly(p1: Tuple[float, float], p2: Tuple[float, float], half_w: float) -> List[Tuple[float, float]]:
+            dx_c, dy_c = p2[0] - p1[0], p2[1] - p1[1]
+            L_c = math.hypot(dx_c, dy_c)
+            if L_c < 1e-4:
+                return [(p1[0] + half_w * math.cos(2 * math.pi * k / 20), p1[1] + half_w * math.sin(2 * math.pi * k / 20)) for k in range(20)]
+            base_ang = math.atan2(dy_c, dx_c)
+            pts_c: List[Tuple[float, float]] = []
+            # Semicircle around p2 (from -90 deg to +90 deg relative to p1->p2)
+            n_arc = 10
+            for k in range(n_arc + 1):
+                a = base_ang - 0.5 * math.pi + math.pi * (k / float(n_arc))
+                pts_c.append((p2[0] + half_w * math.cos(a), p2[1] + half_w * math.sin(a)))
+            # Semicircle around p1 (from +90 deg to +270 deg)
+            for k in range(n_arc + 1):
+                a = base_ang + 0.5 * math.pi + math.pi * (k / float(n_arc))
+                pts_c.append((p1[0] + half_w * math.cos(a), p1[1] + half_w * math.sin(a)))
+            return pts_c
+
+        # 1. Explicit ring polygon fill (with optional ring-size center badge e.g. '6+1', '14')
+        if ring is not None or m_low in ("ring_fill", "polygon", "poly"):
+            raw_ring = list(ring) if ring is not None else ([sites] if isinstance(sites, str) else list(sites or ()))
+            r_ids = [self._resolve_site_id(str(s)) for s in raw_ring]
+            if len(r_ids) >= 3:
+                cx_r = sum(self._nodes[nid]["x"] for nid in r_ids) / float(len(r_ids))
+                cy_r = sum(self._nodes[nid]["y"] for nid in r_ids) / float(len(r_ids))
+                ordered = sorted(
+                    r_ids,
+                    key=lambda nid: math.atan2(self._nodes[nid]["y"] - cy_r, self._nodes[nid]["x"] - cx_r),
+                )
+                expand = 0.08 * self.bond_length
+                pts_r: List[Tuple[float, float]] = []
+                for nid in ordered:
+                    nx_r, ny_r = self._nodes[nid]["x"], self._nodes[nid]["y"]
+                    vx, vy = nx_r - cx_r, ny_r - cy_r
+                    vl = math.hypot(vx, vy) or 1.0
+                    pts_r.append((nx_r + (vx / vl) * expand, ny_r + (vy / vl) * expand))
+                self._decorations.append(
+                    {
+                        "kind": "highlight_poly",
+                        "points": pts_r,
+                        "color": hl_col,
+                        "opacity": op_v,
+                        "stroke": st_col,
+                        "line_width": float(line_width),
+                    }
+                )
+                if label and str(label).strip():
+                    lsz = float(label_size if label_size is not None else max(9.5, self.label_size - 3.0))
+                    lcol = normalize_hex_color(label_color) if label_color else "#0F172A"
+                    self._decorations.append(
+                        {
+                            "kind": "text_symbol",
+                            "subtype": "ring_label",
+                            "x": cx_r,
+                            "y": cy_r + 0.34 * lsz,
+                            "text": str(label).strip(),
+                            "just": "Center",
+                            "size": lsz,
+                            "bold": True,
+                            "color": lcol,
+                        }
+                    )
+            return self
+
+        # 2. Bond / multi-bond capsule envelope
+        pair_list: List[Tuple[str, str]] = []
+        if bonds:
+            for bp in bonds:
+                if len(bp) >= 2:
+                    pair_list.append((self._resolve_site_id(str(bp[0])), self._resolve_site_id(str(bp[1]))))
+        site_list = [sites] if isinstance(sites, str) else list(sites or ())
+        resolved_sites = [self._resolve_site_id(str(s)) for s in site_list]
+
+        if m_low in ("capsule", "bond_capsule", "cloud", "ribbon") or (pair_list and m_low == "auto"):
+            hw = 0.5 * float(width_bl) * self.bond_length
+            if not pair_list and len(resolved_sites) >= 2:
+                # Build bond segments among resolved_sites (or sequential pairs if no direct bond)
+                site_set = set(resolved_sites)
+                for bd in self._bonds:
+                    if bd["b"] in site_set and bd["e"] in site_set:
+                        pair_list.append((bd["b"], bd["e"]))
+                if not pair_list:
+                    for i_s in range(len(resolved_sites) - 1):
+                        pair_list.append((resolved_sites[i_s], resolved_sites[i_s + 1]))
+            for u_id, v_id in pair_list:
+                p1 = (self._nodes[u_id]["x"], self._nodes[u_id]["y"])
+                p2 = (self._nodes[v_id]["x"], self._nodes[v_id]["y"])
+                self._decorations.append(
+                    {
+                        "kind": "highlight_poly",
+                        "points": _make_capsule_poly(p1, p2, hw),
+                        "color": hl_col,
+                        "opacity": op_v,
+                        "stroke": st_col,
+                        "line_width": float(line_width),
+                    }
+                )
+            if not pair_list and len(resolved_sites) == 1:
+                nd0 = self._nodes[resolved_sites[0]]
+                self._decorations.append(
+                    {
+                        "kind": "highlight",
+                        "x": nd0["x"],
+                        "y": nd0["y"],
+                        "radius": float(radius_bl) * self.bond_length,
+                        "color": hl_col,
+                        "opacity": op_v,
+                    }
+                )
+            return self
+
+        # 3. Single-atom hollow ring or soft translucent halo
+        r_px = float(radius_bl) * self.bond_length
+        for nid in resolved_sites:
+            nd = self._nodes[nid]
+            if m_low in ("ring", "atom_ring", "outline", "circle_outline"):
+                ring_col = st_col or normalize_hex_color(color)
+                self._decorations.append(
+                    {
+                        "kind": "highlight_ring",
+                        "x": nd["x"],
+                        "y": nd["y"],
+                        "radius": r_px,
+                        "color": ring_col,
+                        "line_width": float(line_width),
+                        "dashed": bool(dashed),
+                    }
+                )
+            else:
+                self._decorations.append(
+                    {
+                        "kind": "highlight",
+                        "x": nd["x"],
+                        "y": nd["y"],
+                        "radius": r_px,
+                        "color": hl_col,
+                        "opacity": op_v,
+                    }
+                )
+        return self
+
+    def cap(
+        self,
+        site: str,
+        label: str = "",
+        *,
+        shape: str = "sphere",
+        dir: Union[str, int, float] = "auto",
+        length_bl: float = 1.08,
+        display: str = "",
+        bond_color: Optional[str] = None,
+        color: Optional[str] = None,
+        border: Optional[str] = None,
+        line_width: float = 1.15,
+        radius: Optional[float] = None,
+        width: Optional[float] = None,
+        height: Optional[float] = None,
+        label_color: str = "black",
+        label_size: Optional[float] = None,
+        label_bold: bool = True,
+        flip_c6: bool = False,
+    ) -> "Mol":
+        """Seamlessly cap a covalent bond endpoint with a 3D shaded sphere, resin bead, capsule, or geometric placeholder."""
+        self._record_edit(
+            "cap",
+            (site, label),
+            {
+                "shape": shape,
+                "dir": dir,
+                "length_bl": length_bl,
+                "display": display,
+                "bond_color": bond_color,
+                "color": color,
+                "border": border,
+                "line_width": line_width,
+                "radius": radius,
+                "width": width,
+                "height": height,
+                "label_color": label_color,
+                "label_size": label_size,
+                "label_bold": label_bold,
+                "flip_c6": flip_c6,
+            },
+        )
+        src_id = self._resolve_site_id(site)
+        if flip_c6:
+            # Flip exocyclic C6 outward away from bulky C4 substituents on pyranose chairs
+            c5_id = self._role_ids.get("C5")
+            c6_id = self._role_ids.get("C6")
+            if c5_id in self._nodes and c6_id in self._nodes:
+                c5_x = self._nodes[c5_id]["x"]
+                # Mirror C6 and its terminal subtree across vertical line through C5
+                adj_c6 = self._adj_map()
+                sub_c6: Set[str] = set()
+                q_c6 = [c6_id]
+                while q_c6:
+                    cur_c6 = q_c6.pop(0)
+                    if cur_c6 in sub_c6 or cur_c6 == c5_id:
+                        continue
+                    sub_c6.add(cur_c6)
+                    for nb_c6, _ in adj_c6.get(cur_c6, []):
+                        if nb_c6 != c5_id and nb_c6 not in sub_c6:
+                            q_c6.append(nb_c6)
+                for sid_c6 in sub_c6:
+                    nd_c6 = self._nodes[sid_c6]
+                    nd_c6["x"] = 2.0 * c5_x - nd_c6["x"]
+                    lj_c6 = str(nd_c6.get("label_just") or "")
+                    if lj_c6 == "Left":
+                        nd_c6["label_just"] = "Right"
+                    elif lj_c6 == "Right":
+                        nd_c6["label_just"] = "Left"
+
+        sh_k = str(shape or "sphere").strip().lower().replace("-", "_")
+        if sh_k == "pill":
+            sh_k = "capsule"
+        if color is None:
+            eff_col = "#CBD5E1" if sh_k == "resin" else "#E6D5F7"
+        else:
+            eff_col = normalize_hex_color(color)
+        eff_border = normalize_hex_color(border) if border else ("#475569" if sh_k == "resin" else None)
+        b_col = normalize_hex_color(bond_color) if bond_color else "#000000"
+        eff_disp = str(display or "").strip()
+        disp_map_cap = {
+            "wedge": "WedgeBegin",
+            "hash": "WedgedHashBegin",
+            "dashed": "Dash",
+            "wavy": "Wavy",
+            "bold": "Bold",
+            "solid": "",
+            "plain": "",
+        }
+        eff_disp = disp_map_cap.get(eff_disp.lower(), eff_disp)
+
+        lbl_str = str(label or "").strip()
+        lsz = float(label_size if label_size is not None else max(9.5, self.label_size - 2.5))
+        if lbl_str:
+            tw_c, th_c = measure_rich_spans(
+                parse_workbench_text(lbl_str, default_bold=label_bold, default_size=lsz, auto_chem=True),
+                default_size=lsz,
+            )
+        else:
+            tw_c, th_c = (0.0, 0.0)
+
+        if sh_k == "capsule":
+            rx_c = 0.5 * float(width) if width is not None else max(15.0, 0.5 * tw_c + 8.5)
+            ry_c = 0.5 * float(height) if height is not None else max(10.0, 0.5 * th_c + 4.5)
+        else:
+            min_r = 12.0 if sh_k == "resin" else (9.5 if not lbl_str else max(11.5, 0.5 * tw_c + 5.5))
+            r_val = float(radius) if radius is not None else min_r
+            rx_c = 0.5 * float(width) if width is not None else r_val
+            ry_c = 0.5 * float(height) if height is not None else r_val
+
+        ang_deg, _ = self._resolve_attach_angle(src_id, dir, is_wavy=(eff_disp == "Wavy"))
+        ux_c = math.cos(math.radians(ang_deg))
+        uy_c = math.sin(math.radians(ang_deg))
+        bl_px = float(length_bl) * self.bond_length
+        # Distance from cap center to its boundary along the incoming bond ray
+        edge_dist = math.sqrt((rx_c * ux_c) ** 2 + (ry_c * uy_c) ** 2) if (rx_c > 0 and ry_c > 0) else rx_c
+        src_nd = self._nodes[src_id]
+        # Bond terminates cleanly at the cap boundary (with 1.5 pt overlap underneath the foreground cap)
+        end_x = src_nd["x"] + ux_c * (bl_px + 1.5)
+        end_y = src_nd["y"] + uy_c * (bl_px + 1.5)
+        cap_cx = src_nd["x"] + ux_c * (bl_px + edge_dist)
+        cap_cy = src_nd["y"] + uy_c * (bl_px + edge_dist)
+
+        end_nid = self._alloc_id()
+        self._nodes[end_nid] = {
+            "id": end_nid,
+            "x": end_x,
+            "y": end_y,
+            "element": 6,
+            "charge": 0,
+            "isotope": 0,
+            "num_h": 0,
+            "radical": 0,
+            "color": b_col,
+            "node_type": "Element",
+            "label_just": "",
+            "label_display": "",
+            "label_spans": None,
+            "label_size": self.label_size,
+            "label_offset": None,
+            "inner_fragment": None,
+        }
+        self._bonds.append(
+            {
+                "id": self._alloc_id(),
+                "b": src_id,
+                "e": end_nid,
+                "order": "1",
+                "display": eff_disp,
+                "double_position": "",
+                "color": b_col,
+                "z": 5,
+                "crossing_bonds": [],
+                "is_markush": False,
+            }
+        )
+        self._decorations.append(
+            {
+                "kind": "cap_shape",
+                "shape": sh_k,
+                "x": cap_cx,
+                "y": cap_cy,
+                "rx": rx_c,
+                "ry": ry_c,
+                "color": eff_col,
+                "border": eff_border,
+                "line_width": float(line_width),
+                "label": lbl_str,
+                "label_color": normalize_hex_color(label_color),
+                "label_size": lsz,
+                "label_bold": bool(label_bold),
+            }
+        )
+        return self
+
+    def repeat_bracket(
+        self,
+        bonds_or_sites: Sequence[Any],
+        *,
+        subscript: str = "n",
+        style: str = "square",
+        color: str = "black",
+        line_width: float = 1.35,
+        height_bl: Optional[float] = None,
+        lip_size: Optional[float] = None,
+        label_size: float = 11.0,
+        italic_sub: bool = True,
+    ) -> "Mol":
+        """Draw bond-crossing polymer / chain / variable-ring-size repeat brackets (-[...]-n / -(CH2)n-)."""
+        self._record_edit(
+            "repeat_bracket",
+            (list(bonds_or_sites),),
+            {
+                "subscript": subscript,
+                "style": style,
+                "color": color,
+                "line_width": line_width,
+                "height_bl": height_bl,
+                "lip_size": lip_size,
+                "label_size": label_size,
+                "italic_sub": italic_sub,
+            },
+        )
+        col_hex = normalize_hex_color(color)
+        btype = "Round" if str(style or "square").strip().lower().startswith("r") else "Square"
+        cut_bonds: List[Tuple[str, str]] = []
+        if bonds_or_sites and isinstance(bonds_or_sites[0], (list, tuple)) and len(bonds_or_sites[0]) == 2:
+            for pair in bonds_or_sites:
+                cut_bonds.append((self._resolve_site_id(str(pair[0])), self._resolve_site_id(str(pair[1]))))
+        else:
+            # Resolve atom subset and find all bonds crossing from inside to outside
+            in_set = {self._resolve_site_id(str(s)) for s in bonds_or_sites}
+            for bd in self._bonds:
+                u, v = bd["b"], bd["e"]
+                if (u in in_set) ^ (v in in_set):
+                    # Store as (outside, inside) so direction points into the repeat unit
+                    cut_bonds.append((u, v) if v in in_set else (v, u))
+            if not cut_bonds and len(in_set) == 2:
+                ids2 = list(in_set)
+                cut_bonds.append((ids2[0], ids2[1]))
+
+        if not cut_bonds:
+            return self
+
+        eff_h_bl = float(height_bl) if height_bl is not None else (0.72 if len(cut_bonds) == 1 else 1.15)
+        eff_lip = float(lip_size) if lip_size is not None else (16.0 if (btype == "Round" and len(cut_bonds) == 1) else (34.0 if btype == "Round" else 65.0))
+        half_h = 0.5 * eff_h_bl * self.bond_length
+        rightmost_info: Optional[Tuple[float, float, float, float]] = None  # (bx, by, out_ux, out_uy)
+
+        if len(cut_bonds) == 1:
+            # Single-bond repeat / variable-ring bracket: straddle 16% and 84% along the bond
+            u, v = cut_bonds[0]
+            pu = (self._nodes[u]["x"], self._nodes[u]["y"])
+            pv = (self._nodes[v]["x"], self._nodes[v]["y"])
+            if pu[0] > pv[0]:
+                pu, pv = pv, pu
+            dx_b, dy_b = pv[0] - pu[0], pv[1] - pu[1]
+            L_b = math.hypot(dx_b, dy_b) or 1.0
+            ux_b, uy_b = dx_b / L_b, dy_b / L_b
+            nx_b, ny_b = -uy_b, ux_b
+            p_left = (pu[0] + 0.16 * dx_b, pu[1] + 0.16 * dy_b)
+            p_right = (pu[0] + 0.84 * dx_b, pu[1] + 0.84 * dy_b)
+            lx1, ly1 = p_left[0] - nx_b * half_h, p_left[1] - ny_b * half_h
+            lx2, ly2 = p_left[0] + nx_b * half_h, p_left[1] + ny_b * half_h
+            if -(ly2 - ly1) * ux_b + (lx2 - lx1) * uy_b < 0:
+                lx1, ly1, lx2, ly2 = lx2, ly2, lx1, ly1
+            rx1, ry1 = p_right[0] + nx_b * half_h, p_right[1] + ny_b * half_h
+            rx2, ry2 = p_right[0] - nx_b * half_h, p_right[1] - ny_b * half_h
+            if -(ry2 - ry1) * (-ux_b) + (rx2 - rx1) * (-uy_b) < 0:
+                rx1, ry1, rx2, ry2 = rx2, ry2, rx1, ry1
+            for bx1, by1, bx2, by2 in ((lx1, ly1, lx2, ly2), (rx1, ry1, rx2, ry2)):
+                self._decorations.append(
+                    {
+                        "kind": "bracket",
+                        "x1": bx1,
+                        "y1": by1,
+                        "x2": bx2,
+                        "y2": by2,
+                        "bracket_type": btype,
+                        "lip_size": eff_lip,
+                        "line_width": float(line_width),
+                        "color": col_hex,
+                    }
+                )
+            r_bot = (rx1, ry1) if ry1 >= ry2 else (rx2, ry2)
+            rightmost_info = (r_bot[0], r_bot[1], ux_b, uy_b)
+        else:
+            # Multi-bond repeat unit: use vertical brackets aligned to overall chain axis (publication standard)
+            mids = [
+                (0.5 * (self._nodes[u]["x"] + self._nodes[v]["x"]), 0.5 * (self._nodes[u]["y"] + self._nodes[v]["y"]))
+                for u, v in cut_bonds
+            ]
+            mcx = sum(m[0] for m in mids) / float(len(mids))
+            mcy = sum(m[1] for m in mids) / float(len(mids))
+            # Overall chain axis from leftmost to rightmost cut midpoint
+            ordered_m = sorted(mids, key=lambda p: p[0])
+            adx = ordered_m[-1][0] - ordered_m[0][0]
+            ady = ordered_m[-1][1] - ordered_m[0][1]
+            aL = math.hypot(adx, ady) or 1.0
+            if abs(ady) <= 0.35 * abs(adx):
+                # Nearly horizontal chain: crisp upright vertical brackets
+                bnx, bny = 0.0, 1.0
+            else:
+                bnx, bny = -ady / aL, adx / aL
+            for (u, v), (mx, my) in zip(cut_bonds, mids):
+                bx1, by1 = mx - bnx * half_h, my - bny * half_h
+                bx2, by2 = mx + bnx * half_h, my + bny * half_h
+                in_x, in_y = mcx - mx, mcy - my
+                if -(by2 - by1) * in_x + (bx2 - bx1) * in_y < 0:
+                    bx1, by1, bx2, by2 = bx2, by2, bx1, by1
+                self._decorations.append(
+                    {
+                        "kind": "bracket",
+                        "x1": bx1,
+                        "y1": by1,
+                        "x2": bx2,
+                        "y2": by2,
+                        "bracket_type": btype,
+                        "lip_size": eff_lip,
+                        "line_width": float(line_width),
+                        "color": col_hex,
+                    }
+                )
+                bot_pt = (bx1, by1) if by1 >= by2 else (bx2, by2)
+                out_len = math.hypot(mx - mcx, my - mcy) or 1.0
+                out_ux, out_uy = (mx - mcx) / out_len, (my - mcy) / out_len
+                if rightmost_info is None or bot_pt[0] > rightmost_info[0]:
+                    rightmost_info = (bot_pt[0], bot_pt[1], out_ux, out_uy)
+
+        sub_s = str(subscript or "").strip()
+        if sub_s and rightmost_info is not None:
+            rbx, rby, _, _ = rightmost_info
+            is_var_it = bool(italic_sub) and any(ch.isalpha() for ch in sub_s)
+            self._decorations.append(
+                {
+                    "kind": "text_symbol",
+                    "subtype": "repeat_count",
+                    "x": rbx + 4.5,
+                    "y": rby + 3.5,
+                    "text": sub_s,
+                    "just": "Left",
+                    "size": float(label_size),
+                    "bold": False,
+                    "italic": is_var_it,
+                    "color": col_hex,
+                }
+            )
+        return self
+
     def protect_oh(
         self,
         pg: str,
@@ -2575,10 +3232,11 @@ class Mol:
         style: str = "wavy",
         *,
         target: Optional[str] = None,
+        color: Optional[str] = None,
     ) -> "Mol":
         """Change visual bond style on a semantic site (e.g. 'C1', 'anomeric') or explicit atom pair.
 
-        Styles: 'wavy' | 'wedge' | 'hash' | 'bold' | 'dashed' | 'solid' (or 'plain').
+        Styles: 'wavy' | 'wedge' | 'hash' | 'bold' | 'dashed' | 'dative' | 'dative_end' | 'solid' (or 'plain').
         """
         disp_map = {
             "wavy": "Wavy",
@@ -2587,20 +3245,29 @@ class Mol:
             "bold": "Bold",
             "dashed": "Dash",
             "dash": "Dash",
+            "dative": "Dative",
+            "coord": "Dative",
+            "coordinate": "Dative",
+            "dative_begin": "Dative",
+            "dative_end": "DativeEnd",
+            "dative_rev": "DativeEnd",
             "solid": "",
             "plain": "",
         }
-        st_key = str(style or "").strip().lower()
+        st_key = str(style or "").strip().lower().replace("-", "_")
         if st_key not in disp_map:
             raise ValueError(f"Unknown bond style {style!r}; expected one of {sorted(disp_map.keys())}.")
         disp_val = disp_map[st_key]
-        self._record_edit("set_bond", (site_or_pair, style), {"target": target})
+        col_hex = normalize_hex_color(color) if color else None
+        self._record_edit("set_bond", (site_or_pair, style), {"target": target, "color": color})
 
         adj = self._adj_map()
         matched_bonds: List[Dict[str, Any]] = []
+        orient_pair: Optional[Tuple[str, str]] = None
         if isinstance(site_or_pair, (tuple, list)) and len(site_or_pair) == 2:
             a1 = self._resolve_site_id(str(site_or_pair[0]))
             a2 = self._resolve_site_id(str(site_or_pair[1]))
+            orient_pair = (a1, a2)
             for bd in self._bonds:
                 if (bd["b"] == a1 and bd["e"] == a2) or (bd["b"] == a2 and bd["e"] == a1):
                     matched_bonds.append(bd)
@@ -2610,6 +3277,7 @@ class Mol:
                 s1, s2 = [x.strip() for x in raw_s.split("-", 1)]
                 a1 = self._resolve_site_id(s1)
                 a2 = self._resolve_site_id(s2)
+                orient_pair = (a1, a2)
                 for bd in self._bonds:
                     if (bd["b"] == a1 and bd["e"] == a2) or (bd["b"] == a2 and bd["e"] == a1):
                         matched_bonds.append(bd)
@@ -2621,6 +3289,7 @@ class Mol:
                 for nb_id, bd in adj.get(cid, []):
                     if tgt_id is not None:
                         if nb_id == tgt_id:
+                            orient_pair = (cid, tgt_id)
                             matched_bonds.append(bd)
                         continue
                     try:
@@ -2631,7 +3300,190 @@ class Mol:
                         matched_bonds.append(bd)
 
         for bd in matched_bonds:
+            if disp_val in ("Dative", "DativeEnd") and orient_pair is not None:
+                # Ensure arrow points from orient_pair[0] -> orient_pair[1] for 'dative'
+                if bd["b"] != orient_pair[0]:
+                    bd["b"], bd["e"] = bd["e"], bd["b"]
             bd["display"] = disp_val
+            if disp_val == "Dative":
+                bd["order"] = "dative"
+            if col_hex is not None:
+                bd["color"] = col_hex
+        return self
+
+    def bridge_gap(
+        self,
+        over_bond: Optional[Tuple[str, str]] = None,
+        under_bond: Optional[Tuple[str, str]] = None,
+        *,
+        auto: bool = False,
+    ) -> "Mol":
+        """Register 3D bond-crossing knockout gaps (CDXML native `CrossingBonds`) explicitly or automatically."""
+        self._record_edit(
+            "bridge_gap",
+            (list(over_bond) if over_bond is not None else None, list(under_bond) if under_bond is not None else None),
+            {"auto": bool(auto)},
+        )
+
+        def _find_bond(pair: Tuple[str, str]) -> Optional[Dict[str, Any]]:
+            u = self._resolve_site_id(str(pair[0]))
+            v = self._resolve_site_id(str(pair[1]))
+            for bd in self._bonds:
+                if (bd["b"] == u and bd["e"] == v) or (bd["b"] == v and bd["e"] == u):
+                    return bd
+            return None
+
+        def _seg_hit(p1: Tuple[float, float], p2: Tuple[float, float], p3: Tuple[float, float], p4: Tuple[float, float]) -> bool:
+            x1, y1 = p1
+            x2, y2 = p2
+            x3, y3 = p3
+            x4, y4 = p4
+            denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+            if abs(denom) < 1e-6:
+                return False
+            t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom
+            u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / denom
+            return 0.05 < t < 0.95 and 0.05 < u < 0.95
+
+        if over_bond is not None and under_bond is not None:
+            bo = _find_bond(over_bond)
+            bu = _find_bond(under_bond)
+            if bo is None or bu is None or bo is bu:
+                raise ValueError(f"bridge_gap: could not locate distinct bonds {over_bond!r} and {under_bond!r}.")
+            bo["z"] = max(int(bo.get("z", 5) or 5), int(bu.get("z", 5) or 5) + 2)
+            cbs = list(bo.get("crossing_bonds") or [])
+            if bu["id"] not in cbs:
+                cbs.append(bu["id"])
+            bo["crossing_bonds"] = cbs
+            return self
+
+        # Auto-detect all strict non-adjacent intersecting bond pairs
+        heavy = {"bold", "wedgebegin", "wedgeend", "hollowwedgebegin"}
+        n_b = len(self._bonds)
+        for i in range(n_b):
+            bi = self._bonds[i]
+            if bi["b"] not in self._nodes or bi["e"] not in self._nodes:
+                continue
+            p1 = (self._nodes[bi["b"]]["x"], self._nodes[bi["b"]]["y"])
+            p2 = (self._nodes[bi["e"]]["x"], self._nodes[bi["e"]]["y"])
+            for j in range(i + 1, n_b):
+                bj = self._bonds[j]
+                if bj["b"] in (bi["b"], bi["e"]) or bj["e"] in (bi["b"], bi["e"]):
+                    continue
+                if bj["b"] not in self._nodes or bj["e"] not in self._nodes:
+                    continue
+                p3 = (self._nodes[bj["b"]]["x"], self._nodes[bj["b"]]["y"])
+                p4 = (self._nodes[bj["e"]]["x"], self._nodes[bj["e"]]["y"])
+                if not _seg_hit(p1, p2, p3, p4):
+                    continue
+                hi = str(bi.get("display", "") or "").lower() in heavy
+                hj = str(bj.get("display", "") or "").lower() in heavy
+                if hi != hj:
+                    bo, bu = (bi, bj) if hi else (bj, bi)
+                else:
+                    zi, zj = int(bi.get("z", 5) or 5), int(bj.get("z", 5) or 5)
+                    if zi != zj:
+                        bo, bu = (bi, bj) if zi > zj else (bj, bi)
+                    else:
+                        yi = 0.5 * (p1[1] + p2[1])
+                        yj = 0.5 * (p3[1] + p4[1])
+                        bo, bu = (bi, bj) if yi >= yj else (bj, bi)
+                bo["z"] = max(int(bo.get("z", 5) or 5), int(bu.get("z", 5) or 5) + 2)
+                cbs = list(bo.get("crossing_bonds") or [])
+                if bu["id"] not in cbs:
+                    cbs.append(bu["id"])
+                bo["crossing_bonds"] = cbs
+        return self
+
+    def pi_bond(
+        self,
+        metal_site: str,
+        target_sites: Sequence[str],
+        *,
+        kind: str = "auto",
+        color: Optional[str] = None,
+        dashed: bool = True,
+        ring_circle: bool = True,
+        circle_dashed: bool = False,
+        line_width: float = 1.35,
+    ) -> "Mol":
+        """Draw an organometallic η2/η3/η5/η6 π-coordination bond from `metal_site` to bond midpoint or ring centroid."""
+        self._record_edit(
+            "pi_bond",
+            (metal_site, list(target_sites)),
+            {
+                "kind": kind,
+                "color": color,
+                "dashed": bool(dashed),
+                "ring_circle": bool(ring_circle),
+                "circle_dashed": bool(circle_dashed),
+                "line_width": float(line_width),
+            },
+        )
+        m_id = self._resolve_site_id(str(metal_site))
+        t_ids = [self._resolve_site_id(str(s)) for s in target_sites]
+        if len(t_ids) < 2:
+            raise ValueError("Mol.pi_bond requires at least 2 target_sites (e.g. alkene pair or Cp/arene ring atoms).")
+        mx, my = float(self._nodes[m_id]["x"]), float(self._nodes[m_id]["y"])
+        tx = sum(float(self._nodes[tid]["x"]) for tid in t_ids) / float(len(t_ids))
+        ty = sum(float(self._nodes[tid]["y"]) for tid in t_ids) / float(len(t_ids))
+        col_hex = normalize_hex_color(color) if color else self._nodes[m_id].get("color", "#000000")
+
+        dx_p, dy_p = tx - mx, ty - my
+        L_p = math.hypot(dx_p, dy_p) or 1.0
+        ux_p, uy_p = dx_p / L_p, dy_p / L_p
+        # Trim neatly outside metal symbol text and slightly before target midpoint
+        trim_m = min(0.32 * L_p, 0.36 * self.bond_length)
+        trim_t = min(0.18 * L_p, 2.5) if len(t_ids) <= 3 else 0.0
+        self._decorations.append(
+            {
+                "kind": "line",
+                "line_type": "Dashed" if dashed else "",
+                "x1": mx + ux_p * trim_m,
+                "y1": my + uy_p * trim_m,
+                "x2": tx - ux_p * trim_t,
+                "y2": ty - uy_p * trim_t,
+                "line_width": float(line_width),
+                "color": col_hex,
+            }
+        )
+
+        k_low = str(kind or "auto").strip().lower()
+        n_t = len(t_ids)
+        if (k_low in ("eta5", "eta6", "ring", "cp", "arene") or (k_low == "auto" and n_t >= 5)) and ring_circle:
+            avg_r = sum(math.hypot(float(self._nodes[tid]["x"]) - tx, float(self._nodes[tid]["y"]) - ty) for tid in t_ids) / float(n_t)
+            self._decorations.append(
+                {
+                    "kind": "highlight_ring",
+                    "x": tx,
+                    "y": ty,
+                    "radius": max(4.5, 0.54 * avg_r),
+                    "color": col_hex,
+                    "line_width": max(1.0, float(line_width) * 0.9),
+                    "dashed": bool(circle_dashed),
+                }
+            )
+        elif k_low in ("eta3", "allyl") or (k_low == "auto" and n_t == 3):
+            # Inner dashed delocalization line across the 3-atom allyl array
+            p_a = (float(self._nodes[t_ids[0]]["x"]), float(self._nodes[t_ids[0]]["y"]))
+            p_b = (float(self._nodes[t_ids[1]]["x"]), float(self._nodes[t_ids[1]]["y"]))
+            p_c = (float(self._nodes[t_ids[2]]["x"]), float(self._nodes[t_ids[2]]["y"]))
+            for p_u, p_v in ((p_a, p_b), (p_b, p_c)):
+                # Pull 22% toward metal center so dashed π line runs neatly along the inner face
+                q1 = (p_u[0] + 0.16 * (mx - p_u[0]), p_u[1] + 0.16 * (my - p_u[1]))
+                q2 = (p_v[0] + 0.16 * (mx - p_v[0]), p_v[1] + 0.16 * (my - p_v[1]))
+                self._decorations.append(
+                    {
+                        "kind": "line",
+                        "line_type": "Dashed",
+                        "x1": q1[0],
+                        "y1": q1[1],
+                        "x2": q2[0],
+                        "y2": q2[1],
+                        "line_width": max(1.0, float(line_width) * 0.85),
+                        "color": col_hex,
+                    }
+                )
         return self
 
     def _widest_exterior_dir(self, nid: str) -> Tuple[float, float]:
@@ -3235,6 +4087,8 @@ class Mol:
                 dec["y1"] += dy
                 dec["x2"] += dx
                 dec["y2"] += dy
+            elif dec.get("kind") == "highlight_poly":
+                dec["points"] = [(px + dx, py + dy) for px, py in dec.get("points", ())]
             elif dec.get("kind") == "orbital":
                 dec["x"] += dx
                 dec["y"] += dy
@@ -3492,6 +4346,8 @@ class Mol:
             if dec.get("kind") in ("bracket", "line"):
                 dec["x1"], dec["y1"] = rot_pt(dec["x1"], dec["y1"])
                 dec["x2"], dec["y2"] = rot_pt(dec["x2"], dec["y2"])
+            elif dec.get("kind") == "highlight_poly":
+                dec["points"] = [rot_pt(px, py) for px, py in dec.get("points", ())]
             elif dec.get("kind") == "orbital":
                 dec["x"], dec["y"] = rot_pt(dec["x"], dec["y"])
                 dec["tip_x"], dec["tip_y"] = rot_pt(dec["tip_x"], dec["tip_y"])
@@ -3560,10 +4416,19 @@ class Mol:
                     ys.extend([y - 0.45 * sz, y + 0.45 * sz])
 
         for dec in self._decorations:
-            if dec["kind"] == "highlight":
+            if dec["kind"] in ("highlight", "highlight_ring"):
                 r = float(dec.get("radius", 12.0))
                 xs.extend([dec["x"] - r, dec["x"] + r])
                 ys.extend([dec["y"] - r, dec["y"] + r])
+            elif dec["kind"] == "highlight_poly":
+                for px_h, py_h in dec.get("points", ()):
+                    xs.append(float(px_h))
+                    ys.append(float(py_h))
+            elif dec["kind"] == "cap_shape":
+                rx_c = float(dec.get("rx", 12.0))
+                ry_c = float(dec.get("ry", rx_c))
+                xs.extend([dec["x"] - rx_c, dec["x"] + rx_c])
+                ys.extend([dec["y"] - ry_c, dec["y"] + ry_c])
             elif dec["kind"] == "bracket":
                 lip_pad = 6.0
                 xs.extend([min(dec["x1"], dec["x2"]) - lip_pad, max(dec["x1"], dec["x2"]) + lip_pad])
@@ -3643,6 +4508,45 @@ class Mol:
                         },
                     )
                 )
+            elif dec["kind"] == "highlight_poly":
+                pts_hp = [(float(px_h) + dx, float(py_h) + dy) for px_h, py_h in dec.get("points", ())]
+                if len(pts_hp) >= 3:
+                    xs_h = [p[0] for p in pts_hp]
+                    ys_h = [p[1] for p in pts_hp]
+                    cpts_s = " ".join(f"{p[0]:.2f} {p[1]:.2f}" for p in pts_hp)
+                    cidx = color_table.register(dec["color"])
+                    bg_elems.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Polygon",
+                                "FillType": "Solid",
+                                "FillOpacity": f"{float(dec.get('opacity', 0.30)):.2f}",
+                                "BoundingBox": f"{min(xs_h):.2f} {min(ys_h):.2f} {max(xs_h):.2f} {max(ys_h):.2f}",
+                                "CurvePoints": cpts_s,
+                                "color": str(cidx),
+                            },
+                        )
+                    )
+                    if dec.get("stroke"):
+                        scidx = color_table.register(str(dec["stroke"]))
+                        bg_elems.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Polygon",
+                                    "FillType": "None",
+                                    "BoundingBox": f"{min(xs_h):.2f} {min(ys_h):.2f} {max(xs_h):.2f} {max(ys_h):.2f}",
+                                    "CurvePoints": cpts_s,
+                                    "LineWidth": f"{float(dec.get('line_width', 1.3)):.2f}",
+                                    "color": str(scidx),
+                                },
+                            )
+                        )
             elif dec["kind"] == "orbital":
                 cidx = color_table.register(dec.get("color", "#000000"))
                 ox_o = float(dec["x"]) + dx
@@ -3862,6 +4766,243 @@ class Mol:
                         },
                     )
                 )
+            elif dec["kind"] == "highlight_ring":
+                cx_r = float(dec["x"]) + dx
+                cy_r = float(dec["y"]) + dy
+                r_r = float(dec.get("radius", 10.0))
+                cidx = color_table.register(dec.get("color", "#B83227"))
+                r_attr = {
+                    "id": alloc_id(),
+                    "Z": alloc_z(),
+                    "GraphicType": "Oval",
+                    "OvalType": "Circle",
+                    "FillType": "None",
+                    "Center3D": f"{cx_r:.2f} {cy_r:.2f} 0",
+                    "MajorAxisEnd3D": f"{cx_r + r_r:.2f} {cy_r:.2f} 0",
+                    "MinorAxisEnd3D": f"{cx_r:.2f} {cy_r + r_r:.2f} 0",
+                    "BoundingBox": f"{cx_r - r_r:.2f} {cy_r - r_r:.2f} {cx_r + r_r:.2f} {cy_r + r_r:.2f}",
+                    "LineWidth": f"{float(dec.get('line_width', 1.5)):.2f}",
+                    "color": str(cidx),
+                }
+                if dec.get("dashed"):
+                    r_attr["LineType"] = "Dashed"
+                fg_elems.append(ET.Element("graphic", r_attr))
+            elif dec["kind"] == "cap_shape":
+                cx_c = float(dec["x"]) + dx
+                cy_c = float(dec["y"]) + dy
+                rx_c = float(dec.get("rx", 12.0))
+                ry_c = float(dec.get("ry", rx_c))
+                sh_c = str(dec.get("shape", "sphere")).lower()
+                cidx = color_table.register(dec.get("color", "#E6D5F7"))
+                lw_c = float(dec.get("line_width", 1.15))
+                if sh_c in ("sphere", "resin"):
+                    fg_elems.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Orbital",
+                                "OvalType": "Circle Shaded",
+                                "OrbitalType": "sShaded",
+                                "Center3D": f"{cx_c:.2f} {cy_c:.2f} 0",
+                                "MajorAxisEnd3D": f"{cx_c + rx_c:.2f} {cy_c:.2f} 0",
+                                "MinorAxisEnd3D": f"{cx_c:.2f} {cy_c + ry_c:.2f} 0",
+                                "BoundingBox": f"{cx_c - rx_c:.2f} {cy_c - ry_c:.2f} {cx_c + rx_c:.2f} {cy_c + ry_c:.2f}",
+                                "LineWidth": f"{lw_c:.2f}",
+                                "color": str(cidx),
+                            },
+                        )
+                    )
+                    if dec.get("border"):
+                        bcidx = color_table.register(str(dec["border"]))
+                        fg_elems.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Oval",
+                                    "OvalType": "Circle",
+                                    "FillType": "None",
+                                    "ChemSmithLayer": "foreground",
+                                    "Center3D": f"{cx_c:.2f} {cy_c:.2f} 0",
+                                    "MajorAxisEnd3D": f"{cx_c + rx_c:.2f} {cy_c:.2f} 0",
+                                    "MinorAxisEnd3D": f"{cx_c:.2f} {cy_c + ry_c:.2f} 0",
+                                    "BoundingBox": f"{cx_c - rx_c:.2f} {cy_c - ry_c:.2f} {cx_c + rx_c:.2f} {cy_c + ry_c:.2f}",
+                                    "LineWidth": f"{lw_c:.2f}",
+                                    "color": str(bcidx),
+                                },
+                            )
+                        )
+                elif sh_c == "circle":
+                    fg_elems.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Oval",
+                                "OvalType": "Circle Filled",
+                                "FillType": "Solid",
+                                "FillOpacity": "1.00",
+                                "ChemSmithLayer": "foreground",
+                                "Center3D": f"{cx_c:.2f} {cy_c:.2f} 0",
+                                "MajorAxisEnd3D": f"{cx_c + rx_c:.2f} {cy_c:.2f} 0",
+                                "MinorAxisEnd3D": f"{cx_c:.2f} {cy_c + ry_c:.2f} 0",
+                                "BoundingBox": f"{cx_c - rx_c:.2f} {cy_c - ry_c:.2f} {cx_c + rx_c:.2f} {cy_c + ry_c:.2f}",
+                                "LineWidth": "0.00",
+                                "color": str(cidx),
+                            },
+                        )
+                    )
+                    if dec.get("border"):
+                        bcidx = color_table.register(str(dec["border"]))
+                        fg_elems.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Oval",
+                                    "OvalType": "Circle",
+                                    "FillType": "None",
+                                    "ChemSmithLayer": "foreground",
+                                    "Center3D": f"{cx_c:.2f} {cy_c:.2f} 0",
+                                    "MajorAxisEnd3D": f"{cx_c + rx_c:.2f} {cy_c:.2f} 0",
+                                    "MinorAxisEnd3D": f"{cx_c:.2f} {cy_c + ry_c:.2f} 0",
+                                    "BoundingBox": f"{cx_c - rx_c:.2f} {cy_c - ry_c:.2f} {cx_c + rx_c:.2f} {cy_c + ry_c:.2f}",
+                                    "LineWidth": f"{lw_c:.2f}",
+                                    "color": str(bcidx),
+                                },
+                            )
+                        )
+                elif sh_c == "capsule":
+                    bb_c = f"{cx_c - rx_c:.2f} {cy_c - ry_c:.2f} {cx_c + rx_c:.2f} {cy_c + ry_c:.2f}"
+                    fg_elems.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Rectangle",
+                                "RectangleType": "RoundEdge Filled",
+                                "FillType": "Solid",
+                                "CornerRadius": "900",
+                                "ChemSmithLayer": "foreground",
+                                "BoundingBox": bb_c,
+                                "color": str(cidx),
+                                "LineWidth": "0.00",
+                            },
+                        )
+                    )
+                    if dec.get("border"):
+                        bcidx = color_table.register(str(dec["border"]))
+                        fg_elems.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Rectangle",
+                                    "RectangleType": "RoundEdge",
+                                    "CornerRadius": "900",
+                                    "ChemSmithLayer": "foreground",
+                                    "BoundingBox": bb_c,
+                                    "color": str(bcidx),
+                                    "LineWidth": f"{lw_c:.2f}",
+                                },
+                            )
+                        )
+                else:
+                    # Geometric placeholder polygons (square, diamond, triangle, star)
+                    pts_g: List[Tuple[float, float]] = []
+                    if sh_c == "square":
+                        pts_g = [
+                            (cx_c - rx_c, cy_c - ry_c),
+                            (cx_c + rx_c, cy_c - ry_c),
+                            (cx_c + rx_c, cy_c + ry_c),
+                            (cx_c - rx_c, cy_c + ry_c),
+                        ]
+                    elif sh_c == "diamond":
+                        pts_g = [
+                            (cx_c, cy_c - ry_c * 1.15),
+                            (cx_c + rx_c * 1.15, cy_c),
+                            (cx_c, cy_c + ry_c * 1.15),
+                            (cx_c - rx_c * 1.15, cy_c),
+                        ]
+                    elif sh_c == "triangle":
+                        r_t = max(rx_c, ry_c) * 1.18
+                        for kt in range(3):
+                            at = math.radians(-90.0 + 120.0 * kt)
+                            pts_g.append((cx_c + r_t * math.cos(at), cy_c + r_t * math.sin(at)))
+                    else:  # 5-pointed star
+                        r_out = max(rx_c, ry_c) * 1.20
+                        r_in = r_out * 0.46
+                        for ks in range(10):
+                            as_r = math.radians(-90.0 + 36.0 * ks)
+                            rr = r_out if ks % 2 == 0 else r_in
+                            pts_g.append((cx_c + rr * math.cos(as_r), cy_c + rr * math.sin(as_r)))
+                    xs_g = [p[0] for p in pts_g]
+                    ys_g = [p[1] for p in pts_g]
+                    cpts_g = " ".join(f"{p[0]:.2f} {p[1]:.2f}" for p in pts_g)
+                    bb_g = f"{min(xs_g):.2f} {min(ys_g):.2f} {max(xs_g):.2f} {max(ys_g):.2f}"
+                    fg_elems.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Polygon",
+                                "FillType": "Solid",
+                                "FillOpacity": "1.00",
+                                "ChemSmithLayer": "foreground",
+                                "BoundingBox": bb_g,
+                                "CurvePoints": cpts_g,
+                                "color": str(cidx),
+                            },
+                        )
+                    )
+                    if dec.get("border"):
+                        bcidx = color_table.register(str(dec["border"]))
+                        fg_elems.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Polygon",
+                                    "FillType": "None",
+                                    "ChemSmithLayer": "foreground",
+                                    "BoundingBox": bb_g,
+                                    "CurvePoints": cpts_g,
+                                    "LineWidth": f"{lw_c:.2f}",
+                                    "color": str(bcidx),
+                                },
+                            )
+                        )
+                if dec.get("label"):
+                    sz_c = float(dec.get("label_size", 11.0))
+                    lbl_spans = parse_workbench_text(
+                        str(dec["label"]),
+                        default_color=str(dec.get("label_color", "#000000")),
+                        default_bold=bool(dec.get("label_bold", True)),
+                        default_size=sz_c,
+                        auto_chem=True,
+                    )
+                    t_c = ET.Element(
+                        "t",
+                        {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "p": f"{cx_c:.2f} {cy_c + 0.34 * sz_c:.2f}",
+                            "Justification": "Center",
+                            "CaptionJustification": "Center",
+                            "LabelJustification": "Center",
+                        },
+                    )
+                    spans_to_s_elements(t_c, lbl_spans, color_table, default_size=sz_c)
+                    fg_elems.append(t_c)
             elif dec["kind"] == "text_symbol":
                 tx = dec["x"] + dx
                 ty = dec["y"] + dy
@@ -3882,6 +5023,7 @@ class Mol:
                     text=str(dec["text"]),
                     color=dec["color"],
                     bold=bool(dec.get("bold")),
+                    italic=bool(dec.get("italic")),
                     size=sz_d,
                 )
                 spans_to_s_elements(t_el, [sp], color_table, default_size=sz_d)

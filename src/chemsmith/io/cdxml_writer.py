@@ -76,6 +76,14 @@ def _spans_to_s_xml(spans: List[Dict[str, Any]]) -> str:
     return "".join(parts)
 
 
+def _text_has_cjk(s: str) -> bool:
+    for ch in str(s or ""):
+        o = ord(ch)
+        if (0x3000 <= o <= 0x9FFF) or (0xF900 <= o <= 0xFAFF) or (0xFF00 <= o <= 0xFFEF):
+            return True
+    return False
+
+
 class _IdGen:
     def __init__(self, start: int = 100) -> None:
         self._id = start
@@ -204,6 +212,9 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
         f'Width="{_format_num(page_w)}" Height="{_format_num(page_h)}" '
         f'HeaderPosition="36" FooterPosition="36" DrawingSpace="{drawing_space}">',
     ])
+    cjk_font_id = int(style.get("cjk_font_id", 8))
+    cjk_font_name = str(style.get("cjk_font_name", "Microsoft YaHei"))
+    fonttable_close_idx = len(lines) - 2
 
     # Emit outer frame first (lowest Z), then panel dividers, then white banner pill (higher Z than border!)
     for fr in sorted(scene.frames, key=lambda x: int(x.get("z_layer", 1 if x.get("fill_solid") else 0))):
@@ -993,12 +1004,20 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
                 f'  <graphic id="{idg.next_id()}" Z="{idg.next_z()}" GraphicType="Line" '
                 f'LineWidth="1.60" BoundingBox="{sx(sp1[0])} {sy(sp1[1])} {sx(sp2[0])} {sy(sp2[1])}" color="{acol}"/>'
             )
+    used_cjk_font = False
     for cap in scene.captions:
         just = cap.get("justification", "Center")
         ccol = int(cap.get("color_idx", 3))
         csz = float(cap.get("size", label_size))
         cface = int(cap.get("face", 0))
-        cfont = int(cap.get("font_id", label_font_id))
+        cap_has_cjk = _text_has_cjk(cap["text"])
+        if cap_has_cjk and "font_id" not in cap:
+            cfont = cjk_font_id
+            used_cjk_font = True
+        else:
+            cfont = int(cap.get("font_id", label_font_id))
+            if cfont == cjk_font_id:
+                used_cjk_font = True
         spans = parse_rich_text(
             cap["text"],
             default_color_idx=ccol,
@@ -1015,6 +1034,12 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
             f'CaptionJustification="{just}" Justification="{just}" LabelJustification="{just}"{lh_attr}>'
             + _spans_to_s_xml(spans)
             + "</t>"
+        )
+
+    if used_cjk_font or any(_text_has_cjk(ln) for ln in lines):
+        lines.insert(
+            fonttable_close_idx,
+            f'  <font id="{cjk_font_id}" charset="GB2312" name="{escape(cjk_font_name)}"/>',
         )
 
     lines.append("</page>")

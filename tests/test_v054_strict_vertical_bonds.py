@@ -21,7 +21,7 @@ from chemsmith.scaffolds.pyranose_chair import chair_exo_lobes
 
 class TestV054StrictVerticalBondsAndZOrder(unittest.TestCase):
     def test_01_version_is_0_5_x(self) -> None:
-        self.assertTrue(__version__.startswith("0.5."))
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:2]), (0, 5))
 
     def test_02_haworth_furanose_vertical_bonds_strict_90_deg_and_semantic_justification(self) -> None:
         """All single-substituent vertical Haworth furanose bonds on C1/C2/C3/C4 must be strictly +/-90.0 deg (< 0.01 deg)."""

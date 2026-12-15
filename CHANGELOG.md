@@ -4,6 +4,26 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
+### Added
+- **Top-Journal Typography, Media & Structural Primitives (`workbench/rich.py`, `workbench/mol.py`, `workbench/canvas.py`, `io/cdxml_writer.py`, `scaffolds/steroid_tetracycle.py`, `scaffolds/furanose_haworth.py`)**:
+  - Full CJK / mixed CJK-Latin typography with automatic `GB2312` font registration in CDXML and fallback rendering in PNG/SVG.
+  - Steroid C17 120° zigzag side-chain layout, six protected carbohydrate presets (including cis-2,3-acetonide L-rhamnose `rha_23_acetonide_stol`), `Mol.tint_skeleton`, `Mol.attach(..., bond_color=..., preserve_sub_colors=True)`, and full `1.00 * BL` explicit `C4-H` / `C5-H` stereobonds on diacetone furanose templates.
+  - Text-interrupted `Canvas.divider(..., label=..., pill=...)`, wavy photon / double-slash / triple-step `Canvas.arrow` styles, and external raster `Canvas.image` embedding (`VImage`) across CDXML, PNG, SVG, and `.csmith.json`.
+- **Visual Highlights, Catalytic Cycles, Rich Tables & Compositing (`workbench/mol.py`, `workbench/canvas.py`, `render/png_renderer.py`, `canvas/vector_doc.py`)**:
+  - `Mol.highlight` (halo, hollow ring, bond capsule, ring polygon fill), `Mol.cap` (3D sphere, resin bead, capsule, geometric shapes flush to bond boundary), and `Mol.repeat_bracket` (multi-bond and single-bond round/square polymer brackets).
+  - Path-mounted step badges on `Canvas.arrow` and `Canvas.arc_arrow`, `Canvas.cycle` and `Canvas.dual_cycle` (shared-node figure-8 and tangent SET/HAT bridged cycles with automatic visual-bbox clearance), rich `Canvas.table` (embedded `Mol` cells, heatmap fills, full-width section headers), and upgraded `Canvas.box` (`header_bar`, `fill_gradient`, `fill_opacity`, `shape="oval"`).
+  - True RGBA `alpha_composite` blending in `png_renderer.py` and explicit `bg`/`mid`/`foreground`/`arrow`/`badge` z-layering across rectangles, ovals, lines, and curves.
+- **Non-Covalent Arcs, 3D Rigid/Organometallic Scaffolds, Scientific Diagrams & Bio-Cartoons (`workbench/diagrams.py`, `workbench/packs_3d.py`, `workbench/canvas.py`, `workbench/ops.py`)**:
+  - `Mol.set_bond(..., style="dative")`, `Mol.bridge_gap` (native `CrossingBonds`, explicit or automatic), and `Mol.pi_bond` (`eta2`/`eta3`/`eta5`/`eta6`).
+  - `Canvas.noncovalent` (`hbond`, `halogen`, `ts`, `steric`, `noe`/`noesy`/`roesy`/`hmbc`/`cosy`) and `Canvas.noe_arc` emitting smooth cubic-Bezier shafts with secant-aligned solid swallowtail arrowheads from 14 pt tight chords to long arcs.
+  - Reaction tree layouts `Canvas.fork`, `Canvas.converge`, and `Canvas.radial` (with automatic radial clearance keeping spoke shafts >= 46 pt), 15 pure-vector scientific icons (`Canvas.icon`), multi-path DFT energy profile diagrams (`Canvas.energy_profile` with `ΔΔG‡` callouts), and 1D graduated/gradient axes (`Canvas.scale_axis`).
+  - 12 built-in 3D rigid cage, polyoxometalate, and organometallic catalyst scaffolds (`bcp_111`, `propellane_111`, `bcb_110`, `bch_311`, `cubane`, `ir_ppy2_bpy`, `ir_ppy3`, `ru_bpy3`, `rh2_paddlewheel`, `metalloporphyrin`, `cp2ticl2`, `w10o32`), plus NCBI SNFG branched glycan cartoons (`Canvas.snfg_chain`) and disulfide/side-chain peptide bead chains (`Canvas.peptide_beads`).
+  - Registered all new Workbench ops and catalog entries (`rigid_3d_templates`, `scientific_icons`) in `workbench/ops.py` as single source of truth.
+- **Native ChemDraw Binary `.cdx` Curve & Protocol Fidelity (`io/normalizer.py`, `workbench/canvas.py`, `canvas/vector_doc.py`)**:
+  - Aligned binary `.cdx` encoding and decoding with native ChemDraw object/property tags: `<curve>` (`0x8008`), `CurvePoints` (`0x0A23`) in native `3*N` node-triplet format `(in_handle, anchor, out_handle)`, `CurveType` bitmask (`0x0A08`), `FillType` (`0x0A37`), `NoGo` (`0x0A38`), `Closed` (`0x0A39`), `RotationAngle` (`0x0205`), `FadePercent` (`0x0303`), and implicit-document `.cds`/`.cdx` streams.
+
 ## [0.5.11] - 2026-12-15
 
 ### Added

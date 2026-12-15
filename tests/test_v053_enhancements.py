@@ -28,7 +28,7 @@ _DISACCH_GLC_GAL_SMI = (
 
 class TestV053Enhancements(unittest.TestCase):
     def test_01_version_is_0_5_x(self) -> None:
-        self.assertTrue(__version__.startswith("0.5."))
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:2]), (0, 5))
 
     def test_02_symmetric_anhydride_bracket2_and_square_shorthand_roundtrip(self) -> None:
         """Mol.stamp(..., anhydride_shorthand='bracket2'|'square') emits curved/square brackets + subscript 2 and round-trips losslessly."""

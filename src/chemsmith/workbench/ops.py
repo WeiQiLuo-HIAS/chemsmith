@@ -21,8 +21,14 @@ WORKBENCH_OP_GROUPS: Dict[str, Tuple[str, ...]] = {
         "set_label",
         "set_label_just",
         "set_bond",
+        "bridge_gap",
+        "pi_bond",
         "recolor",
         "dim",
+        "tint_skeleton",
+        "highlight",
+        "cap",
+        "repeat_bracket",
         "show_terminal_me",
         "decorate",
         "truncate",
@@ -46,6 +52,18 @@ WORKBENCH_OP_GROUPS: Dict[str, Tuple[str, ...]] = {
         "arc_arrow",
         "branch_at",
         "branch_from",
+        "cycle",
+        "dual_cycle",
+        "noncovalent",
+        "noe_arc",
+        "fork",
+        "converge",
+        "radial",
+        "icon",
+        "energy_profile",
+        "scale_axis",
+        "snfg_chain",
+        "peptide_beads",
         "bracket",
         "text",
         "divider",
@@ -53,6 +71,7 @@ WORKBENCH_OP_GROUPS: Dict[str, Tuple[str, ...]] = {
         "sphere",
         "fragment_badge",
         "table",
+        "image",
     ),
 }
 
@@ -64,6 +83,9 @@ _KNOWN_OPS: Tuple[str, ...] = WORKBENCH_OPS
 
 def get_workbench_catalog() -> Dict[str, Any]:
     """Return on-demand catalog of Workbench ops and composable Python Canvas/Mol primitives."""
+    from .diagrams import SCIENTIFIC_ICONS
+    from .packs_3d import RIGID_3D_CANONICAL_NAMES
+
     return {
         "python_import": "from chemsmith.workbench import Canvas, Mol, get_builtin_gallery_paths",
         "presets": {
@@ -74,20 +96,27 @@ def get_workbench_catalog() -> Dict[str, Any]:
         },
         "ops": list(WORKBENCH_OPS),
         "ops_by_group": {k: list(v) for k, v in WORKBENCH_OP_GROUPS.items()},
+        "rigid_3d_templates": list(RIGID_3D_CANONICAL_NAMES),
+        "scientific_icons": list(SCIENTIFIC_ICONS),
         "python_primitives": {
             "Mol": [
-                "Mol.stamp(source, *, subs=None, conformer=None, protect=None, terminal_carbons=None, label_bond_compensation=None, wavy_anomeric=False, bond_styles=None, abbreviate_exclude=None, ...)",
+                "Mol.stamp(source, *, subs=None, conformer=None, protect=None, skeleton_color=None, ...)",
                 "Mol.clone() / .inspect() / .sites() / .site(name)",
-                "Mol.attach(site, group, dir='eq'|'ax_down'|'ax_up'|'wavy'|deg, ...) / .swap_group(old, new) / .clear_site(site) / .clear_charge(site)",
-                "Mol.set_label(target, text) / .set_label_just(site, side) / .set_bond(site_or_pair, style)",
+                "Mol.attach(site, group, dir='eq'|'ax_down'|'ax_up'|'wavy'|deg, bond_color=None, ...) / .swap_group(old, new) / .clear_site(site) / .clear_charge(site)",
+                "Mol.set_label(target, text) / .set_label_just(site, side) / .set_bond(site_or_pair, 'wavy'|'wedge'|'hash'|'bold'|'dashed'|'dative', color=...)",
+                "Mol.bridge_gap(over_bond, under_bond, auto=True) / .pi_bond(metal_site, target_sites, kind='eta2'|'eta3'|'eta5'|'eta6')",
                 "Mol.protect_oh(pg) / .markush(label) / .truncate(...) / .decorate(...) / .show_terminal_me(...)",
-                "Mol.flip_h() / .flip_v() / .flip_chair(conformer=None) / .rotate(deg) / .recolor(color) / .dim()",
+                "Mol.highlight(sites/bonds/ring, mode='halo'|'ring'|'capsule'|'ring_fill', ...) / .cap(site, label, shape='sphere'|'resin'|'capsule'|...) / .repeat_bracket(bonds_or_sites, subscript='n')",
+                "Mol.flip_h() / .flip_v() / .flip_chair(conformer=None) / .rotate(deg) / .recolor(color) / .dim() / .tint_skeleton(color, ...)",
             ],
             "Canvas": [
                 "Canvas(preset='paper'|'thesis_a4'|'slide_16_9', frame_width_pt=None, white_frame=True) / Canvas.for_slide(...) / Canvas.from_cdxml(path) / Canvas.from_doc(path)",
                 "Canvas.place(mol, *, name=None, at=..., right_of=..., align_ring_y=..., ...) / .move(h, dx, dy) / .align(handles, mode) / .distribute(handles, axis) / .group(items)",
-                "Canvas.step(src, next_mol, *, above=None, below=None, ...) / .arrow(src, dst, style=...) / .curved_arrow(...) / .arc_arrow(...) / .branch_at(arc, t, ...)",
-                "Canvas.bracket(targets, ...) / .text(...) / .divider(...) / .box(...) / .sphere(...) / .fragment_badge(...) / .table(...)",
+                "Canvas.step(src, next_mol, ...) / .arrow(..., style='solid'|'dashed'|'no_go'|'eq'|'retro'|'wavy'|'double_slash'|'triple_step', badge=...) / .curved_arrow(...) / .arc_arrow(..., badge=...) / .branch_at(arc, t, ...)",
+                "Canvas.cycle(nodes, steps=..., bg_fill=..., title=...) / .dual_cycle(left, right, shared=..., bridge=...)",
+                "Canvas.noncovalent(src, dst, kind='hbond'|'ts'|'steric'|'noe'|'hmbc') / .noe_arc(src, dst, bow=...) / .fork(src, targets) / .converge(sources, dst) / .radial(center_item, items)",
+                "Canvas.icon(name, ...) / .energy_profile(paths, callouts=...) / .scale_axis(entries, gradient=...) / .snfg_chain(chain, ...) / .peptide_beads(seq, disulfides=...)",
+                "Canvas.bracket(...) / .text(..., font=...) / .divider(..., label=..., pill=...) / .box(..., header_bar=..., fill_gradient=...) / .sphere(...) / .fragment_badge(...) / .table(..., zebra=..., Mol cells, section rows) / .image(path, ...)",
                 "Canvas.save(out_cdxml, emit_cdx=True, emit_png=True, emit_svg=False, emit_doc=False)",
             ],
         },
@@ -549,6 +578,26 @@ def run_workbench_ops(
                 step.get("site") or step.get("bond") or step.get("pair") or "C1",
                 str(step.get("style") or step.get("display") or "wavy"),
                 target=step.get("target"),
+                color=step.get("color"),
+            )
+
+        elif op == "bridge_gap":
+            m = get_mol(step.get("mol") or step.get("target"))
+            ob = tuple(step["over_bond"]) if step.get("over_bond") is not None else None
+            ub = tuple(step["under_bond"]) if step.get("under_bond") is not None else None
+            m.bridge_gap(ob, ub, auto=bool(step.get("auto", ob is None or ub is None)))
+
+        elif op == "pi_bond":
+            m = get_mol(step.get("mol") or step.get("target"))
+            m.pi_bond(
+                str(step.get("metal_site") or step.get("metal") or "M"),
+                list(step.get("target_sites") or step.get("sites") or []),
+                kind=str(step.get("kind", "auto")),
+                color=step.get("color"),
+                dashed=bool(step.get("dashed", True)),
+                ring_circle=bool(step.get("ring_circle", True)),
+                circle_dashed=bool(step.get("circle_dashed", False)),
+                line_width=float(step.get("line_width", 1.35)),
             )
 
         elif op == "flip_chair":
@@ -573,6 +622,73 @@ def run_workbench_ops(
             else:
                 tgt = step.get("target") or step.get("mol")
                 cv.dim(_resolve_handle(tgt, handles), col)
+
+        elif op == "tint_skeleton":
+            m = get_mol(step.get("mol") or step.get("target"))
+            hl_b = [tuple(p) for p in (step.get("highlight_bonds") or ())] or None
+            m.tint_skeleton(
+                str(step.get("color", "#808080")),
+                keep_sites=step.get("keep_sites"),
+                highlight_bonds=hl_b,
+                highlight_color=step.get("highlight_color"),
+            )
+
+        elif op == "highlight":
+            m = get_mol(step.get("mol") or step.get("target"))
+            b_pairs = [tuple(p) for p in (step.get("bonds") or ())] or None
+            m.highlight(
+                sites=step.get("sites") if step.get("sites") is not None else step.get("site"),
+                bonds=b_pairs,
+                ring=step.get("ring"),
+                mode=str(step.get("mode", "auto")),
+                color=str(step.get("color", "blue")),
+                opacity=float(step.get("opacity", 0.30)),
+                radius_bl=float(step.get("radius_bl", 0.44)),
+                width_bl=float(step.get("width_bl", 0.50)),
+                stroke=step.get("stroke"),
+                line_width=float(step.get("line_width", 1.4)),
+                dashed=bool(step.get("dashed", False)),
+                label=step.get("label"),
+                label_color=step.get("label_color"),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+            )
+
+        elif op == "cap":
+            m = get_mol(step.get("mol") or step.get("target"))
+            m.cap(
+                str(step["site"]),
+                str(step.get("label", "")),
+                shape=str(step.get("shape", "sphere")),
+                dir=step.get("dir", "auto"),
+                length_bl=float(step.get("length_bl", 1.08)),
+                display=str(step.get("display", "")),
+                bond_color=step.get("bond_color"),
+                color=step.get("color"),
+                border=step.get("border"),
+                line_width=float(step.get("line_width", 1.15)),
+                radius=float(step["radius"]) if step.get("radius") is not None else None,
+                width=float(step["width"]) if step.get("width") is not None else None,
+                height=float(step["height"]) if step.get("height") is not None else None,
+                label_color=str(step.get("label_color", "black")),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                label_bold=bool(step.get("label_bold", True)),
+                flip_c6=bool(step.get("flip_c6", False)),
+            )
+
+        elif op == "repeat_bracket":
+            m = get_mol(step.get("mol") or step.get("target"))
+            bs_raw = step.get("bonds_or_sites") or step.get("bonds") or step.get("sites") or []
+            m.repeat_bracket(
+                bs_raw,
+                subscript=str(step.get("subscript", "n")),
+                style=str(step.get("style", "square")),
+                color=str(step.get("color", "black")),
+                line_width=float(step.get("line_width", 1.35)),
+                height_bl=float(step["height_bl"]) if step.get("height_bl") is not None else None,
+                lip_size=float(step["lip_size"]) if step.get("lip_size") is not None else None,
+                label_size=float(step.get("label_size", 11.0)),
+                italic_sub=bool(step.get("italic_sub", True)),
+            )
 
         elif op == "show_terminal_me":
             m = get_mol(step.get("mol") or step.get("target"))
@@ -754,6 +870,15 @@ def run_workbench_ops(
                 head_size=int(step.get("head_size", 850)),
                 line_gap=float(step["line_gap"]) if step.get("line_gap") is not None else None,
                 parallel_sep=float(step.get("parallel_sep", 13.5)),
+                parallel_waves=int(step.get("parallel_waves", 1)),
+                badge=step.get("badge"),
+                badge_t=float(step.get("badge_t", 0.5)),
+                badge_style=str(step.get("badge_style", "circle")),
+                badge_fill=str(step.get("badge_fill", "#111827")),
+                badge_color=str(step.get("badge_color", "#FFFFFF")),
+                badge_border=step.get("badge_border"),
+                badge_size=float(step.get("badge_size", 9.5)),
+                badge_offset=float(step.get("badge_offset", 0.0)),
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role") or "reaction_arrow",
                 tags=step.get("tags"),
@@ -835,6 +960,14 @@ def run_workbench_ops(
                 label_color=step.get("label_color"),
                 label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
                 label_bold=bool(step.get("label_bold", False)),
+                badge=step.get("badge"),
+                badge_t=float(step.get("badge_t", 0.5)),
+                badge_style=str(step.get("badge_style", "circle")),
+                badge_fill=str(step.get("badge_fill", "#111827")),
+                badge_color=str(step.get("badge_color", "#FFFFFF")),
+                badge_border=step.get("badge_border"),
+                badge_size=float(step.get("badge_size", 9.5)),
+                badge_offset=float(step.get("badge_offset", 0.0)),
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role") or "cycle_arc",
                 tags=step.get("tags"),
@@ -876,8 +1009,430 @@ def run_workbench_ops(
                 label_color=step.get("label_color"),
                 label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
                 label_bold=bool(step.get("label_bold", False)),
+                badge=step.get("badge"),
+                badge_t=float(step.get("badge_t", 0.5)),
+                badge_style=str(step.get("badge_style", "circle")),
+                badge_fill=str(step.get("badge_fill", "#111827")),
+                badge_color=str(step.get("badge_color", "#FFFFFF")),
+                badge_border=step.get("badge_border"),
+                badge_size=float(step.get("badge_size", 9.5)),
+                badge_offset=float(step.get("badge_offset", 0.0)),
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role") or "cycle_branch",
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op in ("cycle", "dual_cycle"):
+            def _hydrate_cycle_node(n_raw: Any) -> Any:
+                if isinstance(n_raw, str) and n_raw in mols:
+                    return mols[n_raw]
+                if isinstance(n_raw, str) and n_raw in handles:
+                    return handles[n_raw]
+                if isinstance(n_raw, dict):
+                    nd_c = dict(n_raw)
+                    if isinstance(nd_c.get("mol"), str):
+                        nd_c["mol"] = get_mol(nd_c["mol"])
+                    if isinstance(nd_c.get("handle"), str):
+                        nd_c["handle"] = _resolve_handle(nd_c["handle"], handles)
+                    return nd_c
+                return n_raw
+
+            def _hydrate_cycle_steps(raw_steps: Any) -> Any:
+                if not isinstance(raw_steps, list):
+                    return raw_steps
+                out_s = []
+                for sc in raw_steps:
+                    if not isinstance(sc, dict):
+                        out_s.append(sc)
+                        continue
+                    sc_c = dict(sc)
+                    for bk in ("in_branch", "out_branch"):
+                        if isinstance(sc_c.get(bk), dict):
+                            bc = dict(sc_c[bk])
+                            if isinstance(bc.get("mol"), str):
+                                bc["mol"] = get_mol(bc["mol"])
+                            if isinstance(bc.get("target"), str):
+                                bc["target"] = _resolve_handle(bc["target"], handles)
+                            sc_c[bk] = bc
+                    out_s.append(sc_c)
+                return out_s
+
+            alias = step.get("as") or step.get("name")
+            ctr_val = _resolve_xy_anchor(step, handles) or (tuple(float(v) for v in step["center"]) if step.get("center") is not None else (0.0, 0.0))
+            if op == "cycle":
+                nodes_h = [_hydrate_cycle_node(n) for n in (step.get("nodes") or [])]
+                h = cv.cycle(
+                    nodes_h,
+                    center=(float(ctr_val[0]), float(ctr_val[1])),
+                    radius=float(step.get("radius", 108.0)),
+                    rx=float(step["rx"]) if step.get("rx") is not None else None,
+                    ry=float(step["ry"]) if step.get("ry") is not None else None,
+                    start_angle=float(step.get("start_angle", -90.0)),
+                    cw=bool(step.get("cw", True)),
+                    steps=_hydrate_cycle_steps(step.get("steps")),
+                    title=step.get("title"),
+                    title_color=str(step.get("title_color", "black")),
+                    title_size=float(step["title_size"]) if step.get("title_size") is not None else None,
+                    title_bold=bool(step.get("title_bold", True)),
+                    bg_fill=step.get("bg_fill"),
+                    bg_opacity=float(step.get("bg_opacity", 0.14)),
+                    bg_border=step.get("bg_border"),
+                    bg_dashed=bool(step.get("bg_dashed", False)),
+                    bg_scale=float(step.get("bg_scale", 0.90)),
+                    color=str(step.get("color", "black")),
+                    line_width=float(step.get("line_width", 1.55)),
+                    head_size=int(step.get("head_size", 850)),
+                    pad=float(step.get("pad", 10.0)),
+                    font=step.get("font"),
+                    name=str(alias) if alias else None,
+                    tags=step.get("tags"),
+                )
+            else:
+                l_d = dict(step.get("left") or {})
+                r_d = dict(step.get("right") or {})
+                l_d["nodes"] = [_hydrate_cycle_node(n) for n in (l_d.get("nodes") or [])]
+                r_d["nodes"] = [_hydrate_cycle_node(n) for n in (r_d.get("nodes") or [])]
+                if "steps" in l_d:
+                    l_d["steps"] = _hydrate_cycle_steps(l_d["steps"])
+                if "steps" in r_d:
+                    r_d["steps"] = _hydrate_cycle_steps(r_d["steps"])
+                sh_n = _hydrate_cycle_node(step["shared"]) if step.get("shared") is not None else None
+                h = cv.dual_cycle(
+                    l_d,
+                    r_d,
+                    shared=sh_n,
+                    mode=str(step.get("mode", "auto")),
+                    center=(float(ctr_val[0]), float(ctr_val[1])),
+                    gap=float(step.get("gap", 52.0)),
+                    bridge=step.get("bridge"),
+                    font=step.get("font"),
+                    name=str(alias) if alias else None,
+                    tags=step.get("tags"),
+                )
+            cyc_key = str(alias) if alias else f"{op}_{idx}"
+            handles[cyc_key] = h
+
+        elif op in ("noncovalent", "noe_arc"):
+            alias = step.get("as") or step.get("name")
+            ep_src, ep_dst = _resolve_endpoints(step, handles, op_name=op, as_points=True)
+            if op == "noe_arc":
+                h = cv.noe_arc(
+                    ep_src,
+                    ep_dst,
+                    bow=float(step["bow"]) if step.get("bow") is not None else None,
+                    bend=float(step["bend"]) if step.get("bend") is not None else None,
+                    color=str(step.get("color", "#2563EB")),
+                    dashed=bool(step.get("dashed", True)),
+                    double_headed=bool(step.get("double_headed", True)),
+                    line_width=float(step.get("line_width", 1.25)),
+                    head_size=int(step.get("head_size", 620)),
+                    trim=float(step.get("trim", 3.5)),
+                    label=step.get("label"),
+                    label_offset=float(step.get("label_offset", 9.0)),
+                    label_size=float(step.get("label_size", 9.0)),
+                    name=str(alias) if alias else None,
+                    tags=step.get("tags"),
+                )
+            else:
+                h = cv.noncovalent(
+                    ep_src,
+                    ep_dst,
+                    kind=str(step.get("kind", "hbond")),
+                    color=step.get("color"),
+                    line_width=float(step["line_width"]) if step.get("line_width") is not None else None,
+                    bend=float(step["bend"]) if step.get("bend") is not None else None,
+                    bow=float(step["bow"]) if step.get("bow") is not None else None,
+                    dashed=bool(step["dashed"]) if step.get("dashed") is not None else None,
+                    double_headed=bool(step["double_headed"]) if step.get("double_headed") is not None else None,
+                    head_size=int(step.get("head_size", 620)),
+                    trim=float(step.get("trim", 4.0)),
+                    label=step.get("label"),
+                    label_offset=float(step.get("label_offset", 9.0)),
+                    label_size=float(step.get("label_size", 9.0)),
+                    label_color=step.get("label_color"),
+                    font=step.get("font"),
+                    name=str(alias) if alias else None,
+                    tags=step.get("tags"),
+                )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "fork":
+            alias = step.get("as") or step.get("name")
+            h_s = _resolve_handle(step.get("src") if step.get("src") is not None else step["from"], handles)
+            h_ts = [_resolve_handle(t, handles) for t in (step.get("targets") or step.get("to") or [])]
+            h = cv.fork(
+                h_s,
+                h_ts,
+                labels=step.get("labels"),
+                style=str(step.get("style", "elbow")),
+                color=str(step.get("color", "black")),
+                line_width=float(step.get("line_width", 1.4)),
+                gap=float(step.get("gap", 16.0)),
+                stub_ratio=float(step.get("stub_ratio", 0.35)),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                name=str(alias) if alias else None,
+                tags=step.get("tags"),
+            )
+            handles[str(alias) if alias else f"fork_{idx}"] = h
+
+        elif op == "converge":
+            alias = step.get("as") or step.get("name")
+            h_ss = [_resolve_handle(s, handles) for s in (step.get("sources") or step.get("from") or [])]
+            h_d = _resolve_handle(step.get("dst") if step.get("dst") is not None else step["to"], handles)
+            h = cv.converge(
+                h_ss,
+                h_d,
+                above=step.get("above"),
+                below=step.get("below"),
+                style=str(step.get("style", "elbow")),
+                color=str(step.get("color", "black")),
+                line_width=float(step.get("line_width", 1.4)),
+                gap=float(step.get("gap", 16.0)),
+                stub_ratio=float(step.get("stub_ratio", 0.38)),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                badge=step.get("badge"),
+                name=str(alias) if alias else None,
+                tags=step.get("tags"),
+            )
+            handles[str(alias) if alias else f"converge_{idx}"] = h
+
+        elif op == "radial":
+            alias = step.get("as") or step.get("name")
+            def _hyd_rad(v: Any) -> Any:
+                if isinstance(v, str) and v in mols:
+                    return mols[v]
+                if isinstance(v, str) and v in handles:
+                    return handles[v]
+                if isinstance(v, dict):
+                    vd = dict(v)
+                    if isinstance(vd.get("mol"), str):
+                        vd["mol"] = get_mol(vd["mol"])
+                    return vd
+                return v
+            ctr_xy = _resolve_xy_anchor(step, handles) or (tuple(float(v) for v in step["center"]) if step.get("center") is not None else (0.0, 0.0))
+            hub_item = _hyd_rad(step.get("hub") if step.get("hub") is not None else step.get("center_item"))
+            spokes_h = [_hyd_rad(it) for it in (step.get("items") or step.get("spokes") or [])]
+            h = cv.radial(
+                hub_item,
+                spokes_h,
+                center=(float(ctr_xy[0]), float(ctr_xy[1])),
+                radius=float(step.get("radius", 148.0)),
+                rx=float(step["rx"]) if step.get("rx") is not None else None,
+                ry=float(step["ry"]) if step.get("ry") is not None else None,
+                start_angle=float(step.get("start_angle", -90.0)),
+                cw=bool(step.get("cw", True)),
+                arrow_mode=str(step.get("arrow_mode", "out")),
+                color=str(step.get("color", "black")),
+                line_width=float(step.get("line_width", 1.4)),
+                pad=float(step.get("pad", 12.0)),
+                orbit_border=step.get("orbit_border"),
+                orbit_fill=step.get("orbit_fill"),
+                orbit_opacity=float(step.get("orbit_opacity", 0.08)),
+                orbit_dashed=bool(step.get("orbit_dashed", True)),
+                font=step.get("font"),
+                name=str(alias) if alias else None,
+                tags=step.get("tags"),
+            )
+            handles[str(alias) if alias else f"radial_{idx}"] = h
+
+        elif op == "icon":
+            alias = step.get("as") or step.get("name")
+            at_val = _resolve_xy_anchor(step, handles)
+            h = cv.icon(
+                str(step.get("icon") or step.get("icon_name") or step.get("kind") or "led"),
+                at=at_val,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                align_cx=_resolve_handle_or_float(step.get("align_cx"), handles, attr="cx"),
+                align_y=_resolve_handle_or_float(step.get("align_y"), handles, attr="cy"),
+                gap=float(step.get("gap", 12.0)),
+                size=float(step.get("size", 28.0)),
+                color=step.get("color"),
+                accent=step.get("accent"),
+                label=step.get("label"),
+                label_size=float(step.get("label_size", 9.0)),
+                label_color=step.get("label_color"),
+                font=step.get("font"),
+                name=str(alias) if alias else None,
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "energy_profile":
+            alias = step.get("as") or step.get("name")
+            at_val = _resolve_xy_anchor(step, handles)
+            def _hyd_pes_states(st_list: Any) -> List[Any]:
+                out_l = []
+                for s_el in (st_list or []):
+                    if isinstance(s_el, dict):
+                        sc = dict(s_el)
+                        if isinstance(sc.get("mol"), str):
+                            sc["mol"] = get_mol(sc["mol"])
+                        out_l.append(sc)
+                    else:
+                        out_l.append(s_el)
+                return out_l
+            raw_paths = step.get("paths") or step.get("states") or []
+            if raw_paths and isinstance(raw_paths[0], dict) and ("energy" in raw_paths[0] or "E" in raw_paths[0]):
+                hyd_paths = _hyd_pes_states(raw_paths)
+            else:
+                hyd_paths = []
+                for p_el in raw_paths:
+                    if isinstance(p_el, dict):
+                        pc = dict(p_el)
+                        pc["states"] = _hyd_pes_states(pc.get("states") or pc.get("steps"))
+                        hyd_paths.append(pc)
+                    elif isinstance(p_el, list):
+                        hyd_paths.append(_hyd_pes_states(p_el))
+            h = cv.energy_profile(
+                hyd_paths,
+                at=at_val,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                align_left=_resolve_handle_or_float(step.get("align_left"), handles, attr="left"),
+                align_cx=_resolve_handle_or_float(step.get("align_cx"), handles, attr="cx"),
+                align_x=str(step.get("align_x", "left")),
+                gap=float(step.get("gap", 24.0)),
+                width=float(step.get("width", 420.0)),
+                height=float(step.get("height", 210.0)),
+                y_label=str(step.get("y_label", "ΔG (kcal/mol)")),
+                x_label=str(step.get("x_label", "Reaction Coordinate")),
+                title=step.get("title"),
+                y_min=float(step["y_min"]) if step.get("y_min") is not None else None,
+                y_max=float(step["y_max"]) if step.get("y_max") is not None else None,
+                show_values=bool(step.get("show_values", True)),
+                show_zero_line=bool(step.get("show_zero_line", True)),
+                step_width=float(step["step_width"]) if step.get("step_width") is not None else None,
+                callouts=step.get("callouts"),
+                font_size=float(step.get("font_size", 9.5)),
+                font=step.get("font"),
+                name=str(alias) if alias else None,
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "scale_axis":
+            alias = step.get("as") or step.get("name")
+            at_val = _resolve_xy_anchor(step, handles)
+            ents_h = []
+            for e_raw in (step.get("entries") or []):
+                ec = dict(e_raw)
+                if isinstance(ec.get("mol"), str):
+                    ec["mol"] = get_mol(ec["mol"])
+                ents_h.append(ec)
+            h = cv.scale_axis(
+                ents_h,
+                at=at_val,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                align_left=_resolve_handle_or_float(step.get("align_left"), handles, attr="left"),
+                align_cx=_resolve_handle_or_float(step.get("align_cx"), handles, attr="cx"),
+                align_x=str(step.get("align_x", "left")),
+                gap=float(step.get("gap", 24.0)),
+                orient=str(step.get("orient", "h")),
+                length=float(step.get("length", 480.0)),
+                vmin=float(step["vmin"]) if step.get("vmin") is not None else None,
+                vmax=float(step["vmax"]) if step.get("vmax") is not None else None,
+                ticks=step.get("ticks"),
+                unit=str(step.get("unit", "")),
+                title=step.get("title"),
+                gradient=step.get("gradient"),
+                bar_thickness=float(step.get("bar_thickness", 9.0)),
+                axis_color=str(step.get("axis_color", "#1E293B")),
+                arrow_ends=str(step.get("arrow_ends", "end")),
+                stem_len=float(step.get("stem_len", 20.0)),
+                font_size=float(step.get("font_size", 9.5)),
+                font=step.get("font"),
+                name=str(alias) if alias else None,
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "snfg_chain":
+            alias = step.get("as") or step.get("name")
+            at_val = _resolve_xy_anchor(step, handles)
+            rem_mol = get_mol(step["reducing_end_mol"]) if isinstance(step.get("reducing_end_mol"), str) else None
+            h = cv.snfg_chain(
+                step.get("chain") or step.get("tree") or [],
+                at=at_val,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                align_left=_resolve_handle_or_float(step.get("align_left"), handles, attr="left"),
+                align_cx=_resolve_handle_or_float(step.get("align_cx"), handles, attr="cx"),
+                align_y=_resolve_handle_or_float(step.get("align_y"), handles, attr="cy"),
+                align_x=str(step.get("align_x", "left")),
+                gap=float(step.get("gap", 20.0)),
+                direction=str(step.get("direction", "rtl")),
+                step_x=float(step.get("step_x", 44.0)),
+                step_y=float(step.get("step_y", 38.0)),
+                symbol_radius=float(step.get("symbol_radius", 10.5)),
+                show_labels=bool(step.get("show_labels", False)),
+                reducing_end_label=step.get("reducing_end_label"),
+                reducing_end_mol=rem_mol,
+                link_size=float(step.get("link_size", 8.5)),
+                font=step.get("font"),
+                name=str(alias) if alias else None,
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "peptide_beads":
+            alias = step.get("as") or step.get("name")
+            at_val = _resolve_xy_anchor(step, handles)
+            seq_raw = step.get("sequence") or step.get("residues") or []
+            if isinstance(seq_raw, list):
+                seq_h = []
+                for r_el in seq_raw:
+                    if isinstance(r_el, dict) and isinstance(r_el.get("mol"), str):
+                        rc = dict(r_el)
+                        rc["mol"] = get_mol(rc["mol"])
+                        seq_h.append(rc)
+                    else:
+                        seq_h.append(r_el)
+            else:
+                seq_h = seq_raw
+            h = cv.peptide_beads(
+                seq_h,
+                at=at_val,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                align_left=_resolve_handle_or_float(step.get("align_left"), handles, attr="left"),
+                align_cx=_resolve_handle_or_float(step.get("align_cx"), handles, attr="cx"),
+                align_y=_resolve_handle_or_float(step.get("align_y"), handles, attr="cy"),
+                align_x=str(step.get("align_x", "left")),
+                gap=float(step.get("gap", 20.0)),
+                spacing=float(step.get("spacing", 34.0)),
+                radius=float(step.get("radius", 12.0)),
+                shape=str(step.get("shape", "sphere")),
+                n_term=step.get("n_term", "H2N"),
+                c_term=step.get("c_term", "CO2H"),
+                disulfides=[tuple(p) for p in (step.get("disulfides") or ())] or None,
+                font_size=float(step.get("font_size", 10.0)),
+                font=step.get("font"),
+                name=str(alias) if alias else None,
                 tags=step.get("tags"),
             )
             handles[h.id] = h
@@ -909,6 +1464,8 @@ def run_workbench_ops(
                 bold=bool(step.get("bold", False)),
                 italic=bool(step.get("italic", False)),
                 color=str(step.get("color", "black")),
+                font=step.get("font"),
+                font_family=step.get("font_family"),
                 just=step.get("just"),
                 line_height=float(step["line_height"]) if step.get("line_height") is not None else None,
                 dx=float(step.get("dx", 0.0)),
@@ -943,6 +1500,17 @@ def run_workbench_ops(
                 color=str(step.get("color", "black")),
                 line_width=float(step.get("line_width", 0.9)),
                 dashed=bool(step.get("dashed", False)),
+                label=step.get("label"),
+                label_pos=str(step.get("label_pos", "center")),
+                label_color=step.get("label_color"),
+                label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
+                label_bold=bool(step.get("label_bold", True)),
+                label_pad=float(step.get("label_pad", 8.0)),
+                pill=bool(step.get("pill", False)),
+                pill_fill=step.get("pill_fill"),
+                pill_border=step.get("pill_border"),
+                font=step.get("font"),
+                font_family=step.get("font_family"),
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role") or "divider",
                 tags=step.get("tags"),
@@ -966,18 +1534,30 @@ def run_workbench_ops(
                 pad_x=float(step["pad_x"]) if step.get("pad_x") is not None else None,
                 pad_y=float(step["pad_y"]) if step.get("pad_y") is not None else None,
                 fill=step.get("fill"),
+                fill_opacity=float(step.get("fill_opacity", 1.0)),
+                fill_gradient=step.get("fill_gradient"),
+                gradient_orient=str(step.get("gradient_orient", "v")),
                 border=step.get("border", "#94A3B8"),
                 line_width=float(step.get("line_width", 1.2)),
                 dashed=bool(step.get("dashed", False)),
                 rounded=bool(step.get("rounded", True)),
                 corner_radius=float(step.get("corner_radius", 600.0)),
                 shadow=bool(step.get("shadow", False)),
+                shape=str(step.get("shape", "rect")),
                 layer=str(step.get("layer", "background")),
                 label=step.get("label"),
                 label_pos=str(step.get("label_pos", "auto")),
                 label_color=str(step.get("label_color", "black")),
                 label_size=float(step["label_size"]) if step.get("label_size") is not None else None,
                 label_bold=bool(step.get("label_bold", True)),
+                header_bar=step.get("header_bar"),
+                header_bg=str(step.get("header_bg", "#1E3A8A")),
+                header_color=str(step.get("header_color", "#FFFFFF")),
+                header_size=float(step["header_size"]) if step.get("header_size") is not None else None,
+                header_bold=bool(step.get("header_bold", True)),
+                header_align=str(step.get("header_align", "left")),
+                font=step.get("font"),
+                font_family=step.get("font_family"),
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role"),
                 tags=step.get("tags"),
@@ -1070,9 +1650,32 @@ def run_workbench_ops(
         elif op == "table":
             alias = step.get("as") or step.get("name")
             at_val = _resolve_xy_anchor(step, handles)
+
+            def _hydrate_tbl_cell(c_v: Any) -> Any:
+                if isinstance(c_v, dict) and isinstance(c_v.get("mol"), str):
+                    cc = dict(c_v)
+                    cc["mol"] = get_mol(cc["mol"])
+                    return cc
+                return c_v
+
+            hdrs_h = [_hydrate_tbl_cell(hc) for hc in (step.get("headers") or [])]
+            rows_h = []
+            for rv in (step.get("rows") or []):
+                if isinstance(rv, dict):
+                    rc = dict(rv)
+                    if "cells" in rc and isinstance(rc["cells"], list):
+                        rc["cells"] = [_hydrate_tbl_cell(cv_i) for cv_i in rc["cells"]]
+                    elif "values" in rc and isinstance(rc["values"], list):
+                        rc["values"] = [_hydrate_tbl_cell(cv_i) for cv_i in rc["values"]]
+                    rows_h.append(rc)
+                elif isinstance(rv, list):
+                    rows_h.append([_hydrate_tbl_cell(cv_i) for cv_i in rv])
+                else:
+                    rows_h.append(rv)
+
             h = cv.table(
-                headers=step.get("headers") or [],
-                rows=step.get("rows") or [],
+                headers=hdrs_h,
+                rows=rows_h,
                 below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
                 above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
                 right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
@@ -1093,8 +1696,12 @@ def run_workbench_ops(
                 footnote_size=float(step["footnote_size"]) if step.get("footnote_size") is not None else None,
                 header_bg=str(step.get("header_bg", "#EDEDED")),
                 highlight_bg=str(step.get("highlight_bg", "#EFF5FB")),
+                zebra=bool(step.get("zebra", False)),
+                zebra_bg=str(step.get("zebra_bg", "#F8FAFC")),
                 monochrome=bool(step.get("monochrome", False)),
                 color=str(step.get("color", "black")),
+                font=step.get("font"),
+                font_family=step.get("font_family"),
                 rule_width=float(step.get("rule_width", 1.25)),
                 mid_rule_width=float(step.get("mid_rule_width", 0.85)),
                 col_pad_x=float(step.get("col_pad_x", 14.0)),
@@ -1103,6 +1710,42 @@ def run_workbench_ops(
                 min_width=float(step["min_width"]) if step.get("min_width") is not None else None,
                 name=str(alias) if alias else None,
                 semantic_role=step.get("semantic_role") or step.get("role") or "screening_table",
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "image":
+            alias = step.get("as") or step.get("name")
+            at_val = _resolve_xy_anchor(step, handles)
+            h = cv.image(
+                str(step.get("path") or step.get("src") or ""),
+                at=at_val,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                align_cx=_resolve_handle_or_float(step.get("align_cx"), handles, attr="cx"),
+                align_y=_resolve_handle_or_float(step.get("align_y"), handles, attr="cy"),
+                align_ring_y=_resolve_handle_or_float(step.get("align_ring_y"), handles, attr="ring_cy"),
+                width=float(step["width"]) if step.get("width") is not None else None,
+                height=float(step["height"]) if step.get("height") is not None else None,
+                gap=float(step.get("gap", 16.0)),
+                clip=str(step.get("clip", "none")),
+                corner_radius=float(step.get("corner_radius", 8.0)),
+                border=step.get("border"),
+                border_width=float(step.get("border_width", 1.0)),
+                opacity=float(step.get("opacity", 1.0)),
+                caption=step.get("caption"),
+                caption_size=float(step["caption_size"]) if step.get("caption_size") is not None else None,
+                caption_color=str(step.get("caption_color", "black")),
+                symbol=step.get("symbol"),
+                font=step.get("font"),
+                font_family=step.get("font_family"),
+                layer=str(step.get("layer", "foreground")),
+                name=str(alias) if alias else None,
+                semantic_role=step.get("semantic_role") or step.get("role") or "image",
                 tags=step.get("tags"),
             )
             handles[h.id] = h

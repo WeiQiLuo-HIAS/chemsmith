@@ -27,7 +27,7 @@ _DISACCH_LACTONE_SMILES = (
 
 class TestV052FieldBugfixes(unittest.TestCase):
     def test_01_version_is_0_5_x(self) -> None:
-        self.assertTrue(__version__.startswith("0.5."))
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:2]), (0, 5))
 
     def test_02_mnba_symmetric_anhydride_full_and_ortho_no2_separated(self) -> None:
         """Mol.stamp(MNBA) must render the complete 21-node symmetric anhydride without colliding ortho-NO2 labels."""

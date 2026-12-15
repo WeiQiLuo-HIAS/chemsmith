@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import math
 from pathlib import Path
 from typing import List, Tuple, Union
@@ -12,6 +13,7 @@ from ..canvas.vector_doc import (
     VArrow,
     VBracket,
     VDot,
+    VImage,
     VLine,
     VOrbital,
     VOval,
@@ -94,7 +96,20 @@ def render_svg_text(vdoc: VectorDoc) -> str:
     for item in vdoc.sorted_items():
         if isinstance(item, VRect):
             fill_s = escape(item.fill) if item.fill else "none"
-            op_r = f' fill-opacity="{item.fill_opacity:.3f}"' if (item.fill and float(getattr(item, "fill_opacity", 1.0)) < 0.999) else ""
+            grad_stops = getattr(item, "fill_gradient", None)
+            if grad_stops and len(grad_stops) >= 2:
+                grad_count += 1
+                gid = f"rect-grad-{grad_count}"
+                ori_g = str(getattr(item, "gradient_orient", "v") or "v").strip().lower()
+                x2_g, y2_g = ("100%", "0%") if ori_g.startswith("h") else ("0%", "100%")
+                stop_xml = []
+                n_s = len(grad_stops) - 1
+                for idx_s, c_s in enumerate(grad_stops):
+                    pct = 100.0 * idx_s / float(max(1, n_s))
+                    stop_xml.append(f'<stop offset="{pct:.1f}%" stop-color="{escape(c_s)}"/>')
+                parts.append(f'<linearGradient id="{gid}" x1="0%" y1="0%" x2="{x2_g}" y2="{y2_g}">{"".join(stop_xml)}</linearGradient>')
+                fill_s = f"url(#{gid})"
+            op_r = f' fill-opacity="{item.fill_opacity:.3f}"' if ((item.fill or grad_stops) and float(getattr(item, "fill_opacity", 1.0)) < 0.999) else ""
             stroke_s = escape(item.stroke) if item.stroke else "none"
             sw = f"{item.stroke_width:.2f}" if item.stroke else "0"
             dash_a = f' stroke-dasharray="{item.dash[0]:.1f},{item.dash[1]:.1f}"' if item.dash else ""
@@ -329,6 +344,75 @@ def render_svg_text(vdoc: VectorDoc) -> str:
                 else:
                     parts.append(
                         f'<path d="{d_str}" fill="none" stroke="{escape(item.stroke)}" stroke-width="{item.stroke_width:.2f}"/>'
+                    )
+
+        elif isinstance(item, VImage):
+            iw = max(1.0, item.x2 - item.x1)
+            ih = max(1.0, item.y2 - item.y1)
+            clip_m = str(item.clip or "none").strip().lower()
+            clip_attr = ""
+            if clip_m in ("circle", "rounded"):
+                grad_count += 1
+                cid = f"img-clip-{grad_count}"
+                if clip_m == "circle":
+                    cx_i, cy_i = 0.5 * (item.x1 + item.x2), 0.5 * (item.y1 + item.y2)
+                    parts.append(
+                        f'<clipPath id="{cid}"><ellipse cx="{cx_i:.2f}" cy="{cy_i:.2f}" '
+                        f'rx="{0.5 * iw:.2f}" ry="{0.5 * ih:.2f}"/></clipPath>'
+                    )
+                else:
+                    rad_i = max(2.0, float(item.rx or 6.0))
+                    parts.append(
+                        f'<clipPath id="{cid}"><rect x="{item.x1:.2f}" y="{item.y1:.2f}" '
+                        f'width="{iw:.2f}" height="{ih:.2f}" rx="{rad_i:.2f}" ry="{rad_i:.2f}"/></clipPath>'
+                    )
+                clip_attr = f' clip-path="url(#{cid})"'
+            p_img = Path(item.path)
+            href = ""
+            if p_img.is_file():
+                ext = p_img.suffix.lower().lstrip(".")
+                mime = {
+                    "png": "image/png",
+                    "jpg": "image/jpeg",
+                    "jpeg": "image/jpeg",
+                    "webp": "image/webp",
+                    "gif": "image/gif",
+                    "svg": "image/svg+xml",
+                }.get(ext, "image/png")
+                try:
+                    b64 = base64.b64encode(p_img.read_bytes()).decode("ascii")
+                    href = f"data:{mime};base64,{b64}"
+                except Exception:
+                    href = ""
+            if href:
+                op_i = f' opacity="{item.opacity:.3f}"' if float(item.opacity) < 0.999 else ""
+                parts.append(
+                    f'<image x="{item.x1:.2f}" y="{item.y1:.2f}" width="{iw:.2f}" height="{ih:.2f}" '
+                    f'href="{href}" preserveAspectRatio="none"{clip_attr}{op_i}/>'
+                )
+            else:
+                parts.append(
+                    f'<rect x="{item.x1:.2f}" y="{item.y1:.2f}" width="{iw:.2f}" height="{ih:.2f}" '
+                    f'fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.0"{clip_attr}/>'
+                )
+            if item.border and float(item.border_width) > 0.0:
+                if clip_m == "circle":
+                    cx_i, cy_i = 0.5 * (item.x1 + item.x2), 0.5 * (item.y1 + item.y2)
+                    parts.append(
+                        f'<ellipse cx="{cx_i:.2f}" cy="{cy_i:.2f}" rx="{0.5 * iw:.2f}" ry="{0.5 * ih:.2f}" '
+                        f'fill="none" stroke="{escape(item.border)}" stroke-width="{item.border_width:.2f}"/>'
+                    )
+                elif clip_m == "rounded":
+                    rad_i = max(2.0, float(item.rx or 6.0))
+                    parts.append(
+                        f'<rect x="{item.x1:.2f}" y="{item.y1:.2f}" width="{iw:.2f}" height="{ih:.2f}" '
+                        f'rx="{rad_i:.2f}" ry="{rad_i:.2f}" fill="none" stroke="{escape(item.border)}" '
+                        f'stroke-width="{item.border_width:.2f}"/>'
+                    )
+                else:
+                    parts.append(
+                        f'<rect x="{item.x1:.2f}" y="{item.y1:.2f}" width="{iw:.2f}" height="{ih:.2f}" '
+                        f'fill="none" stroke="{escape(item.border)}" stroke-width="{item.border_width:.2f}"/>'
                     )
 
         elif isinstance(item, VDot):

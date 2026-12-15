@@ -13,6 +13,7 @@ from ..canvas.vector_doc import (
     VArrow,
     VBracket,
     VDot,
+    VImage,
     VLine,
     VOrbital,
     VOval,
@@ -37,40 +38,167 @@ def _hex_to_rgba(hx: Optional[str], alpha: int = 255) -> Tuple[int, int, int, in
     return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), alpha)
 
 
-def _find_font_file(bold: bool = False, italic: bool = False) -> Optional[str]:
-    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    candidates: List[Path] = []
-    if bold and italic:
-        names = ["arialbi.ttf", "DejaVuSans-BoldOblique.ttf", "LiberationSans-BoldItalic.ttf"]
-    elif bold:
-        names = ["arialbd.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "segoeuib.ttf"]
-    elif italic:
-        names = ["ariali.ttf", "DejaVuSans-Oblique.ttf", "LiberationSans-Italic.ttf"]
-    else:
-        names = ["arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "segoeui.ttf"]
+_NAMED_FONT_CANDIDATES: Dict[str, Tuple[List[str], List[str], List[str], List[str]]] = {
+    # key: (regular, bold, italic, bold_italic)
+    "arial": (
+        ["arial.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "segoeui.ttf"],
+        ["arialbd.ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "segoeuib.ttf"],
+        ["ariali.ttf", "LiberationSans-Italic.ttf", "DejaVuSans-Oblique.ttf"],
+        ["arialbi.ttf", "LiberationSans-BoldItalic.ttf", "DejaVuSans-BoldOblique.ttf"],
+    ),
+    "helvetica": (
+        ["Helvetica.ttc", "arial.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf"],
+        ["Helvetica-Bold.ttf", "arialbd.ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf"],
+        ["Helvetica-Oblique.ttf", "ariali.ttf", "LiberationSans-Italic.ttf"],
+        ["Helvetica-BoldOblique.ttf", "arialbi.ttf", "LiberationSans-BoldItalic.ttf"],
+    ),
+    "times new roman": (
+        ["times.ttf", "Times.ttc", "LiberationSerif-Regular.ttf", "DejaVuSerif.ttf"],
+        ["timesbd.ttf", "LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf"],
+        ["timesi.ttf", "LiberationSerif-Italic.ttf", "DejaVuSerif-Italic.ttf"],
+        ["timesbi.ttf", "LiberationSerif-BoldItalic.ttf", "DejaVuSerif-BoldItalic.ttf"],
+    ),
+    "cambria": (
+        ["cambria.ttc", "times.ttf", "DejaVuSerif.ttf"],
+        ["cambriab.ttf", "cambria.ttc", "timesbd.ttf"],
+        ["cambriai.ttf", "cambria.ttc", "timesi.ttf"],
+        ["cambriaz.ttf", "cambria.ttc", "timesbi.ttf"],
+    ),
+    "calibri": (
+        ["calibri.ttf", "arial.ttf", "DejaVuSans.ttf"],
+        ["calibrib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"],
+        ["calibrii.ttf", "ariali.ttf", "DejaVuSans-Oblique.ttf"],
+        ["calibriz.ttf", "arialbi.ttf", "DejaVuSans-BoldOblique.ttf"],
+    ),
+    "segoe ui": (
+        ["segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"],
+        ["segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"],
+        ["segoeuii.ttf", "ariali.ttf"],
+        ["segoeuiz.ttf", "arialbi.ttf"],
+    ),
+    "consolas": (
+        ["consola.ttf", "cour.ttf", "DejaVuSansMono.ttf"],
+        ["consolab.ttf", "courbd.ttf", "DejaVuSansMono-Bold.ttf"],
+        ["consolai.ttf", "couri.ttf", "DejaVuSansMono-Oblique.ttf"],
+        ["consolaz.ttf", "courbi.ttf", "DejaVuSansMono-BoldOblique.ttf"],
+    ),
+    "courier new": (
+        ["cour.ttf", "LiberationMono-Regular.ttf", "DejaVuSansMono.ttf"],
+        ["courbd.ttf", "LiberationMono-Bold.ttf", "DejaVuSansMono-Bold.ttf"],
+        ["couri.ttf", "LiberationMono-Italic.ttf"],
+        ["courbi.ttf", "LiberationMono-BoldItalic.ttf"],
+    ),
+    "microsoft yahei": (
+        ["msyh.ttc", "simhei.ttf", "PingFang.ttc", "NotoSansCJK-Regular.ttc", "NotoSansSC-Regular.otf", "wqy-zenhei.ttc"],
+        ["msyhbd.ttc", "msyh.ttc", "simhei.ttf", "PingFang.ttc", "NotoSansCJK-Bold.ttc", "NotoSansSC-Regular.otf", "wqy-zenhei.ttc"],
+        ["msyh.ttc", "simhei.ttf", "NotoSansCJK-Regular.ttc", "wqy-zenhei.ttc"],
+        ["msyhbd.ttc", "msyh.ttc", "simhei.ttf", "NotoSansCJK-Bold.ttc", "wqy-zenhei.ttc"],
+    ),
+    "simhei": (
+        ["simhei.ttf", "msyh.ttc", "NotoSansCJK-Regular.ttc", "wqy-zenhei.ttc"],
+        ["simhei.ttf", "msyhbd.ttc", "NotoSansCJK-Bold.ttc", "wqy-zenhei.ttc"],
+        ["simhei.ttf", "msyh.ttc", "NotoSansCJK-Regular.ttc"],
+        ["simhei.ttf", "msyhbd.ttc", "NotoSansCJK-Bold.ttc"],
+    ),
+    "simsun": (
+        ["simsun.ttc", "simsunb.ttf", "Songti.ttc", "NotoSerifCJK-Regular.ttc", "msyh.ttc"],
+        ["simsun.ttc", "simhei.ttf", "NotoSerifCJK-Bold.ttc", "msyhbd.ttc"],
+        ["simsun.ttc", "Songti.ttc", "msyh.ttc"],
+        ["simsun.ttc", "simhei.ttf", "msyhbd.ttc"],
+    ),
+    "kaiti": (
+        ["simkai.ttf", "Kaiti.ttc", "simsun.ttc", "msyh.ttc"],
+        ["simkai.ttf", "Kaiti.ttc", "msyhbd.ttc"],
+        ["simkai.ttf", "Kaiti.ttc", "msyh.ttc"],
+        ["simkai.ttf", "Kaiti.ttc", "msyhbd.ttc"],
+    ),
+    "fangsong": (
+        ["simfang.ttf", "STFangsong.ttf", "simsun.ttc", "msyh.ttc"],
+        ["simfang.ttf", "simsun.ttc", "msyhbd.ttc"],
+        ["simfang.ttf", "simsun.ttc", "msyh.ttc"],
+        ["simfang.ttf", "simsun.ttc", "msyhbd.ttc"],
+    ),
+    "noto sans sc": (
+        ["NotoSansSC-Regular.otf", "NotoSansCJK-Regular.ttc", "msyh.ttc", "wqy-zenhei.ttc"],
+        ["NotoSansSC-Bold.otf", "NotoSansCJK-Bold.ttc", "msyhbd.ttc", "wqy-zenhei.ttc"],
+        ["NotoSansSC-Regular.otf", "NotoSansCJK-Regular.ttc", "msyh.ttc"],
+        ["NotoSansSC-Bold.otf", "NotoSansCJK-Bold.ttc", "msyhbd.ttc"],
+    ),
+    "pingfang sc": (
+        ["PingFang.ttc", "msyh.ttc", "NotoSansCJK-Regular.ttc", "wqy-zenhei.ttc"],
+        ["PingFang.ttc", "msyhbd.ttc", "NotoSansCJK-Bold.ttc", "wqy-zenhei.ttc"],
+        ["PingFang.ttc", "msyh.ttc", "NotoSansCJK-Regular.ttc"],
+        ["PingFang.ttc", "msyhbd.ttc", "NotoSansCJK-Bold.ttc"],
+    ),
+}
 
-    search_dirs = [
+_CJK_FAMILY_KEYS = frozenset({
+    "microsoft yahei", "simhei", "simsun", "kaiti", "fangsong",
+    "noto sans sc", "noto sans cjk sc", "pingfang sc",
+})
+
+
+def _font_search_dirs() -> List[Path]:
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    return [
         win_fonts,
+        Path("/usr/share/fonts/opentype/noto"),
+        Path("/usr/share/fonts/truetype/noto"),
+        Path("/usr/share/fonts/truetype/wqy"),
         Path("/usr/share/fonts/truetype/dejavu"),
         Path("/usr/share/fonts/truetype/liberation"),
         Path("/usr/share/fonts"),
+        Path("/System/Library/Fonts"),
         Path("/System/Library/Fonts/Supplemental"),
         Path("/Library/Fonts"),
     ]
+
+
+def _is_cjk_family(font_family: Optional[str]) -> bool:
+    s = str(font_family or "").strip().lower()
+    if not s:
+        return False
+    if s in _CJK_FAMILY_KEYS:
+        return True
+    return any(k in s for k in ("yahei", "msyh", "simhei", "simsun", "kaiti", "fangsong", "pingfang", "noto sans sc", "cjk", "wqy", "黑体", "宋体", "雅黑", "楷体", "仿宋"))
+
+
+def _find_font_file(bold: bool = False, italic: bool = False, font_family: str = "Arial") -> Optional[str]:
+    search_dirs = _font_search_dirs()
+    key = str(font_family or "Arial").strip().lower()
+    slot = 3 if (bold and italic) else (1 if bold else (2 if italic else 0))
+
+    # Direct file path support if caller passed an explicit .ttf/.otf/.ttc path
+    if key.endswith((".ttf", ".otf", ".ttc")) and Path(font_family).is_file():
+        return str(font_family)
+
+    cand = _NAMED_FONT_CANDIDATES.get(key)
+    if cand is None:
+        if _is_cjk_family(key):
+            cand = _NAMED_FONT_CANDIDATES["microsoft yahei"]
+        else:
+            cand = _NAMED_FONT_CANDIDATES["arial"]
+    names = cand[slot]
     for nm in names:
         for d in search_dirs:
             p = d / nm
             if p.is_file():
                 return str(p)
-        candidates.append(Path(nm))
+    # Fallback to Arial / DejaVu if named family missing on this OS
+    if cand is not _NAMED_FONT_CANDIDATES["arial"]:
+        for nm in _NAMED_FONT_CANDIDATES["arial"][slot]:
+            for d in search_dirs:
+                p = d / nm
+                if p.is_file():
+                    return str(p)
     return None
 
 
-@lru_cache(maxsize=64)
-def _load_pil_font(px_size: int, bold: bool, italic: bool):
+@lru_cache(maxsize=128)
+def _load_pil_font(px_size: int, bold: bool, italic: bool, font_family: str = "Arial"):
     from PIL import ImageFont
 
-    path = _find_font_file(bold=bold, italic=italic)
+    path = _find_font_file(bold=bold, italic=italic, font_family=font_family)
     if path:
         try:
             return ImageFont.truetype(path, max(8, px_size))
@@ -79,46 +207,29 @@ def _load_pil_font(px_size: int, bold: bool, italic: bool):
     return ImageFont.load_default()
 
 
-def _find_fallback_font(script_kind: str, bold: bool = False) -> Optional[str]:
-    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+def _find_fallback_font(script_kind: str, bold: bool = False, preferred_cjk: str = "Microsoft YaHei") -> Optional[str]:
     if script_kind == "cjk":
-        names = (
-            ["msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc", "PingFang.ttc", "NotoSansCJK-Bold.ttc", "NotoSansCJK-Regular.ttc", "NotoSansSC-Regular.otf", "wqy-zenhei.ttc"]
-            if bold
-            else ["msyh.ttc", "simhei.ttf", "simsun.ttc", "PingFang.ttc", "NotoSansCJK-Regular.ttc", "NotoSansSC-Regular.otf", "wqy-zenhei.ttc"]
-        )
-    else:
-        names = ["seguisym.ttf", "cambria.ttc", "DejaVuSans.ttf", "ArialUnicode.ttf", "msyh.ttc"]
-    search_dirs = [
-        win_fonts,
-        Path("/usr/share/fonts/opentype/noto"),
-        Path("/usr/share/fonts/truetype/noto"),
-        Path("/usr/share/fonts/truetype/wqy"),
-        Path("/usr/share/fonts/truetype/dejavu"),
-        Path("/usr/share/fonts"),
-        Path("/System/Library/Fonts"),
-        Path("/System/Library/Fonts/Supplemental"),
-        Path("/Library/Fonts"),
-    ]
+        return _find_font_file(bold=bold, italic=False, font_family=preferred_cjk)
+    names = ["seguisym.ttf", "cambria.ttc", "DejaVuSans.ttf", "ArialUnicode.ttf", "msyh.ttc"]
     for nm in names:
-        for d in search_dirs:
+        for d in _font_search_dirs():
             p = d / nm
             if p.is_file():
                 return str(p)
     return None
 
 
-@lru_cache(maxsize=64)
-def _load_fallback_font(script_kind: str, px_size: int, bold: bool):
+@lru_cache(maxsize=128)
+def _load_fallback_font(script_kind: str, px_size: int, bold: bool, preferred_cjk: str = "Microsoft YaHei"):
     from PIL import ImageFont
 
-    path = _find_fallback_font(script_kind, bold=bold)
+    path = _find_fallback_font(script_kind, bold=bold, preferred_cjk=preferred_cjk)
     if path:
         try:
             return ImageFont.truetype(path, max(8, px_size))
         except Exception:
             pass
-    return _load_pil_font(px_size, bold=bold, italic=False)
+    return _load_pil_font(px_size, bold=bold, italic=False, font_family="Arial")
 
 
 def _char_script(ch: str) -> str:
@@ -130,14 +241,28 @@ def _char_script(ch: str) -> str:
     return "latin"
 
 
-def _split_text_by_script(txt: str) -> List[Tuple[str, str]]:
+def _split_text_by_script(txt: str, *, unify_cjk: bool = False) -> List[Tuple[str, str]]:
+    """Split text into font-compatible runs.
+
+    When ``unify_cjk=True`` (the run uses a CJK font or the line is CJK-dominant),
+    ASCII digits, Latin letters, and standard punctuation stay unified inside the CJK font
+    to prevent weight/baseline jumps and awkward full-width parenthesis gaps, isolating only
+    specialized math symbols that require a math fallback font.
+    """
     if not txt:
         return []
     out: List[Tuple[str, str]] = []
-    cur_k = _char_script(txt[0])
+
+    def eff_script(ch: str) -> str:
+        k = _char_script(ch)
+        if unify_cjk and k != "math":
+            return "cjk"
+        return k
+
+    cur_k = eff_script(txt[0])
     buf = [txt[0]]
     for ch in txt[1:]:
-        k = _char_script(ch)
+        k = eff_script(ch)
         if k == cur_k:
             buf.append(ch)
         else:
@@ -237,33 +362,120 @@ def render_png(
     canvas = Image.new("RGBA", (out_w * ss, out_h * ss), _hex_to_rgba(vdoc.bg, 255))
     draw = ImageDraw.Draw(canvas, "RGBA")
 
+    def _alpha_draw(bx0: float, by0: float, bx1: float, by1: float, fn) -> None:
+        """Render semi-transparent shapes onto a tight RGBA overlay and alpha_composite onto canvas."""
+        ix0 = max(0, int(math.floor(bx0)) - 2)
+        iy0 = max(0, int(math.floor(by0)) - 2)
+        ix1 = min(canvas.width, int(math.ceil(bx1)) + 2)
+        iy1 = min(canvas.height, int(math.ceil(by1)) + 2)
+        if ix1 <= ix0 or iy1 <= iy0:
+            return
+        layer = Image.new("RGBA", (ix1 - ix0, iy1 - iy0), (0, 0, 0, 0))
+        ldr = ImageDraw.Draw(layer, "RGBA")
+        fn(ldr, ix0, iy0)
+        canvas.alpha_composite(layer, dest=(ix0, iy0))
+
     for item in vdoc.sorted_items():
         if isinstance(item, VRect):
             x0, y0, x1, y1 = px(item.x1), py(item.y1), px(item.x2), py(item.y2)
             rad = max(0, int(round(item.rx * s)))
             if item.shadow:
                 off = max(4, int(round(2.8 * s)))
-                if rad > 0:
-                    draw.rounded_rectangle([x0 + off, y0 + off, x1 + off, y1 + off], radius=rad, fill=(148, 163, 184, 95))
-                else:
-                    draw.rectangle([x0 + off, y0 + off, x1 + off, y1 + off], fill=(148, 163, 184, 95))
+                _alpha_draw(
+                    x0 + off,
+                    y0 + off,
+                    x1 + off,
+                    y1 + off,
+                    lambda ldr, ox0, oy0: (
+                        ldr.rounded_rectangle([x0 + off - ox0, y0 + off - oy0, x1 + off - ox0, y1 + off - oy0], radius=rad, fill=(148, 163, 184, 95))
+                        if rad > 0
+                        else ldr.rectangle([x0 + off - ox0, y0 + off - oy0, x1 + off - ox0, y1 + off - oy0], fill=(148, 163, 184, 95))
+                    ),
+                )
             alpha_r = max(0, min(255, int(round(255.0 * float(getattr(item, "fill_opacity", 1.0))))))
+            grad_stops = getattr(item, "fill_gradient", None)
+            if grad_stops and len(grad_stops) >= 2:
+                gx0, gy0, gx1, gy1 = int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))
+                gw, gh = max(2, gx1 - gx0), max(2, gy1 - gy0)
+                rgbs = [_hex_to_rgba(c, alpha_r) for c in grad_stops]
+                g_img = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
+                g_dr = ImageDraw.Draw(g_img, "RGBA")
+                ori_g = str(getattr(item, "gradient_orient", "v") or "v").strip().lower()
+                n_seg = len(rgbs) - 1
+                if ori_g.startswith("h"):
+                    for ix in range(gw):
+                        t = ix / float(max(1, gw - 1))
+                        seg_f = t * n_seg
+                        si = min(n_seg - 1, int(seg_f))
+                        u = seg_f - si
+                        c0, c1 = rgbs[si], rgbs[si + 1]
+                        col_i = tuple(int(round(c0[k] + (c1[k] - c0[k]) * u)) for k in range(4))
+                        g_dr.line([(ix, 0), (ix, gh - 1)], fill=col_i)
+                else:
+                    for iy in range(gh):
+                        t = iy / float(max(1, gh - 1))
+                        seg_f = t * n_seg
+                        si = min(n_seg - 1, int(seg_f))
+                        u = seg_f - si
+                        c0, c1 = rgbs[si], rgbs[si + 1]
+                        col_i = tuple(int(round(c0[k] + (c1[k] - c0[k]) * u)) for k in range(4))
+                        g_dr.line([(0, iy), (gw - 1, iy)], fill=col_i)
+                if rad > 0:
+                    from PIL import ImageChops
+
+                    gmask = Image.new("L", (gw, gh), 0)
+                    ImageDraw.Draw(gmask).rounded_rectangle([0, 0, gw - 1, gh - 1], radius=rad, fill=255)
+                    rc, gc, bc, ac = g_img.split()
+                    g_img = Image.merge("RGBA", (rc, gc, bc, ImageChops.multiply(ac, gmask)))
+                canvas.alpha_composite(g_img, dest=(gx0, gy0))
+                if item.stroke and item.stroke_width > 0:
+                    sc_r = _hex_to_rgba(item.stroke, 255)
+                    sw_r = max(1, int(round(item.stroke_width * s)))
+                    if rad > 0:
+                        draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, outline=sc_r, width=sw_r)
+                    else:
+                        draw.rectangle([x0, y0, x1, y1], outline=sc_r, width=sw_r)
+                continue
             fill_c = _hex_to_rgba(item.fill, alpha_r) if item.fill else None
             stroke_c = _hex_to_rgba(item.stroke, 255) if item.stroke else None
             sw = max(1, int(round(item.stroke_width * s)))
             if item.dash and stroke_c:
                 if fill_c:
-                    if rad > 0:
+                    if alpha_r < 255:
+                        _alpha_draw(
+                            x0, y0, x1, y1,
+                            lambda ldr, ox0, oy0: (
+                                ldr.rounded_rectangle([x0 - ox0, y0 - oy0, x1 - ox0, y1 - oy0], radius=rad, fill=fill_c, outline=None)
+                                if rad > 0
+                                else ldr.rectangle([x0 - ox0, y0 - oy0, x1 - ox0, y1 - oy0], fill=fill_c, outline=None)
+                            ),
+                        )
+                    elif rad > 0:
                         draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=fill_c, outline=None)
                     else:
                         draw.rectangle([x0, y0, x1, y1], fill=fill_c, outline=None)
                 don, doff = item.dash[0] * s, item.dash[1] * s
                 for lp1, lp2 in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))]:
                     _draw_dashed_line(draw, lp1, lp2, stroke_c, sw, don, doff)
-            elif rad > 0:
-                draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=fill_c, outline=stroke_c, width=sw if stroke_c else 0)
             else:
-                draw.rectangle([x0, y0, x1, y1], fill=fill_c, outline=stroke_c, width=sw if stroke_c else 0)
+                if fill_c and alpha_r < 255:
+                    _alpha_draw(
+                        x0, y0, x1, y1,
+                        lambda ldr, ox0, oy0: (
+                            ldr.rounded_rectangle([x0 - ox0, y0 - oy0, x1 - ox0, y1 - oy0], radius=rad, fill=fill_c, outline=None)
+                            if rad > 0
+                            else ldr.rectangle([x0 - ox0, y0 - oy0, x1 - ox0, y1 - oy0], fill=fill_c, outline=None)
+                        ),
+                    )
+                    if stroke_c:
+                        if rad > 0:
+                            draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, outline=stroke_c, width=sw)
+                        else:
+                            draw.rectangle([x0, y0, x1, y1], outline=stroke_c, width=sw)
+                elif rad > 0:
+                    draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=fill_c, outline=stroke_c, width=sw if stroke_c else 0)
+                else:
+                    draw.rectangle([x0, y0, x1, y1], fill=fill_c, outline=stroke_c, width=sw if stroke_c else 0)
 
         elif isinstance(item, VOval):
             cx, cy = px(item.cx), py(item.cy)
@@ -300,7 +512,28 @@ def render_png(
                 if stroke_c and sw > 0:
                     draw.ellipse(box, outline=stroke_c, width=sw)
             else:
-                draw.ellipse(box, fill=fill_c, outline=stroke_c, width=sw if stroke_c else 0)
+                if fill_c and alpha_o < 255:
+                    _alpha_draw(
+                        box[0], box[1], box[2], box[3],
+                        lambda ldr, ox0, oy0: ldr.ellipse([box[0] - ox0, box[1] - oy0, box[2] - ox0, box[3] - oy0], fill=fill_c),
+                    )
+                    if stroke_c:
+                        if item.dash:
+                            n_seg_o = max(36, int(round(2.0 * math.pi * max(rx, ry) / max(4.0, (item.dash[0] + item.dash[1]) * s))))
+                            for k_o in range(0, n_seg_o, 2):
+                                a0 = 2.0 * math.pi * k_o / n_seg_o
+                                a1 = 2.0 * math.pi * min(n_seg_o, k_o + 1) / n_seg_o
+                                draw.line([(cx + rx * math.cos(a0), cy + ry * math.sin(a0)), (cx + rx * math.cos(a1), cy + ry * math.sin(a1))], fill=stroke_c, width=sw)
+                        else:
+                            draw.ellipse(box, outline=stroke_c, width=sw)
+                elif item.dash and stroke_c and not fill_c:
+                    n_seg_o = max(36, int(round(2.0 * math.pi * max(rx, ry) / max(4.0, (item.dash[0] + item.dash[1]) * s))))
+                    for k_o in range(0, n_seg_o, 2):
+                        a0 = 2.0 * math.pi * k_o / n_seg_o
+                        a1 = 2.0 * math.pi * min(n_seg_o, k_o + 1) / n_seg_o
+                        draw.line([(cx + rx * math.cos(a0), cy + ry * math.sin(a0)), (cx + rx * math.cos(a1), cy + ry * math.sin(a1))], fill=stroke_c, width=sw)
+                else:
+                    draw.ellipse(box, fill=fill_c, outline=stroke_c, width=sw if stroke_c else 0)
 
         elif isinstance(item, VLine):
             x1, y1, x2, y2 = px(item.x1), py(item.y1), px(item.x2), py(item.y2)
@@ -317,7 +550,15 @@ def render_png(
             fill_c = _hex_to_rgba(item.fill, alpha_p) if item.fill else None
             stroke_c = _hex_to_rgba(item.stroke, 255) if item.stroke else None
             if fill_c:
-                draw.polygon(pts, fill=fill_c)
+                if alpha_p < 255 and pts:
+                    pxs = [p[0] for p in pts]
+                    pys = [p[1] for p in pts]
+                    _alpha_draw(
+                        min(pxs), min(pys), max(pxs), max(pys),
+                        lambda ldr, ox0, oy0: ldr.polygon([(p[0] - ox0, p[1] - oy0) for p in pts], fill=fill_c),
+                    )
+                else:
+                    draw.polygon(pts, fill=fill_c)
             if stroke_c:
                 sw = max(1, int(round(item.stroke_width * s)))
                 draw.line(pts + ([pts[0]] if item.closed else []), fill=stroke_c, width=sw)
@@ -548,6 +789,50 @@ def render_png(
                     width=max(1, int(round(item.stroke_width * s))),
                 )
 
+        elif isinstance(item, VImage):
+            x0, y0, x1, y1 = int(round(px(item.x1))), int(round(py(item.y1))), int(round(px(item.x2))), int(round(py(item.y2)))
+            bw = max(2, x1 - x0)
+            bh = max(2, y1 - y0)
+            p_img = Path(item.path)
+            if p_img.is_file():
+                try:
+                    src_im = Image.open(str(p_img)).convert("RGBA")
+                    res_im = src_im.resize((bw, bh), Image.Resampling.LANCZOS)
+                    if float(item.opacity) < 0.999:
+                        r_c, g_c, b_c, a_c = res_im.split()
+                        a_c = a_c.point(lambda v: int(round(v * max(0.0, min(1.0, float(item.opacity))))))
+                        res_im = Image.merge("RGBA", (r_c, g_c, b_c, a_c))
+                    clip_m = str(item.clip or "none").strip().lower()
+                    if clip_m in ("circle", "rounded"):
+                        mask = Image.new("L", (bw, bh), 0)
+                        mdraw = ImageDraw.Draw(mask)
+                        if clip_m == "circle":
+                            mdraw.ellipse([0, 0, bw - 1, bh - 1], fill=255)
+                        else:
+                            rad_i = max(2, int(round(max(item.rx, 6.0) * s)))
+                            mdraw.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=rad_i, fill=255)
+                        r_c, g_c, b_c, a_c = res_im.split()
+                        from PIL import ImageChops
+
+                        a_c = ImageChops.multiply(a_c, mask)
+                        res_im = Image.merge("RGBA", (r_c, g_c, b_c, a_c))
+                    canvas.alpha_composite(res_im, dest=(x0, y0))
+                except Exception:
+                    draw.rectangle([x0, y0, x1, y1], fill=(241, 245, 249, 255), outline=(148, 163, 184, 255), width=max(1, int(round(1.0 * s))))
+            else:
+                draw.rectangle([x0, y0, x1, y1], fill=(248, 250, 252, 255), outline=(148, 163, 184, 255), width=max(1, int(round(1.0 * s))))
+            if item.border and float(item.border_width) > 0.0:
+                b_col = _hex_to_rgba(item.border, 255)
+                b_w = max(1, int(round(float(item.border_width) * s)))
+                clip_m = str(item.clip or "none").strip().lower()
+                if clip_m == "circle":
+                    draw.ellipse([x0, y0, x1, y1], outline=b_col, width=b_w)
+                elif clip_m == "rounded":
+                    rad_i = max(2, int(round(max(item.rx, 6.0) * s)))
+                    draw.rounded_rectangle([x0, y0, x1, y1], radius=rad_i, outline=b_col, width=b_w)
+                else:
+                    draw.rectangle([x0, y0, x1, y1], outline=b_col, width=b_w)
+
         elif isinstance(item, VDot):
             cx, cy = px(item.cx), py(item.cy)
             r = max(1.5, item.r * s)
@@ -562,15 +847,26 @@ def render_png(
             for ln in item.lines:
                 lw_px = 0.0
                 segs: List[Tuple[str, Any, VTextRun, float]] = []
+                line_has_cjk = any(
+                    any(_char_script(ch) == "cjk" for ch in (symbol_ascii_to_unicode(r0.text) if r0.is_symbol else r0.text))
+                    for r0 in ln
+                )
                 for r in ln:
                     txt = symbol_ascii_to_unicode(r.text) if r.is_symbol else r.text
                     sz_px = int(round(r.size * s * (0.72 if r.script in ("sub", "super") else 1.0)))
-                    for seg_txt, seg_kind in _split_text_by_script(txt):
-                        font = (
-                            _load_pil_font(sz_px, bold=r.bold, italic=r.italic)
-                            if seg_kind == "latin"
-                            else _load_fallback_font(seg_kind, sz_px, bold=r.bold)
-                        )
+                    rfam = str(r.font_family or "Arial").strip() or "Arial"
+                    run_is_cjk_font = _is_cjk_family(rfam)
+                    # Unify mixed CJK/ASCII into the same CJK font when the run explicitly requests a CJK font
+                    # or when the line contains CJK and uses default Arial (eliminating baseline/weight jumps).
+                    unify_cjk = (not r.is_symbol) and (run_is_cjk_font or (line_has_cjk and rfam.lower() in ("arial", "helvetica")))
+                    pref_cjk = rfam if run_is_cjk_font else "Microsoft YaHei"
+                    for seg_txt, seg_kind in _split_text_by_script(txt, unify_cjk=unify_cjk):
+                        if seg_kind == "latin":
+                            font = _load_pil_font(sz_px, bold=r.bold, italic=r.italic, font_family=rfam)
+                        elif seg_kind == "cjk":
+                            font = _load_fallback_font("cjk", sz_px, bold=r.bold, preferred_cjk=pref_cjk)
+                        else:
+                            font = _load_fallback_font("math", sz_px, bold=r.bold, preferred_cjk=pref_cjk)
                         rw = float(font.getlength(seg_txt))
                         segs.append((seg_txt, font, r, rw))
                         lw_px += rw

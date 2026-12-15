@@ -148,6 +148,151 @@ class ColorTable:
         return ct
 
 
+_FONT_ALIASES: Dict[str, str] = {
+    "微软雅黑": "Microsoft YaHei",
+    "yahei": "Microsoft YaHei",
+    "msyh": "Microsoft YaHei",
+    "microsoft yahei": "Microsoft YaHei",
+    "黑体": "SimHei",
+    "simhei": "SimHei",
+    "宋体": "SimSun",
+    "simsun": "SimSun",
+    "楷体": "KaiTi",
+    "kaiti": "KaiTi",
+    "仿宋": "FangSong",
+    "fangsong": "FangSong",
+    "思源黑体": "Noto Sans SC",
+    "noto sans sc": "Noto Sans SC",
+    "noto sans cjk": "Noto Sans CJK SC",
+    "pingfang": "PingFang SC",
+    "pingfang sc": "PingFang SC",
+    "苹方": "PingFang SC",
+    "arial": "Arial",
+    "helvetica": "Helvetica",
+    "times": "Times New Roman",
+    "times new roman": "Times New Roman",
+    "cambria": "Cambria",
+    "calibri": "Calibri",
+    "segoe ui": "Segoe UI",
+    "consolas": "Consolas",
+    "courier": "Courier New",
+    "courier new": "Courier New",
+    "symbol": "Symbol",
+}
+
+_CJK_FONT_KEYWORDS: Tuple[str, ...] = (
+    "yahei",
+    "msyh",
+    "simhei",
+    "simsun",
+    "kaiti",
+    "fangsong",
+    "pingfang",
+    "noto sans sc",
+    "noto sans cjk",
+    "noto serif cjk",
+    "source han",
+    "wqy",
+    "heiti",
+    "songti",
+    "stsong",
+    "stheiti",
+    "stkaiti",
+    "dengxian",
+    "等线",
+    "雅黑",
+    "黑体",
+    "宋体",
+    "楷体",
+    "仿宋",
+    "思源",
+    "苹方",
+)
+
+
+def has_cjk(text: str) -> bool:
+    """Return True if ``text`` contains any CJK ideograph or full-width CJK punctuation."""
+    for ch in str(text or ""):
+        o = ord(ch)
+        if (0x3000 <= o <= 0x9FFF) or (0xF900 <= o <= 0xFAFF) or (0xFF00 <= o <= 0xFFEF):
+            return True
+    return False
+
+
+def normalize_font_name(font_name: Optional[str]) -> Optional[str]:
+    """Normalize a user-supplied font name or Chinese alias to a canonical CDXML/OS font family."""
+    if font_name is None:
+        return None
+    raw = str(font_name).strip()
+    if not raw:
+        return None
+    return _FONT_ALIASES.get(raw.lower(), raw)
+
+
+def is_cjk_font_name(font_name: Optional[str]) -> bool:
+    """Return True if ``font_name`` denotes a CJK font family requiring GB2312 charset in CDXML."""
+    norm = normalize_font_name(font_name)
+    if not norm:
+        return False
+    low = norm.lower()
+    return any(kw in low for kw in _CJK_FONT_KEYWORDS) or has_cjk(norm)
+
+
+class FontTable:
+    """Dynamic CDXML <fonttable> registry (id=3 Arial iso-8859-1, id=7 Symbol x-mac-roman, 8+ custom/GB2312)."""
+
+    def __init__(
+        self,
+        *,
+        default_label_font: str = "Arial",
+        default_cjk_font: str = "Microsoft YaHei",
+    ) -> None:
+        self._default_label_font = normalize_font_name(default_label_font) or "Arial"
+        self._default_cjk_font = normalize_font_name(default_cjk_font) or "Microsoft YaHei"
+        self._entries: List[Tuple[int, str, str]] = [
+            (3, "iso-8859-1", self._default_label_font),
+            (7, "x-mac-roman", "Symbol"),
+        ]
+        self._name_to_id: Dict[str, int] = {
+            self._default_label_font.lower(): 3,
+            "symbol": 7,
+        }
+        self._next_id = 8
+
+    @property
+    def default_cjk_font(self) -> str:
+        return self._default_cjk_font
+
+    def register(self, font_name: Optional[str], *, charset: Optional[str] = None) -> int:
+        norm = normalize_font_name(font_name)
+        if not norm:
+            return 3
+        key = norm.lower()
+        if key in self._name_to_id:
+            return self._name_to_id[key]
+        cs = charset or ("GB2312" if is_cjk_font_name(norm) else "iso-8859-1")
+        fid = self._next_id
+        self._next_id += 1
+        self._entries.append((fid, cs, norm))
+        self._name_to_id[key] = fid
+        return fid
+
+    def resolve_for_span(self, sp: "RichSpan", *, line_has_cjk: bool = False) -> int:
+        if sp.is_symbol:
+            return 7
+        if sp.font_family:
+            return self.register(sp.font_family)
+        if line_has_cjk or has_cjk(sp.text):
+            return self.register(self._default_cjk_font, charset="GB2312")
+        return 3
+
+    def to_xml_element(self) -> ET.Element:
+        ft = ET.Element("fonttable")
+        for fid, cs, name in self._entries:
+            ET.SubElement(ft, "font", {"id": str(fid), "charset": cs, "name": name})
+        return ft
+
+
 @dataclass(frozen=True)
 class RichSpan:
     """Single formatted text run in ChemSmith Workbench."""
@@ -159,6 +304,7 @@ class RichSpan:
     script: str = "normal"  # "normal" | "sub" | "super"
     is_symbol: bool = False
     size: Optional[float] = None
+    font_family: Optional[str] = None
 
     @property
     def face(self) -> int:
@@ -178,6 +324,7 @@ class RichSpan:
             script=self.script,
             is_symbol=self.is_symbol,
             size=self.size,
+            font_family=self.font_family,
         )
 
     def with_size(self, size: Optional[float]) -> "RichSpan":
@@ -189,6 +336,19 @@ class RichSpan:
             script=self.script,
             is_symbol=self.is_symbol,
             size=float(size) if size is not None else None,
+            font_family=self.font_family,
+        )
+
+    def with_font(self, font_family: Optional[str]) -> "RichSpan":
+        return RichSpan(
+            text=self.text,
+            color=self.color,
+            bold=self.bold,
+            italic=self.italic,
+            script=self.script,
+            is_symbol=self.is_symbol,
+            size=self.size,
+            font_family=normalize_font_name(font_family),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -206,6 +366,8 @@ class RichSpan:
             d["is_symbol"] = True
         if self.size is not None:
             d["size"] = float(self.size)
+        if self.font_family:
+            d["font_family"] = str(self.font_family)
         return d
 
     @classmethod
@@ -218,6 +380,7 @@ class RichSpan:
             script=str(data.get("script", "normal")),
             is_symbol=bool(data.get("is_symbol", False)),
             size=float(data["size"]) if data.get("size") is not None else None,
+            font_family=normalize_font_name(data.get("font_family")),
         )
 
 
@@ -393,6 +556,7 @@ def _merge_spans(spans: Sequence[RichSpan]) -> List[RichSpan]:
             and merged[-1].script == sp.script
             and merged[-1].is_symbol == sp.is_symbol
             and merged[-1].size == sp.size
+            and merged[-1].font_family == sp.font_family
         ):
             merged[-1] = RichSpan(
                 text=merged[-1].text + sp.text,
@@ -402,6 +566,7 @@ def _merge_spans(spans: Sequence[RichSpan]) -> List[RichSpan]:
                 script=sp.script,
                 is_symbol=sp.is_symbol,
                 size=sp.size,
+                font_family=sp.font_family,
             )
         else:
             merged.append(sp)
@@ -415,6 +580,7 @@ def parse_workbench_text(
     default_bold: bool = False,
     default_italic: bool = False,
     default_size: Optional[float] = None,
+    default_font: Optional[str] = None,
     auto_chem: bool = False,
     literal: bool = False,
 ) -> List[RichSpan]:
@@ -434,6 +600,7 @@ def parse_workbench_text(
         return []
 
     base_col = normalize_hex_color(default_color, default="#000000")
+    norm_font = normalize_font_name(default_font)
     if literal:
         lit_out: List[RichSpan] = []
         parts = raw.split("\n")
@@ -448,6 +615,7 @@ def parse_workbench_text(
                         script="normal",
                         is_symbol=False,
                         size=default_size,
+                        font_family=norm_font,
                     )
                 )
             if idx_l + 1 < len(parts):
@@ -460,6 +628,7 @@ def parse_workbench_text(
                         script="normal",
                         is_symbol=False,
                         size=default_size,
+                        font_family=norm_font,
                     )
                 )
         return lit_out
@@ -630,6 +799,8 @@ def parse_workbench_text(
         flush_plain()
 
     walk(raw, base_col, default_bold, default_italic, "normal")
+    if norm_font:
+        out = [sp if sp.is_symbol else sp.with_font(norm_font) for sp in out]
     return _merge_spans(out)
 
 
@@ -651,6 +822,7 @@ def split_rich_lines(spans: Sequence[RichSpan]) -> List[List[RichSpan]]:
                         script=sp.script,
                         is_symbol=sp.is_symbol,
                         size=sp.size,
+                        font_family=sp.font_family,
                     )
                 )
     return lines
@@ -740,15 +912,21 @@ def spans_to_s_elements(
     default_size: float = 11.5,
     label_font_id: int = 3,
     symbol_font_id: int = 7,
+    font_table: Optional[FontTable] = None,
 ) -> None:
     """Append CDXML <s> child elements to a <t> element from RichSpan runs."""
+    block_has_cjk = any(has_cjk(sp.text) for sp in spans if not sp.is_symbol)
     for sp in spans:
         if not sp.text:
             continue
         sz = float(sp.size if sp.size is not None else default_size)
         cidx = color_table.register(sp.color)
+        if font_table is not None:
+            fid = font_table.resolve_for_span(sp, line_has_cjk=block_has_cjk)
+        else:
+            fid = symbol_font_id if sp.is_symbol else label_font_id
         attrs: Dict[str, str] = {
-            "font": str(symbol_font_id if sp.is_symbol else label_font_id),
+            "font": str(fid),
             "size": f"{sz:.1f}",
             "color": str(cidx),
         }
@@ -765,7 +943,11 @@ __all__ = [
     "PALETTE",
     "SOFT_HIGHLIGHT_MAP",
     "ColorTable",
+    "FontTable",
     "RichSpan",
+    "has_cjk",
+    "is_cjk_font_name",
+    "normalize_font_name",
     "normalize_hex_color",
     "resolve_highlight_hex",
     "hex_to_rgb01",

@@ -23,7 +23,7 @@ from chemsmith.workbench import Canvas, Mol, run_workbench_ops
 
 class TestV055AgentErgonomics(unittest.TestCase):
     def test_01_version_is_0_5_x(self) -> None:
-        self.assertTrue(__version__.startswith("0.5."))
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:2]), (0, 5))
 
     def test_02_workbench_sugar_truth_templates_protect_bn_and_inspect(self) -> None:
         """All sugar_truth sugars stamp directly in Workbench without SMILES typos, protect='Bn' is never misread as Markush, and inspect() reports ring stereochemistry."""

@@ -21,7 +21,7 @@ from chemsmith.workbench import Canvas, Mol
 
 class TestV056SymbolsAndOrbitals(unittest.TestCase):
     def test_01_version_is_0_5_x(self) -> None:
-        self.assertTrue(__version__.startswith("0.5."))
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:2]), (0, 5))
 
     def test_02_lonepair_and_electron_scale_with_bond_length_and_line_width(self) -> None:
         """LonePair and Electron dot radii scale proportionally with document BondLength/LineWidth (never needle-tiny at BL=25.2)."""
