@@ -229,10 +229,12 @@ def compute_stoichiometry(
         mol_pct_in, err = _to_pos_float(raw.get("mol_pct"), "mol_pct", idx, name, allow_zero=True)
         if err:
             return {"ok": False, "error": err}
-        density, err = _to_pos_float(raw.get("density_g_ml"), "density_g_ml", idx, name)
+        dens_raw = raw.get("density_g_ml") if raw.get("density_g_ml") is not None else raw.get("density")
+        density, err = _to_pos_float(dens_raw, "density_g_ml", idx, name)
         if err:
             return {"ok": False, "error": err}
-        molarity, err = _to_pos_float(raw.get("molarity_m"), "molarity_m", idx, name)
+        mol_raw = raw.get("molarity_m") if raw.get("molarity_m") is not None else raw.get("molarity")
+        molarity, err = _to_pos_float(mol_raw, "molarity_m", idx, name)
         if err:
             return {"ok": False, "error": err}
         vol_ml_in, err = _to_pos_float(raw.get("volume_ml"), "volume_ml", idx, name, allow_zero=True)

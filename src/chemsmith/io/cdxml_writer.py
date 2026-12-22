@@ -108,7 +108,7 @@ def scene_to_cdxml_text(scene: AssembledScene) -> str:
     caption_size = float(style.get("caption_size", label_size))
     line_width = float(style.get("line_width", 1.59))
     bold_width = float(style.get("bold_width", 3.66))
-    bond_spacing = float(style.get("bond_spacing", 16))
+    bond_spacing = float(style.get("bond_spacing", 18))
     hash_spacing = float(style.get("hash_spacing", 5.05))
     margin_width = float(style.get("margin_width", 2.01))
     chain_angle = float(style.get("chain_angle", 120))

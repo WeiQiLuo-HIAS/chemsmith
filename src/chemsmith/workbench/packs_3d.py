@@ -14,7 +14,7 @@ from .mol import Mol
 from .rich import normalize_font_name, normalize_hex_color, parse_workbench_text
 
 # ---------------------------------------------------------------------------
-# 1. Pluggable 3D Rigid Scaffold Templates (12 Top-Journal Scaffolds)
+# 1. Pluggable 3D Rigid Scaffold Templates (12 Built-in 3D Scaffolds)
 # ---------------------------------------------------------------------------
 
 

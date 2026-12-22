@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChemSmith 画板</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --cs-bg: var(--color-background-primary, #f8fafc);
+      --cs-surface: var(--color-background-secondary, #ffffff);
+      --cs-border: var(--color-border-primary, #e2e8f0);
+      --cs-text: var(--color-text-primary, #0f172a);
+      --cs-muted: var(--color-text-secondary, #64748b);
+      --cs-accent: var(--color-accent-primary, #2563eb);
+      --cs-accent-fg: #ffffff;
+      --cs-danger: #dc2626;
+      --cs-ok-bg: #f0fdf4;
+      --cs-ok-fg: #15803d;
+      --cs-ok-bd: #bbf7d0;
+      --cs-font: var(--font-sans, "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif);
+    }
+
+    html[data-theme="dark"] {
+      --cs-bg: var(--color-background-primary, #111827);
+      --cs-surface: var(--color-background-secondary, #1f2937);
+      --cs-border: var(--color-border-primary, #374151);
+      --cs-text: var(--color-text-primary, #f3f4f6);
+      --cs-muted: var(--color-text-secondary, #9ca3af);
+      --cs-ok-bg: rgba(22, 163, 74, 0.16);
+      --cs-ok-fg: #86efac;
+      --cs-ok-bd: rgba(74, 222, 128, 0.3);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--cs-bg);
+      color: var(--cs-text);
+      font-family: var(--cs-font);
+      font-size: 12px;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      width: 100%;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 10px;
+      background: var(--cs-surface);
+      border-bottom: 1px solid var(--cs-border);
+      flex-shrink: 0;
+    }
+
+    .doc-select {
+      flex: 1;
+      min-width: 0;
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--cs-border);
+      border-radius: 6px;
+      background: var(--cs-bg);
+      color: var(--cs-text);
+      font-size: 12px;
+      font-weight: 600;
+      outline: none;
+    }
+
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--cs-border);
+      color: var(--cs-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .badge[data-live="1"] {
+      background: var(--cs-ok-bg);
+      color: var(--cs-ok-fg);
+      border-color: var(--cs-ok-bd);
+    }
+
+    .btn {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 6px;
+      border: 1px solid var(--cs-border);
+      background: var(--cs-surface);
+      color: var(--cs-text);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .btn:hover { filter: brightness(0.96); }
+    .btn.primary {
+      background: var(--cs-accent);
+      border-color: var(--cs-accent);
+      color: var(--cs-accent-fg);
+      font-weight: 600;
+    }
+    .btn[data-active="1"] {
+      background: #fef2f2;
+      border-color: #ef4444;
+      color: #b91c1c;
+      font-weight: 600;
+    }
+
+    .more-wrap { position: relative; }
+    .more-menu {
+      display: none;
+      position: absolute;
+      top: 32px;
+      right: 0;
+      min-width: 158px;
+      background: var(--cs-surface);
+      border: 1px solid var(--cs-border);
+      border-radius: 8px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+      padding: 4px;
+      z-index: 40;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .more-menu.open { display: flex; }
+    .more-menu button {
+      text-align: left;
+      padding: 6px 10px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--cs-text);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .more-menu button:hover { background: var(--cs-bg); }
+
+    .valence-bar {
+      display: none;
+      align-items: center;
+      padding: 5px 10px;
+      background: #fef2f2;
+      color: #b91c1c;
+      border-bottom: 1px solid #fecaca;
+      font-size: 11px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .stage-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 160px;
+      background: #ffffff;
+      overflow: hidden;
+      user-select: none;
+      touch-action: none;
+      cursor: grab;
+    }
+    .stage-wrap[data-mode="redpen"] { cursor: crosshair; }
+    .stage-wrap:active { cursor: grabbing; }
+    .stage-wrap[data-mode="redpen"]:active { cursor: crosshair; }
+
+    .float-pill {
+      display: none;
+      position: absolute;
+      z-index: 25;
+      background: var(--cs-surface);
+      border: 1px solid var(--cs-border);
+      border-radius: 999px;
+      padding: 3px 6px;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+      align-items: center;
+      gap: 4px;
+    }
+    .float-pill.show { display: inline-flex; }
+    .rp-mode-bar { top: 8px; left: 50%; transform: translateX(-50%); border-color: #fca5a5; }
+    .diff-bar { top: 8px; right: 10px; border-color: #93c5fd; }
+    .pill-btn {
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      border: none;
+      background: transparent;
+      color: var(--cs-text);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .pill-btn:hover { background: var(--cs-bg); }
+    .pill-btn[data-on="1"] { background: #dc2626; color: #ffffff; font-weight: 600; }
+    .pill-btn.diff-hold[data-on="1"] { background: #2563eb; color: #ffffff; }
+    .pill-btn.danger { color: #b91c1c; }
+
+    .ctx-badges {
+      display: none;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 4px 10px;
+      background: var(--cs-surface);
+      border-top: 1px solid var(--cs-border);
+      flex-shrink: 0;
+    }
+    .ctx-badges.show { display: flex; }
+    .ctx-chip {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--cs-border);
+      background: var(--cs-bg);
+      color: var(--cs-muted);
+      cursor: default;
+    }
+    .ctx-chip[data-tone="lock"] { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+    .ctx-chip[data-tone="warn"] { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+    .ctx-chip[data-tone="danger"] { background: #fff7ed; color: #c2410c; border-color: #fed7aa; cursor: pointer; }
+    .ctx-chip[data-tone="info"] { background: var(--cs-ok-bg); color: var(--cs-ok-fg); border-color: var(--cs-ok-bd); }
+
+    #stage {
+      width: 100%;
+      height: 100%;
+    }
+
+    .empty-hint {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 20px;
+      text-align: center;
+      color: #64748b;
+      background: #ffffff;
+    }
+    .empty-hint strong { color: #0f172a; font-size: 13px; }
+
+    .redpen-popover {
+      display: none;
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 10px;
+      background: var(--cs-surface);
+      border: 1.5px solid #ef4444;
+      border-radius: 8px;
+      padding: 8px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+      gap: 6px;
+      align-items: center;
+      z-index: 30;
+    }
+    .redpen-popover input {
+      flex: 1;
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--cs-border);
+      border-radius: 6px;
+      background: var(--cs-bg);
+      color: var(--cs-text);
+      font-size: 12px;
+      outline: none;
+    }
+
+    .notes-wrap {
+      display: none;
+      max-height: 112px;
+      overflow-y: auto;
+      padding: 6px 10px;
+      background: var(--cs-surface);
+      border-top: 1px solid var(--cs-border);
+      flex-shrink: 0;
+    }
+    .notes-head {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--cs-danger);
+      margin-bottom: 4px;
+    }
+    .note-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 0;
+    }
+    .note-idx {
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      background: #dc2626;
+      color: #ffffff;
+      font-size: 10px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .note-text {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--cs-text);
+    }
+    .icon-mini {
+      width: 22px;
+      height: 22px;
+      border: 1px solid var(--cs-border);
+      border-radius: 4px;
+      background: var(--cs-bg);
+      color: var(--cs-muted);
+      cursor: pointer;
+      font-size: 11px;
+      padding: 0;
+    }
+    .icon-mini:hover { color: var(--cs-text); }
+
+    .composer {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 10px;
+      background: var(--cs-surface);
+      border-top: 1px solid var(--cs-border);
+      flex-shrink: 0;
+    }
+    .composer input {
+      flex: 1;
+      min-width: 0;
+      height: 30px;
+      padding: 0 10px;
+      border: 1px solid var(--cs-border);
+      border-radius: 6px;
+      background: var(--cs-bg);
+      color: var(--cs-text);
+      font-size: 12px;
+      outline: none;
+    }
+    .composer input:focus { border-color: var(--cs-accent); }
+
+    .toast {
+      position: fixed;
+      top: 46px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-8px);
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: #0f172a;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 60;
+      max-width: 90%;
+      text-align: center;
+    }
+    .toast.show { opacity: 0.96; transform: translateX(-50%) translateY(0); }
+    .toast[data-tone="ok"] { background: #15803d; }
+    .toast[data-tone="warn"] { background: #b45309; }
+
+    .demo-bar {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      background: #eff6ff;
+      border-top: 1px solid #bfdbfe;
+      color: #1e3a8a;
+      font-size: 12px;
+    }
+    .demo-bar.show { display: flex; }
+    .demo-caption { line-height: 1.45; font-weight: 500; }
+    .demo-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .demo-step-pill { font-size: 11px; color: #1d4ed8; font-weight: 600; margin-left: auto; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <select id="docSelect" class="doc-select" title="切换最近化学图纸"></select>
+      <span id="connBadge" class="badge" data-live="0">连接中</span>
+      <button id="btnRedpen" class="btn" data-active="0" title="在图上拉框标出要改的位置">红笔</button>
+      <button id="btnDesktop" class="btn" title="打开 ChemSmith 独立大窗进行 ChemDraw 级精修">大窗精修</button>
+      <div class="more-wrap">
+        <button id="btnMore" class="btn" title="更多画板操作">更多 ▾</button>
+        <div id="moreMenu" class="more-menu">
+          <button data-cmd="fit">画面居中适应</button>
+          <button data-cmd="refresh">立即刷新图纸</button>
+          <button data-cmd="clean">保真规整结构</button>
+          <button data-cmd="reflow">一键自动避障（严守锁定项）</button>
+          <button data-cmd="export">一键导出 CDX / PNG / SVG</button>
+          <button data-cmd="chemdraw">在 ChemDraw 中打开</button>
+        </div>
+      </div>
+    </header>
+
+    <div id="valenceBar" class="valence-bar"></div>
+    <div id="proposalBar" style="display:none;flex-wrap:wrap;gap:6px;padding:6px 10px;background:var(--cs-ok-bg);border-bottom:1px solid var(--cs-ok-bd);color:var(--cs-ok-fg);font-size:11px;align-items:center;"></div>
+
+    <main id="stageWrap" class="stage-wrap" data-mode="pan">
+      <div id="rpModeBar" class="float-pill rp-mode-bar">
+        <button class="pill-btn" data-rp="box" data-on="1">框选</button>
+        <button class="pill-btn" data-rp="freehand" data-on="0">自由画笔</button>
+        <button class="pill-btn" data-rp="arrow" data-on="0">草图箭头</button>
+      </div>
+      <div id="diffBar" class="float-pill diff-bar">
+        <button id="btnDiffHold" class="pill-btn diff-hold" data-on="0" title="按住查看 AI 修改前的幽灵轮廓">按住对比改前</button>
+        <button id="btnRevertAi" class="pill-btn danger" title="一键退回本轮 AI 动笔前的图纸">撤回本轮</button>
+      </div>
+      <div id="stage"></div>
+      <div id="emptyHint" class="empty-hint">
+        <strong>ChemSmith 实时画板已就绪</strong>
+        <span>直接在左侧对话让 AI 画反应式、催化循环、底物表或立体骨架，图纸会实时显示在这里，也能用红笔圈改或点右上角进大窗精修。</span>
+      </div>
+      <div id="redpenPopover" class="redpen-popover">
+        <input id="redpenInput" type="text" placeholder="写一句修改意见（如：把产率标成红色、把两个分子对齐）…" />
+        <button id="btnRpSave" class="btn">仅记下</button>
+        <button id="btnRpSend" class="btn primary">发给 AI</button>
+        <button id="btnRpCancel" class="btn">取消</button>
+      </div>
+    </main>
+
+    <section id="demoBar" class="demo-bar">
+      <div id="demoCaption" class="demo-caption"></div>
+      <div class="demo-controls">
+        <button id="btnDemoPrev" class="btn">◀ 上一步</button>
+        <button id="btnDemoNext" class="btn primary">下一步 ▶</button>
+        <button id="btnDemoPlay" class="btn">▶ 播放</button>
+        <button id="btnDemoAll" class="btn">全部</button>
+        <span id="demoStepPill" class="demo-step-pill"></span>
+      </div>
+    </section>
+
+    <section id="notesWrap" class="notes-wrap">
+      <div id="notesCount" class="notes-head">待处理红笔</div>
+      <div id="notesList"></div>
+    </section>
+
+    <div id="ctxBadges" class="ctx-badges"></div>
+
+    <footer class="composer">
+      <input id="msgInput" type="text" placeholder="交代修改意见（回车直接发给当前 AI）…" />
+      <button id="btnAttach" class="btn" title="附为下一句提问的图纸上下文，不立刻发送">附下句</button>
+      <button id="btnSend" class="btn primary">发给当前 AI</button>
+    </footer>
+  </div>
+  <div id="toast" class="toast"></div>
+  <script type="module">/*__CHEMSMITH_APP_BUNDLE__*/</script>
+</body>
+</html>

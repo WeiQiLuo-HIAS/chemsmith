@@ -1,0 +1,12 @@
+{
+  "name": "chemsmith",
+  "displayName": "ChemSmith",
+  "version": "0.9.2",
+  "description": "ChemSmith 化学绘图工作站原生侧栏外壳：在对话右侧实时查看无损分子矢量图、红笔圈改免切换直发当前 AI，并可一键打开独立桌面大窗精修与导出 ChemDraw 文件。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开右侧 ChemSmith 画板查看我最近画的反应图",
+    "用 ChemSmith 画一个标准 Suzuki 偶联反应式并在右侧画板展示",
+    "按我刚才在 ChemSmith 画板上标的红笔意见修改当前图纸"
+  ]
+}

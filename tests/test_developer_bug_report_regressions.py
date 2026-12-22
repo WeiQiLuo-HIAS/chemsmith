@@ -76,7 +76,18 @@ class TestDeveloperBugReportRegressions(unittest.TestCase):
         self.assertTrue(st.get("mcp_ok"), st)
         self.assertEqual(
             set(st.get("mcp_tools") or []),
-            {"chem_draw", "draw_workbench", "chem_verify", "chem_read", "chem_catalog", "chem_stoich", "normalize_cdxml"},
+            {
+                "chem_draw",
+                "draw_workbench",
+                "chem_verify",
+                "chem_read",
+                "chem_catalog",
+                "chem_stoich",
+                "chem_inventory",
+                "normalize_cdxml",
+                "chem_canvas",
+                "chem_app_rpc",
+            },
         )
 
         # Black-box CLI invocation: python -X utf8 -m chemsmith mcp --selftest
@@ -180,7 +191,18 @@ class TestDeveloperBugReportRegressions(unittest.TestCase):
         tool_names = {t["name"] for t in resps[2]["result"]["tools"]}
         self.assertEqual(
             tool_names,
-            {"chem_draw", "draw_workbench", "chem_verify", "chem_read", "chem_catalog", "chem_stoich", "normalize_cdxml"},
+            {
+                "chem_draw",
+                "draw_workbench",
+                "chem_verify",
+                "chem_read",
+                "chem_catalog",
+                "chem_stoich",
+                "chem_inventory",
+                "normalize_cdxml",
+                "chem_canvas",
+                "chem_app_rpc",
+            },
         )
         self.assertIn("result", resps.get(3, {}), resps)
         call_payload = json.loads(resps[3]["result"]["content"][0]["text"])

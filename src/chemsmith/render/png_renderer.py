@@ -23,6 +23,8 @@ from ..canvas.vector_doc import (
     VTextRun,
     VWavy,
     VectorDoc,
+    layout_vtext_line_positions,
+    resolve_vtext_run_style,
 )
 from ..core.rich_text import symbol_ascii_to_unicode
 
@@ -236,6 +238,9 @@ def _char_script(ch: str) -> str:
     o = ord(ch)
     if (0x3000 <= o <= 0x9FFF) or (0xF900 <= o <= 0xFAFF) or (0xFF00 <= o <= 0xFFEF):
         return "cjk"
+    # Keep U+2212 (mathematical minus) in the primary Latin/Sans family so Bold and metrics match '+' & letters cleanly
+    if ch == "\u2212":
+        return "latin"
     if (0x2190 <= o <= 0x22FF) or (0x25A0 <= o <= 0x25FF) or ch in ("•", "·", "‡", "†"):
         return "math"
     return "latin"
@@ -281,6 +286,7 @@ def _arrow_head_polygons(
     head_style: str,
     head_size: float,
     head_width: float,
+    head_center_ratio: float = 0.72,
 ) -> List[List[Tuple[float, float]]]:
     dx, dy = x2 - x1, y2 - y1
     L = math.hypot(dx, dy)
@@ -294,8 +300,9 @@ def _arrow_head_polygons(
         return []
     bx = x2 - ux * head_size
     by = y2 - uy * head_size
-    notch_x = x2 - ux * head_size * 0.72
-    notch_y = y2 - uy * head_size * 0.72
+    cr = max(0.35, min(1.05, float(head_center_ratio)))
+    notch_x = x2 - ux * head_size * cr
+    notch_y = y2 - uy * head_size * cr
     if st == "halfleft":
         return [[(x2, y2), (notch_x, notch_y), (bx + nx * head_width, by + ny * head_width)]]
     if st == "halfright":
@@ -303,7 +310,7 @@ def _arrow_head_polygons(
     return [[(x2, y2), (bx + nx * head_width, by + ny * head_width), (notch_x, notch_y), (bx - nx * head_width, by - ny * head_width)]]
 
 
-def _draw_dashed_line(draw, p1, p2, fill, width: int, dash_on: float, dash_off: float):
+def _draw_dashed_line(draw, p1, p2, fill, width: int, dash_on: float, dash_off: float, pattern: Optional[Tuple[float, ...]] = None):
     x1, y1 = p1
     x2, y2 = p2
     dx, dy = x2 - x1, y2 - y1
@@ -311,11 +318,112 @@ def _draw_dashed_line(draw, p1, p2, fill, width: int, dash_on: float, dash_off: 
     if L < 1e-4:
         return
     ux, uy = dx / L, dy / L
+    pat = [max(0.8, float(v)) for v in (pattern if (pattern and len(pattern) >= 2) else (dash_on, dash_off))]
     pos = 0.0
+    idx = 0
     while pos < L:
-        end = min(L, pos + dash_on)
-        draw.line([(x1 + ux * pos, y1 + uy * pos), (x1 + ux * end, y1 + uy * end)], fill=fill, width=width)
-        pos += dash_on + dash_off
+        seg = pat[idx % len(pat)]
+        end = min(L, pos + seg)
+        if idx % 2 == 0:
+            draw.line([(x1 + ux * pos, y1 + uy * pos), (x1 + ux * end, y1 + uy * end)], fill=fill, width=width)
+        pos += seg
+        idx += 1
+
+
+def _trim_polyline_for_head(
+    pts: Sequence[Tuple[float, float]],
+    trim_dist: float,
+    lookback_dist: float,
+) -> Tuple[List[Tuple[float, float]], Tuple[float, float], Tuple[float, float]]:
+    """Trim a polyline cleanly back along cumulative arc-length by `trim_dist` and return
+    `(trimmed_pts, stable_tan_prev, head_tip)` so sampled Bezier arrowheads never get blunted or tilted."""
+    if len(pts) < 2:
+        return list(pts), (0.0, 0.0), (pts[-1] if pts else (0.0, 0.0))
+    cum = [0.0]
+    for i in range(1, len(pts)):
+        cum.append(cum[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+    total = cum[-1]
+    if total < 1e-4:
+        return list(pts), pts[0], pts[-1]
+
+    def _pt_at_s(s_val: float) -> Tuple[float, float]:
+        sv = max(0.0, min(total, s_val))
+        lo, hi = 0, len(cum) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if cum[mid] <= sv:
+                lo = mid
+            else:
+                hi = mid
+        seg = max(1e-6, cum[hi] - cum[lo])
+        f = (sv - cum[lo]) / seg
+        return (pts[lo][0] + f * (pts[hi][0] - pts[lo][0]), pts[lo][1] + f * (pts[hi][1] - pts[lo][1]))
+
+    eff_trim = min(max(0.0, trim_dist), 0.75 * total)
+    cut_s = total - eff_trim
+    trimmed: List[Tuple[float, float]] = [p for p, cs in zip(pts, cum) if cs < cut_s - 1e-4]
+    trimmed.append(_pt_at_s(cut_s))
+    if len(trimmed) < 2:
+        trimmed = [pts[0], trimmed[-1]]
+    lb_s = max(0.0, total - min(max(1.5, lookback_dist), 0.65 * total))
+    tan_prev = _pt_at_s(lb_s)
+    return trimmed, tan_prev, pts[-1]
+
+
+def _draw_smooth_ribbon(
+    draw,
+    pts: Sequence[Tuple[float, float]],
+    width_px: float,
+    fill,
+    *,
+    cap_start: str = "round",
+    cap_end: str = "round",
+) -> None:
+    """Rasterize a smooth polyline as an exact sub-pixel constant-width polygon ribbon.
+
+    Avoids Pillow's `draw.line(..., width=sw)` integer-vertex truncation and width-lumping artifacts
+    on fine catalytic-cycle arcs, Bezier splines, and wavy arrows.
+    """
+    if len(pts) < 2 or width_px <= 0.1:
+        return
+    # Deduplicate consecutive near-coincident points
+    clean: List[Tuple[float, float]] = [pts[0]]
+    for p in pts[1:]:
+        if math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 0.15:
+            clean.append(p)
+    if len(clean) < 2:
+        return
+    hw = 0.5 * float(width_px)
+    n = len(clean)
+    left_side: List[Tuple[float, float]] = []
+    right_side: List[Tuple[float, float]] = []
+    for i in range(n):
+        if i == 0:
+            dx, dy = clean[1][0] - clean[0][0], clean[1][1] - clean[0][1]
+        elif i == n - 1:
+            dx, dy = clean[-1][0] - clean[-2][0], clean[-1][1] - clean[-2][1]
+        else:
+            d1x, d1y = clean[i][0] - clean[i - 1][0], clean[i][1] - clean[i - 1][1]
+            l1 = max(1e-6, math.hypot(d1x, d1y))
+            d2x, d2y = clean[i + 1][0] - clean[i][0], clean[i + 1][1] - clean[i][1]
+            l2 = max(1e-6, math.hypot(d2x, d2y))
+            dx, dy = (d1x / l1) + (d2x / l2), (d1y / l1) + (d2y / l2)
+            if math.hypot(dx, dy) < 1e-4:
+                dx, dy = d2x, d2y
+        L = max(1e-6, math.hypot(dx, dy))
+        nx, ny = -dy / L, dx / L
+        px_i, py_i = clean[i]
+        left_side.append((px_i + nx * hw, py_i + ny * hw))
+        right_side.append((px_i - nx * hw, py_i - ny * hw))
+    ribbon = left_side + list(reversed(right_side))
+    draw.polygon(ribbon, fill=fill)
+    if hw >= 1.2:
+        if cap_start == "round":
+            x0, y0 = clean[0]
+            draw.ellipse([x0 - hw, y0 - hw, x0 + hw, y0 + hw], fill=fill)
+        if cap_end == "round":
+            x1, y1 = clean[-1]
+            draw.ellipse([x1 - hw, y1 - hw, x1 + hw, y1 + hw], fill=fill)
 
 
 def _draw_thick_line(draw, x1: float, y1: float, x2: float, y2: float, fill, width: int, cap: str = "round"):
@@ -332,6 +440,8 @@ def render_png(
     width_px: Optional[int] = None,
     pad_px: int = 20,
     max_height_px: int = 4000,
+    transparent: bool = False,
+    dpi: Optional[int] = None,
 ) -> Path:
     """Rasterize VectorDoc with 2x supersampling using Pillow (no native DLL dependencies)."""
     try:
@@ -339,8 +449,12 @@ def render_png(
     except ImportError as exc:
         raise ImportError("Pillow is required to emit PNG previews. Install with: pip install 'chemsmith[png]'") from exc
 
-    target_w = width_px if width_px is not None else (960 if vdoc.width < 360 else 1800)
-    scale = max(1.6, min(4.2, float(target_w - 2 * pad_px) / max(1.0, vdoc.width)))
+    if dpi is not None and dpi > 0:
+        scale = max(1.0, float(dpi) / 72.0)
+        max_height_px = max(max_height_px, 8000)
+    else:
+        target_w = width_px if width_px is not None else (960 if vdoc.width < 360 else 1800)
+        scale = max(1.6, min(4.2, float(target_w - 2 * pad_px) / max(1.0, vdoc.width)))
     out_w = max(120, int(round(vdoc.width * scale + 2 * pad_px)))
     out_h = max(90, int(round(vdoc.height * scale + 2 * pad_px)))
     if out_h > max_height_px:
@@ -348,7 +462,7 @@ def render_png(
         out_w = max(120, int(round(vdoc.width * scale + 2 * pad_px)))
         out_h = max_height_px
 
-    ss = 2
+    ss = 3 if (out_w * out_h) <= 4_200_000 else 2
     s = scale * ss
     ox = pad_px * ss
     oy = pad_px * ss
@@ -359,7 +473,8 @@ def render_png(
     def py(v: float) -> float:
         return oy + v * s
 
-    canvas = Image.new("RGBA", (out_w * ss, out_h * ss), _hex_to_rgba(vdoc.bg, 255))
+    bg_rgba = (255, 255, 255, 0) if transparent else _hex_to_rgba(vdoc.bg, 255)
+    canvas = Image.new("RGBA", (out_w * ss, out_h * ss), bg_rgba)
     draw = ImageDraw.Draw(canvas, "RGBA")
 
     def _alpha_draw(bx0: float, by0: float, bx1: float, by1: float, fn) -> None:
@@ -377,6 +492,8 @@ def render_png(
 
     for item in vdoc.sorted_items():
         if isinstance(item, VRect):
+            if transparent and item.fill is None and (item.stroke or "").upper() == "#FFFFFF":
+                continue
             x0, y0, x1, y1 = px(item.x1), py(item.y1), px(item.x2), py(item.y2)
             rad = max(0, int(round(item.rx * s)))
             if item.shadow:
@@ -486,28 +603,37 @@ def render_png(
             stroke_c = _hex_to_rgba(item.stroke, 255) if item.stroke else None
             sw = max(1, int(round(item.stroke_width * s)))
             if item.gradient_sphere and fill_c:
-                # Smooth ChemDraw-authentic 3D sShaded orbital radial gradient
+                # Luminous publication-grade 3D glossy glass bead (broad white-center specular glow -> vivid saturated midtone -> crisp rim)
                 r0, g0, b0, _ = fill_c
-                # Slightly deepen outer rim when borderless so soft blush spheres stay crisp on white
-                rim_scale = 0.965 if not stroke_c else 1.0
-                r_base = max(0, min(255, int(round(r0 * rim_scale))))
-                g_base = max(0, min(255, int(round(g0 * rim_scale))))
-                b_base = max(0, min(255, int(round(b0 * rim_scale))))
-                n_steps = 24
+                luma = 0.299 * r0 + 0.587 * g0 + 0.114 * b0
+                rim_k = 0.88 if luma > 165 else 0.80
+                r_dark = max(0, min(255, int(round(r0 * rim_k))))
+                g_dark = max(0, min(255, int(round(g0 * rim_k))))
+                b_dark = max(0, min(255, int(round(b0 * rim_k))))
+                n_steps = 40
                 for k_step in range(n_steps):
                     t_s = k_step / float(n_steps - 1)
-                    frac = 1.0 - 0.84 * (t_s ** 0.92)
+                    frac = 1.0 - 0.86 * (t_s ** 0.90)
                     rrx, rry = rx * frac, ry * frac
-                    shift = (1.0 - frac) * 0.34
-                    hx = cx - rx * shift * 0.88
-                    hy = cy - ry * shift * 0.95
-                    t_blend = t_s ** 1.15
-                    col_b = (
-                        int(round(r_base + (255 - r_base) * t_blend)),
-                        int(round(g_base + (255 - g_base) * t_blend)),
-                        int(round(b_base + (255 - b_base) * t_blend)),
-                        255,
-                    )
+                    shift = (1.0 - frac) * 0.24
+                    hx = cx - rx * shift * 0.68
+                    hy = cy - ry * shift * 0.76
+                    if t_s < 0.16:
+                        u = t_s / 0.16
+                        col_b = (
+                            int(round(r_dark + (r0 - r_dark) * u)),
+                            int(round(g_dark + (g0 - g_dark) * u)),
+                            int(round(b_dark + (b0 - b_dark) * u)),
+                            255,
+                        )
+                    else:
+                        u = ((t_s - 0.16) / 0.84) ** 0.76
+                        col_b = (
+                            int(round(r0 + (255 - r0) * u)),
+                            int(round(g0 + (255 - g0) * u)),
+                            int(round(b0 + (255 - b0) * u)),
+                            255,
+                        )
                     draw.ellipse([hx - rrx, hy - rry, hx + rrx, hy + rry], fill=col_b)
                 if stroke_c and sw > 0:
                     draw.ellipse(box, outline=stroke_c, width=sw)
@@ -537,10 +663,20 @@ def render_png(
 
         elif isinstance(item, VLine):
             x1, y1, x2, y2 = px(item.x1), py(item.y1), px(item.x2), py(item.y2)
-            col = _hex_to_rgba(item.stroke, 255)
+            al_l = max(0, min(255, int(round(255.0 * float(getattr(item, "stroke_opacity", 1.0))))))
+            col = _hex_to_rgba(item.stroke, al_l)
             sw = max(1, int(round(item.width * s)))
-            if item.dash:
-                _draw_dashed_line(draw, (x1, y1), (x2, y2), col, sw, item.dash[0] * s, item.dash[1] * s)
+            pat_s = tuple(float(v) * s for v in item.dash) if item.dash else None
+            if al_l < 255:
+                _alpha_draw(
+                    min(x1, x2) - sw, min(y1, y2) - sw, max(x1, x2) + sw, max(y1, y2) + sw,
+                    lambda ldr, ox0, oy0: (
+                        _draw_dashed_line(ldr, (x1 - ox0, y1 - oy0), (x2 - ox0, y2 - oy0), col, sw, pat_s[0], pat_s[1], pattern=pat_s)
+                        if pat_s else _draw_thick_line(ldr, x1 - ox0, y1 - oy0, x2 - ox0, y2 - oy0, col, sw, cap=item.cap)
+                    ),
+                )
+            elif pat_s:
+                _draw_dashed_line(draw, (x1, y1), (x2, y2), col, sw, pat_s[0], pat_s[1], pattern=pat_s)
             else:
                 _draw_thick_line(draw, x1, y1, x2, y2, col, sw, cap=item.cap)
 
@@ -560,8 +696,11 @@ def render_png(
                 else:
                     draw.polygon(pts, fill=fill_c)
             if stroke_c:
-                sw = max(1, int(round(item.stroke_width * s)))
-                draw.line(pts + ([pts[0]] if item.closed else []), fill=stroke_c, width=sw)
+                if item.closed:
+                    sw = max(1, int(round(item.stroke_width * s)))
+                    draw.line(pts + [pts[0]], fill=stroke_c, width=sw)
+                else:
+                    _draw_smooth_ribbon(draw, pts, float(item.stroke_width) * s, stroke_c, cap_start="round", cap_end="round")
 
         elif isinstance(item, VWavy):
             x1, y1, x2, y2 = px(item.x1), py(item.y1), px(item.x2), py(item.y2)
@@ -587,23 +726,32 @@ def render_png(
             if L > 1e-4:
                 ux, uy = dx / L, dy / L
                 nx, ny = uy, -ux
-                col = _hex_to_rgba(item.stroke, 255)
+                al_a = max(0, min(255, int(round(255.0 * float(getattr(item, "stroke_opacity", 1.0))))))
+                col = _hex_to_rgba(item.stroke, al_a)
                 sw = max(1, int(round(item.width * s)))
                 hs = item.head_size * s
                 hw = item.head_width * s
+                hcr_a = float(getattr(item, "head_center_ratio", 0.72))
                 ast_l = (item.arrow_style or "").lower()
                 if ast_l == "angle" or ast_l == "hollow":
-                    sep = (2.6 if ast_l == "angle" else 3.2) * s
+                    sep = (0.5 * float(item.shaft_spacing) * s) if float(getattr(item, "shaft_spacing", 0.0)) > 0.5 else ((2.4 if ast_l == "angle" else 3.0) * s)
                     head_back = hs * 0.95
-                    ex = x2 - ux * head_back * 0.55
-                    ey = y2 - uy * head_back * 0.55
-                    _draw_thick_line(draw, x1 + nx * sep, y1 + ny * sep, ex + nx * sep, ey + ny * sep, col, sw, cap="butt")
-                    _draw_thick_line(draw, x1 - nx * sep, y1 - ny * sep, ex - nx * sep, ey - ny * sep, col, sw, cap="butt")
                     if ast_l == "angle":
-                        w1 = (x2 - ux * (head_back + 2.5 * s) + nx * (sep + 4.5 * s), y2 - uy * (head_back + 2.5 * s) + ny * (sep + 4.5 * s))
-                        w2 = (x2 - ux * (head_back + 2.5 * s) - nx * (sep + 4.5 * s), y2 - uy * (head_back + 2.5 * s) - ny * (sep + 4.5 * s))
+                        wing_back = head_back + 2.5 * s
+                        wing_half = sep + 4.0 * s
+                        hit_back = wing_back * (sep / max(0.1, wing_half))
+                        ex = x2 - ux * hit_back
+                        ey = y2 - uy * hit_back
+                        _draw_thick_line(draw, x1 + nx * sep, y1 + ny * sep, ex + nx * sep, ey + ny * sep, col, sw, cap="butt")
+                        _draw_thick_line(draw, x1 - nx * sep, y1 - ny * sep, ex - nx * sep, ey - ny * sep, col, sw, cap="butt")
+                        w1 = (x2 - ux * wing_back + nx * wing_half, y2 - uy * wing_back + ny * wing_half)
+                        w2 = (x2 - ux * wing_back - nx * wing_half, y2 - uy * wing_back - ny * wing_half)
                         draw.line([w1, (x2, y2), w2], fill=col, width=sw)
                     else:
+                        ex = x2 - ux * head_back * 0.55
+                        ey = y2 - uy * head_back * 0.55
+                        _draw_thick_line(draw, x1 + nx * sep, y1 + ny * sep, ex + nx * sep, ey + ny * sep, col, sw, cap="butt")
+                        _draw_thick_line(draw, x1 - nx * sep, y1 - ny * sep, ex - nx * sep, ey - ny * sep, col, sw, cap="butt")
                         draw.line([(x1 + nx * sep, y1 + ny * sep), (x1 - nx * sep, y1 - ny * sep)], fill=col, width=sw)
                         w1 = (ex + nx * (sep + 4.0 * s), ey + ny * (sep + 4.0 * s))
                         w2 = (ex - nx * (sep + 4.0 * s), ey - ny * (sep + 4.0 * s))
@@ -611,18 +759,26 @@ def render_png(
                 else:
                     has_tail = (item.tail_style or "").strip().lower() not in ("", "none", "unspecified")
                     has_head = (item.head_style or "").strip().lower() not in ("", "none", "unspecified")
-                    s_x1 = x1 + (ux * hs * 0.65 if has_tail else 0.0)
-                    s_y1 = y1 + (uy * hs * 0.65 if has_tail else 0.0)
-                    s_x2 = x2 - (ux * hs * 0.65 if has_head else 0.0)
-                    s_y2 = y2 - (uy * hs * 0.65 if has_head else 0.0)
-                    if item.dash:
-                        _draw_dashed_line(draw, (s_x1, s_y1), (s_x2, s_y2), col, sw, item.dash[0] * s, item.dash[1] * s)
+                    trim_f = min(0.85, max(0.32, hcr_a * 0.90))
+                    s_x1 = x1 + (ux * hs * trim_f if has_tail else 0.0)
+                    s_y1 = y1 + (uy * hs * trim_f if has_tail else 0.0)
+                    s_x2 = x2 - (ux * hs * trim_f if has_head else 0.0)
+                    s_y2 = y2 - (uy * hs * trim_f if has_head else 0.0)
+                    pat_a = tuple(float(v) * s for v in item.dash) if item.dash else None
+                    def _draw_arr(tdr, ox0=0.0, oy0=0.0):
+                        if pat_a:
+                            _draw_dashed_line(tdr, (s_x1 - ox0, s_y1 - oy0), (s_x2 - ox0, s_y2 - oy0), col, sw, pat_a[0], pat_a[1], pattern=pat_a)
+                        else:
+                            _draw_thick_line(tdr, s_x1 - ox0, s_y1 - oy0, s_x2 - ox0, s_y2 - oy0, col, sw, cap="round")
+                        for poly in _arrow_head_polygons(x1 - ox0, y1 - oy0, x2 - ox0, y2 - oy0, item.head_style, hs, hw, hcr_a):
+                            tdr.polygon(poly, fill=col)
+                        for poly in _arrow_head_polygons(x2 - ox0, y2 - oy0, x1 - ox0, y1 - oy0, item.tail_style, hs, hw, hcr_a):
+                            tdr.polygon(poly, fill=col)
+                    if al_a < 255:
+                        pad_a = max(sw, hw, hs) + 4.0
+                        _alpha_draw(min(x1, x2) - pad_a, min(y1, y2) - pad_a, max(x1, x2) + pad_a, max(y1, y2) + pad_a, _draw_arr)
                     else:
-                        _draw_thick_line(draw, s_x1, s_y1, s_x2, s_y2, col, sw, cap="round")
-                    for poly in _arrow_head_polygons(x1, y1, x2, y2, item.head_style, hs, hw):
-                        draw.polygon(poly, fill=col)
-                    for poly in _arrow_head_polygons(x2, y2, x1, y1, item.tail_style, hs, hw):
-                        draw.polygon(poly, fill=col)
+                        _draw_arr(draw)
 
         elif isinstance(item, VArc):
             from ..canvas.vector_doc import compute_circular_arc_draw
@@ -631,14 +787,15 @@ def render_png(
             if len(src_pts) >= 2:
                 pts_a = [(px(x), py(y)) for x, y in src_pts]
                 draw_pts_a = list(pts_a)
+                hcr_arc = float(getattr(item, "head_center_ratio", 0.72))
+                poly_tan_prev: Optional[Tuple[float, float]] = None
+                poly_head_pt: Optional[Tuple[float, float]] = None
                 if arc_geom is None and item.head_style:
-                    p_prev_t, p_end_t = draw_pts_a[-2], draw_pts_a[-1]
-                    tdx_t, tdy_t = p_end_t[0] - p_prev_t[0], p_end_t[1] - p_prev_t[1]
-                    tlen_t = math.hypot(tdx_t, tdy_t)
-                    trim_t = 0.65 * item.head_size * s
-                    if tlen_t > trim_t + 1.0:
-                        draw_pts_a[-1] = (p_end_t[0] - (tdx_t / tlen_t) * trim_t, p_end_t[1] - (tdy_t / tlen_t) * trim_t)
-                col = _hex_to_rgba(item.stroke, 255)
+                    trim_t = min(0.92, max(0.35, hcr_arc * 0.92)) * float(item.head_size) * s
+                    lb_t = max(2.0, 0.72 * float(item.head_size) * s)
+                    draw_pts_a, poly_tan_prev, poly_head_pt = _trim_polyline_for_head(pts_a, trim_t, lb_t)
+                al_arc = max(0, min(255, int(round(255.0 * float(getattr(item, "stroke_opacity", 1.0))))))
+                col = _hex_to_rgba(item.stroke, al_arc)
                 sw = max(1, int(round(item.width * s)))
                 if item.dash:
                     on_px = max(2.0, float(item.dash[0]) * s)
@@ -672,14 +829,23 @@ def render_png(
                     if dash_on and len(cur_seg) >= 2:
                         draw.line(cur_seg, fill=col, width=sw, joint="curve")
                 else:
-                    draw.line(draw_pts_a, fill=col, width=sw, joint="curve")
+                    _draw_smooth_ribbon(
+                        draw,
+                        draw_pts_a,
+                        float(item.width) * s,
+                        col,
+                        cap_start="round",
+                        cap_end="butt" if item.head_style else "round",
+                    )
                 if item.head_style:
                     if arc_geom is not None:
                         tp, hp = arc_geom["tan_prev"], arc_geom["head_pt"]
                         p_prev, p_end = (px(tp[0]), py(tp[1])), (px(hp[0]), py(hp[1]))
+                    elif poly_tan_prev is not None and poly_head_pt is not None:
+                        p_prev, p_end = poly_tan_prev, poly_head_pt
                     else:
                         p_prev, p_end = pts_a[-2], pts_a[-1]
-                    for poly in _arrow_head_polygons(p_prev[0], p_prev[1], p_end[0], p_end[1], item.head_style, item.head_size * s, item.head_width * s):
+                    for poly in _arrow_head_polygons(p_prev[0], p_prev[1], p_end[0], p_end[1], item.head_style, item.head_size * s, item.head_width * s, hcr_arc):
                         draw.polygon(poly, fill=col)
 
         elif isinstance(item, VBracket):
@@ -843,75 +1009,124 @@ def render_png(
                 continue
             max_sz = max((r.size for ln in item.lines for r in ln), default=14.0)
             line_step = max_sz * item.line_height * s
-            measured_lines: List[Tuple[float, List[Tuple[str, Any, VTextRun, float]]]] = []
+            measured_lines: List[Tuple[float, List[Tuple[float, bool, bool, List[Tuple[str, Any, VTextRun, float]]]]]] = []
             for ln in item.lines:
-                lw_px = 0.0
-                segs: List[Tuple[str, Any, VTextRun, float]] = []
                 line_has_cjk = any(
                     any(_char_script(ch) == "cjk" for ch in (symbol_ascii_to_unicode(r0.text) if r0.is_symbol else r0.text))
                     for r0 in ln
                 )
+                run_widths: List[float] = []
+                run_packs: List[Tuple[bool, List[Tuple[str, Any, VTextRun, float]]]] = []
                 for r in ln:
-                    txt = symbol_ascii_to_unicode(r.text) if r.is_symbol else r.text
-                    sz_px = int(round(r.size * s * (0.72 if r.script in ("sub", "super") else 1.0)))
+                    txt, r_scale, eff_bold, is_chg = resolve_vtext_run_style(r)
+                    sz_px = int(round(r.size * s * r_scale))
                     rfam = str(r.font_family or "Arial").strip() or "Arial"
                     run_is_cjk_font = _is_cjk_family(rfam)
-                    # Unify mixed CJK/ASCII into the same CJK font when the run explicitly requests a CJK font
-                    # or when the line contains CJK and uses default Arial (eliminating baseline/weight jumps).
                     unify_cjk = (not r.is_symbol) and (run_is_cjk_font or (line_has_cjk and rfam.lower() in ("arial", "helvetica")))
                     pref_cjk = rfam if run_is_cjk_font else "Microsoft YaHei"
+                    r_segs: List[Tuple[str, Any, VTextRun, float]] = []
+                    r_w = 0.0
                     for seg_txt, seg_kind in _split_text_by_script(txt, unify_cjk=unify_cjk):
                         if seg_kind == "latin":
-                            font = _load_pil_font(sz_px, bold=r.bold, italic=r.italic, font_family=rfam)
+                            font = _load_pil_font(sz_px, bold=eff_bold, italic=r.italic, font_family=rfam)
                         elif seg_kind == "cjk":
-                            font = _load_fallback_font("cjk", sz_px, bold=r.bold, preferred_cjk=pref_cjk)
+                            font = _load_fallback_font("cjk", sz_px, bold=eff_bold, preferred_cjk=pref_cjk)
                         else:
-                            font = _load_fallback_font("math", sz_px, bold=r.bold, preferred_cjk=pref_cjk)
+                            font = _load_fallback_font("math", sz_px, bold=eff_bold, preferred_cjk=pref_cjk)
                         rw = float(font.getlength(seg_txt))
-                        segs.append((seg_txt, font, r, rw))
-                        lw_px += rw
-                measured_lines.append((lw_px, segs))
+                        r_segs.append((seg_txt, font, r, rw))
+                        r_w += rw
+                    run_widths.append(r_w)
+                    run_packs.append((is_chg, r_segs))
+                lw_px, run_xs, run_stacked = layout_vtext_line_positions(ln, run_widths)
+                laid_runs = [
+                    (run_xs[ri], run_stacked[ri], run_packs[ri][0], run_packs[ri][1])
+                    for ri in range(len(ln))
+                ]
+                measured_lines.append((lw_px, laid_runs))
 
             align_l = item.align.lower()
-            if item.halo_fill:
-                max_lw = max((w for w, _ in measured_lines), default=0.0)
-                if max_lw > 1.0:
-                    ax0 = px(item.x) if align_l == "left" else (px(item.x) - 0.5 * max_lw if align_l == "center" else px(item.x) - max_lw)
-                    ay0 = py(item.y) - 0.78 * max_sz * s
+            rot_deg = float(getattr(item, "rotation", 0.0) or 0.0)
+            op_t = max(0.0, min(1.0, float(getattr(item, "opacity", 1.0) or 1.0)))
+            al_t = max(0, min(255, int(round(255.0 * op_t))))
+            h_stroke = getattr(item, "halo_stroke", None)
+            max_lw = max((w for w, _ in measured_lines), default=0.0)
+            hp = item.halo_pad * s
+
+            def _render_text_block(tdr, anchor_x: float, anchor_y: float):
+                if (item.halo_fill or h_stroke) and max_lw > 1.0:
+                    ax0 = anchor_x if align_l == "left" else (anchor_x - 0.5 * max_lw if align_l == "center" else anchor_x - max_lw)
+                    ay0 = anchor_y - 0.78 * max_sz * s
                     tot_h = max_sz * 0.96 * s + max(0, len(item.lines) - 1) * line_step
-                    hp = item.halo_pad * s
-                    draw.rounded_rectangle(
+                    tdr.rounded_rectangle(
                         [ax0 - hp, ay0 - hp, ax0 + max_lw + hp, ay0 + tot_h + hp],
-                        radius=max(2, int(round(2.0 * s))),
-                        fill=_hex_to_rgba(item.halo_fill, 255),
+                        radius=max(2, int(round(2.5 * s))),
+                        fill=_hex_to_rgba(item.halo_fill, al_t) if item.halo_fill else None,
+                        outline=_hex_to_rgba(h_stroke, al_t) if h_stroke else None,
+                        width=max(1, int(round(0.85 * s))) if h_stroke else 0,
                     )
+                for l_idx, (lw_px, laid_runs) in enumerate(measured_lines):
+                    if not laid_runs:
+                        continue
+                    if align_l == "center":
+                        x_line0 = anchor_x - 0.5 * lw_px
+                    elif align_l == "right":
+                        x_line0 = anchor_x - lw_px
+                    else:
+                        x_line0 = anchor_x
+                    base_y = anchor_y + l_idx * line_step
+                    for rx_off, is_stacked, is_chg, r_segs in laid_runs:
+                        cur_x = x_line0 + rx_off
+                        for txt, font, r, rw in r_segs:
+                            dy_script = 0.0
+                            if r.script == "sub":
+                                dy_script = 0.24 * r.size * s
+                            elif r.script == "super":
+                                if is_chg:
+                                    dy_script = (-0.46 if is_stacked else -0.40) * r.size * s
+                                else:
+                                    dy_script = -0.34 * r.size * s
+                            fcol = _hex_to_rgba(r.color, al_t)
+                            try:
+                                tdr.text((cur_x, base_y + dy_script), txt, font=font, fill=fcol, anchor="ls")
+                            except ValueError:
+                                tdr.text((cur_x, base_y - r.size * s * 0.8 + dy_script), txt, font=font, fill=fcol)
+                            if getattr(r, "underline", False) and rw > 0.5:
+                                uy = base_y + dy_script + max(1.2, 0.10 * r.size * s)
+                                tdr.line([(cur_x, uy), (cur_x + rw, uy)], fill=fcol, width=max(1, int(round(0.06 * r.size * s))))
+                            cur_x += rw
 
-            for l_idx, (lw_px, segs) in enumerate(measured_lines):
-                if not segs:
-                    continue
-                if align_l == "center":
-                    cur_x = px(item.x) - 0.5 * lw_px
-                elif align_l == "right":
-                    cur_x = px(item.x) - lw_px
-                else:
-                    cur_x = px(item.x)
-                base_y = py(item.y) + l_idx * line_step
-                for txt, font, r, rw in segs:
-                    dy_script = 0.0
-                    if r.script == "sub":
-                        dy_script = 0.22 * r.size * s
-                    elif r.script == "super":
-                        dy_script = -0.34 * r.size * s
-                    # Pillow anchor='ls' draws text with alphabetic baseline exactly at (x, y)
-                    try:
-                        draw.text((cur_x, base_y + dy_script), txt, font=font, fill=_hex_to_rgba(r.color, 255), anchor="ls")
-                    except ValueError:
-                        # Bitmap default font fallback
-                        draw.text((cur_x, base_y - r.size * s * 0.8 + dy_script), txt, font=font, fill=_hex_to_rgba(r.color, 255))
-                    cur_x += rw
+            if abs(rot_deg % 360.0) > 1e-3:
+                # Render text onto centered RGBA tile, rotate smoothly around anchor, and composite onto canvas
+                tot_h_px = max_sz * 1.15 * s + max(0, len(item.lines) - 1) * line_step
+                pad_r = max(24, int(math.ceil(max(max_lw, tot_h_px) + hp + 20)))
+                tile_sz = pad_r * 2
+                tile = Image.new("RGBA", (tile_sz, tile_sz), (0, 0, 0, 0))
+                tdr = ImageDraw.Draw(tile, "RGBA")
+                _render_text_block(tdr, float(pad_r), float(pad_r))
+                rot_tile = tile.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=False)
+                tx_i = int(round(px(item.x) - pad_r))
+                ty_i = int(round(py(item.y) - pad_r))
+                canvas.alpha_composite(rot_tile, dest=(tx_i, ty_i))
+            elif al_t < 255:
+                tot_h_px = max_sz * 1.15 * s + max(0, len(item.lines) - 1) * line_step
+                ax0_c = px(item.x) if align_l == "left" else (px(item.x) - 0.5 * max_lw if align_l == "center" else px(item.x) - max_lw)
+                ay0_c = py(item.y) - max_sz * s
+                _alpha_draw(
+                    ax0_c - hp - 6, ay0_c - hp - 6, ax0_c + max_lw + hp + 6, ay0_c + tot_h_px + hp + 12,
+                    lambda ldr, ox0, oy0: _render_text_block(ldr, px(item.x) - ox0, py(item.y) - oy0),
+                )
+            else:
+                _render_text_block(draw, px(item.x), py(item.y))
 
-    out_img = canvas.convert("RGB").resize((out_w, out_h), Image.Resampling.LANCZOS)
+    if transparent:
+        out_img = canvas.resize((out_w, out_h), Image.Resampling.LANCZOS)
+    else:
+        out_img = canvas.convert("RGB").resize((out_w, out_h), Image.Resampling.LANCZOS)
     out = Path(out_png)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out_img.save(str(out), format="PNG")
+    save_kw: Dict[str, Any] = {"format": "PNG"}
+    if dpi is not None and dpi > 0:
+        save_kw["dpi"] = (int(dpi), int(dpi))
+    out_img.save(str(out), **save_kw)
     return out

@@ -357,8 +357,18 @@ def layout_subgraph_coordgen(
 
     lens = _bond_lens(conf)
     med = sorted(lens)[len(lens) // 2] if lens else 1.5
-    if not coord_map and lens and (any(math.isnan(v) for v in lens) or math.isnan(med) or med <= 1e-6 or (min(lens) / med) < 0.55):
-        rdDepictor.Compute2DCoords(mol)
+    if not coord_map and lens and (
+        any(math.isnan(v) for v in lens)
+        or math.isnan(med)
+        or med <= 1e-6
+        or (min(lens) / med) < 0.62
+        or (max(lens) / med) > 1.55
+    ):
+        try:
+            rdDepictor.SetPreferCoordGen(False)
+        except Exception:
+            pass
+        rdDepictor.Compute2DCoords(mol, canonOrient=True, clearConfs=True)
         conf = mol.GetConformer()
         lens = _bond_lens(conf)
         med = sorted(lens)[len(lens) // 2] if lens else 1.5

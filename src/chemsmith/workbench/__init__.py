@@ -1,6 +1,7 @@
 """ChemSmith Agent-Native ChemDraw Workbench (Mol + Canvas + RichText + JSON Ops + Human-in-the-Loop Corpus)."""
 
 from .canvas import SCHEMA_VERSION, Canvas, GroupHandle, ItemHandle
+from .kernel import MetricContext, SemanticZStack
 from .journal import (
     FEEDBACK_SCOPES,
     RATIONALE_CATEGORIES,
@@ -46,6 +47,8 @@ __all__ = [
     "ItemHandle",
     "GroupHandle",
     "Mol",
+    "MetricContext",
+    "SemanticZStack",
     "GALLERY_FILENAMES",
     "generate_template_gallery",
     "get_builtin_gallery_paths",

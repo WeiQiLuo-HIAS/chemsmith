@@ -99,8 +99,14 @@ def _object_bbox(obj: Dict[str, Any]) -> Optional[Tuple[float, float, float, flo
         if just == "right":
             return (x - w, y - sz, x, y + 0.3 * sz)
         return (x - 0.5 * w, y - sz, x + 0.5 * w, y + 0.3 * sz)
-    if otype == "bracket":
-        return (float(obj["x0"]), float(obj["y0"]), float(obj["x1"]), float(obj["y1"]))
+    if otype in ("bracket", "box", "table", "image"):
+        if all(k in obj for k in ("x0", "y0", "x1", "y1")):
+            return (float(obj["x0"]), float(obj["y0"]), float(obj["x1"]), float(obj["y1"]))
+        return None
+    if otype == "sphere":
+        cx, cy = float(obj.get("cx", obj.get("x", 0.0))), float(obj.get("cy", obj.get("y", 0.0)))
+        r = float(obj.get("radius", obj.get("r", 10.0)))
+        return (cx - r, cy - r, cx + r, cy + r)
     if otype == "divider":
         return (
             min(float(obj["x0"]), float(obj["x1"])),
@@ -121,6 +127,21 @@ def _object_bbox(obj: Dict[str, Any]) -> Optional[Tuple[float, float, float, flo
         xs = [float(obj["tail"][0]), float(obj["head"][0])]
         ys = [float(obj["tail"][1]), float(obj["head"][1])]
         return (min(xs), min(ys), max(xs), max(ys))
+    if otype == "spline_arrow":
+        pts = obj.get("points") or []
+        if pts:
+            xs = [float(p[0]) for p in pts if len(p) >= 2]
+            ys = [float(p[1]) for p in pts if len(p) >= 2]
+            if xs and ys:
+                return (min(xs), min(ys), max(xs), max(ys))
+        return None
+    if otype == "vector_drawing":
+        bb = obj.get("bbox")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4:
+            return (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+        if all(k in obj for k in ("x0", "y0", "x1", "y1")):
+            return (float(obj["x0"]), float(obj["y0"]), float(obj["x1"]), float(obj["y1"]))
+        return None
     return None
 
 
@@ -193,8 +214,11 @@ def _object_anchor_pos(obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
             return (float(pos[0]), float(pos[1]))
     elif otype == "text":
         return (float(obj.get("x", 0.0)), float(obj.get("y", 0.0)))
-    elif otype in ("bracket", "divider"):
-        return (float(obj.get("x0", 0.0)), float(obj.get("y0", 0.0)))
+    elif otype in ("bracket", "divider", "table", "box", "image"):
+        if "x0" in obj and "y0" in obj:
+            return (float(obj.get("x0", 0.0)), float(obj.get("y0", 0.0)))
+    elif otype == "sphere":
+        return (float(obj.get("cx", obj.get("x", 0.0))), float(obj.get("cy", obj.get("y", 0.0))))
     elif otype == "arrow":
         shs = obj.get("shafts") or []
         if shs:
@@ -204,7 +228,97 @@ def _object_anchor_pos(obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
     elif otype == "curved_arrow":
         t = obj.get("tail") or [0.0, 0.0]
         return (float(t[0]), float(t[1]))
+    elif otype == "spline_arrow":
+        pts = obj.get("points") or []
+        if pts and len(pts[0]) >= 2:
+            return (float(pts[0][0]), float(pts[0][1]))
+    elif otype == "vector_drawing":
+        bb = obj.get("bbox")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4:
+            return (float(bb[0]), float(bb[1]))
+        if "x0" in obj and "y0" in obj:
+            return (float(obj.get("x0", 0.0)), float(obj.get("y0", 0.0)))
+        if "ox" in obj and "oy" in obj:
+            return (float(obj.get("ox", 0.0)), float(obj.get("oy", 0.0)))
     return None
+
+
+def _mol_graph_signature(mdoc: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Translation-invariant structural signature of a molecule graph (atoms, labels, charges, bonds, styles)."""
+    g = mdoc.get("graph") or {}
+    raw_nodes = g.get("nodes") or ()
+    raw_bonds = g.get("bonds") or ()
+    node_items = (
+        [(str(nid), nd) for nid, nd in raw_nodes.items()]
+        if isinstance(raw_nodes, dict)
+        else [(str(nd.get("id", idx)), nd) for idx, nd in enumerate(raw_nodes) if isinstance(nd, dict)]
+    )
+    bond_items = (
+        [(str(bid), bd) for bid, bd in raw_bonds.items()]
+        if isinstance(raw_bonds, dict)
+        else [(str(bd.get("id", idx)), bd) for idx, bd in enumerate(raw_bonds) if isinstance(bd, dict)]
+    )
+    n_sig = tuple(
+        sorted(
+            (
+                nid,
+                str(nd.get("element", 6)),
+                str(nd.get("label", "") or ""),
+                int(nd.get("charge", 0) or 0),
+                str(nd.get("color", "") or "").upper(),
+                str(nd.get("node_type", "") or ""),
+                str(nd.get("num_hydrogens", "")),
+            )
+            for nid, nd in node_items
+            if isinstance(nd, dict)
+        )
+    )
+    b_sig = tuple(
+        sorted(
+            (
+                bid,
+                str(bd.get("b", bd.get("begin", ""))),
+                str(bd.get("e", bd.get("end", ""))),
+                str(bd.get("order", 1)),
+                str(bd.get("display", "") or ""),
+                str(bd.get("color", "") or "").upper(),
+            )
+            for bid, bd in bond_items
+            if isinstance(bd, dict)
+        )
+    )
+    decs = tuple(
+        (str(d.get("symbol_type", "")), str(d.get("color", "")).upper())
+        for d in (mdoc.get("decorations") or [])
+        if isinstance(d, dict)
+    )
+    return (n_sig, b_sig, decs)
+
+
+def _mol_shared_node_shift(b_mdoc: Dict[str, Any], a_mdoc: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    """Return true translation (dx, dy) of shared skeleton atoms so in-place label edits never trigger false moves."""
+    def _node_xy(mdoc: Dict[str, Any]) -> Dict[str, Tuple[float, float]]:
+        raw = (mdoc.get("graph") or {}).get("nodes") or ()
+        out: Dict[str, Tuple[float, float]] = {}
+        if isinstance(raw, dict):
+            for nid, nd in raw.items():
+                if isinstance(nd, dict) and "x" in nd and "y" in nd:
+                    out[str(nid)] = (float(nd["x"]), float(nd["y"]))
+        else:
+            for nd in raw:
+                if isinstance(nd, dict) and "id" in nd and "x" in nd and "y" in nd:
+                    out[str(nd["id"])] = (float(nd["x"]), float(nd["y"]))
+        return out
+
+    b_xy = _node_xy(b_mdoc)
+    a_xy = _node_xy(a_mdoc)
+    shared = [nid for nid in b_xy if nid in a_xy]
+    if not shared:
+        return None
+    dxs = sorted(a_xy[nid][0] - b_xy[nid][0] for nid in shared)
+    dys = sorted(a_xy[nid][1] - b_xy[nid][1] for nid in shared)
+    mid = len(shared) // 2
+    return (dxs[mid], dys[mid])
 
 
 def _arrow_span_length(obj: Dict[str, Any]) -> Optional[float]:
@@ -347,6 +461,7 @@ def diff_docs(
                 },
             )
 
+        mol_struct_edited = False
         if otype == "mol":
             b_sum = _mol_summary(b_doc, b_obj)
             a_sum = _mol_summary(a_doc, a_obj)
@@ -358,6 +473,7 @@ def diff_docs(
             b_edits = list(b_mdoc.get("edit_log") or [])
             a_edits = list(a_mdoc.get("edit_log") or [])
             new_edits = a_edits[len(b_edits):] if len(a_edits) >= len(b_edits) else a_edits
+            emitted_mol_changes = 0
 
             # Color / dim change
             b_col = str(b_sum.get("dominant_color", "#000000")).upper()
@@ -375,6 +491,7 @@ def diff_docs(
                     },
                 )
                 color_handled = True
+                emitted_mol_changes += 1
 
             # Explicit terminal Me / alkene CH2 change
             b_me = bool(b_sum.get("has_explicit_terminal_me", False))
@@ -393,6 +510,7 @@ def diff_docs(
                     },
                 )
                 me_handled = True
+                emitted_mol_changes += 1
 
             # Remaining chemical edit_log operations (attach, clear_site, set_label, markush, decorate, etc.)
             for ed in new_edits:
@@ -415,6 +533,7 @@ def diff_docs(
                         },
                     },
                 )
+                emitted_mol_changes += 1
 
             # Transforms (flip_h, flip_v, rotate)
             b_trs = list(b_mdoc.get("transforms") or [])
@@ -431,6 +550,21 @@ def diff_docs(
                             "after": {k: v for k, v in tr.items() if k != "op"},
                         },
                     )
+                    emitted_mol_changes += 1
+
+            # Direct interactive atom/bond/decoration graph edits (hotkeys, bond grow, stereobond toggles)
+            if emitted_mol_changes == 0 and _mol_graph_signature(b_mdoc) != _mol_graph_signature(a_mdoc):
+                emit(
+                    dict(mol_ctx),
+                    {
+                        "op": "edit_structure",
+                        "field": "mol_graph",
+                        "before": None,
+                        "after": "modified",
+                    },
+                )
+                emitted_mol_changes += 1
+            mol_struct_edited = emitted_mol_changes > 0
 
         elif otype == "arrow":
             combined = _object_plain_text(a_obj)
@@ -578,10 +712,44 @@ def diff_docs(
                     },
                 )
 
-        # Position move check (for all object types)
+        # Position move check (for all object types; use shared skeleton atoms for mols so in-place edits don't fake moves)
         b_pos = _object_anchor_pos(b_obj)
         a_pos = _object_anchor_pos(a_obj)
-        if b_pos is not None and a_pos is not None:
+        if otype == "mol":
+            b_mdoc_m = (b_doc.get("mols") or {}).get(str(b_obj.get("mol_id") or "")) or {}
+            a_mdoc_m = (a_doc.get("mols") or {}).get(str(a_obj.get("mol_id") or "")) or {}
+            mol_shift = _mol_shared_node_shift(b_mdoc_m, a_mdoc_m)
+            if mol_shift is not None:
+                dx, dy = mol_shift
+                if math.hypot(dx, dy) > float(move_threshold_pt):
+                    bp = b_pos or (0.0, 0.0)
+                    emit(
+                        dict(base_ctx),
+                        {
+                            "op": "move",
+                            "field": "pos",
+                            "before": [round(bp[0], 2), round(bp[1], 2)],
+                            "after": [round(bp[0] + dx, 2), round(bp[1] + dy, 2)],
+                            "dx": round(dx, 2),
+                            "dy": round(dy, 2),
+                        },
+                    )
+            elif b_pos is not None and a_pos is not None:
+                dx = a_pos[0] - b_pos[0]
+                dy = a_pos[1] - b_pos[1]
+                if math.hypot(dx, dy) > float(move_threshold_pt):
+                    emit(
+                        dict(base_ctx),
+                        {
+                            "op": "move",
+                            "field": "pos",
+                            "before": [round(b_pos[0], 2), round(b_pos[1], 2)],
+                            "after": [round(a_pos[0], 2), round(a_pos[1], 2)],
+                            "dx": round(dx, 2),
+                            "dy": round(dy, 2),
+                        },
+                    )
+        elif b_pos is not None and a_pos is not None:
             dx = a_pos[0] - b_pos[0]
             dy = a_pos[1] - b_pos[1]
             if math.hypot(dx, dy) > float(move_threshold_pt):
@@ -647,6 +815,9 @@ def record_edit_feedback(
     auto_promote: bool = False,
     promote_min_count: int = 2,
     pin_promoted: bool = False,
+    record_note_if_unchanged: bool = False,
+    target_hint: Optional[str] = None,
+    bbox_bl: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Diff before/after `.csmith.json` drafts (or accept explicit events) and append 4-tuple feedback to JSONL."""
     default_rat = _validate_rationale(rationale)
@@ -660,8 +831,32 @@ def record_edit_feedback(
         raw_items = [copy.deepcopy(e) for e in events]
     elif b_dict is not None and a_dict is not None:
         raw_items = diff_docs(b_dict, a_dict)
+    elif record_note_if_unchanged and default_rat.get("note"):
+        raw_items = []
     else:
         raise ValueError("Provide either (before_doc and after_doc) or explicit events.")
+
+    if not raw_items and record_note_if_unchanged and default_rat.get("note"):
+        preset_guess = str((a_dict or b_dict or {}).get("preset") or "*")
+        ctx_note: Dict[str, Any] = {
+            "preset": preset_guess,
+            "target_id": str(target_hint or "canvas"),
+            "target_type": "canvas" if not target_hint else "item",
+            "semantic_role": None,
+        }
+        if bbox_bl is not None and len(bbox_bl) == 4:
+            ctx_note["bbox_bl"] = [round(float(v), 2) for v in bbox_bl]
+        raw_items = [
+            {
+                "context": ctx_note,
+                "delta": {
+                    "op": "coaching_note",
+                    "field": "instruction",
+                    "before": None,
+                    "after": default_rat["note"],
+                },
+            }
+        ]
 
     eff_doc_id = (
         doc_id
@@ -834,11 +1029,116 @@ def export_anonymized_corpus(
     }
 
 
+def summarize_diff_human(
+    events: Sequence[Dict[str, Any]],
+    *,
+    bond_length: float = 25.2,
+) -> List[Dict[str, Any]]:
+    """Convert raw `diff_docs` events into concise human-readable edit summaries (in BL)."""
+    bl = max(1.0, float(bond_length))
+    out: List[Dict[str, Any]] = []
+    for ev in events:
+        ctx = ev.get("context") or {}
+        delta = ev.get("delta") or {}
+        tid = str(ctx.get("target_id") or "canvas")
+        ttype = str(ctx.get("target_type") or "")
+        op = str(delta.get("op") or "")
+        field = str(delta.get("field") or "")
+        before = delta.get("before")
+        after = delta.get("after")
+        if op == "move":
+            dx_bl = float(delta.get("dx", 0.0)) / bl
+            dy_bl = float(delta.get("dy", 0.0)) / bl
+            desc = f"移动 {tid} ({dx_bl:+.2f}, {dy_bl:+.2f} BL)"
+        elif op == "dim":
+            desc = f"置灰 {tid} ({after})"
+        elif op == "recolor":
+            desc = f"改色 {tid}: {before} -> {after}"
+        elif op == "set_style":
+            desc = f"调整样式 {tid}.{field}: {before} -> {after}"
+        elif op == "set_text":
+            desc = f"修改文字 {tid}: {str(after or '')[:28]}"
+        elif op == "remove":
+            desc = f"删除 {tid} ({ttype})"
+        elif op == "add":
+            desc = f"新增 {tid} ({ttype})"
+        elif op == "show_terminal_me":
+            desc = f"显式端甲基 {tid}"
+        elif op == "edit_structure":
+            desc = f"修改分子结构 {tid}"
+        elif op == "coaching_note":
+            desc = f"指点 {tid}: {str(after or '')[:32]}"
+        else:
+            desc = f"{op} {tid}.{field}"
+        out.append(
+            {
+                "target": tid,
+                "target_type": ttype,
+                "op": op,
+                "field": field,
+                "summary": desc,
+            }
+        )
+    return out
+
+
+def record_coaching_note(
+    note: str,
+    *,
+    categories: Sequence[str] = ("group_house_style",),
+    scope: str = "local_lab_preference",
+    preset: str = "*",
+    target: Optional[str] = None,
+    bbox_bl: Optional[Sequence[float]] = None,
+    doc_id: Optional[str] = None,
+    actor: str = "human",
+    auto_promote: bool = True,
+    pin: bool = True,
+    journal_path: Optional[Union[str, Path]] = None,
+    home: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Record a standalone human coaching guideline into the corpus and promote it into learned guidance."""
+    txt = str(note or "").strip()
+    if not txt:
+        raise ValueError("Coaching note text cannot be empty.")
+    ctx: Dict[str, Any] = {
+        "preset": str(preset or "*"),
+        "target_id": str(target or "canvas"),
+        "target_type": "item" if target else "canvas",
+        "semantic_role": None,
+    }
+    if bbox_bl is not None and len(bbox_bl) == 4:
+        ctx["bbox_bl"] = [round(float(v), 2) for v in bbox_bl]
+    ev = {
+        "context": ctx,
+        "delta": {
+            "op": "coaching_note",
+            "field": "instruction",
+            "before": None,
+            "after": txt,
+        },
+    }
+    return record_edit_feedback(
+        events=[ev],
+        rationale={"categories": list(categories or ("group_house_style",)), "note": txt},
+        scope=scope,
+        actor=actor,
+        doc_id=doc_id or "coaching",
+        journal_path=journal_path,
+        home=home,
+        auto_promote=auto_promote,
+        promote_min_count=1 if pin else 2,
+        pin_promoted=pin,
+    )
+
+
 __all__ = [
     "RATIONALE_CATEGORIES",
     "FEEDBACK_SCOPES",
     "diff_docs",
+    "summarize_diff_human",
     "record_edit_feedback",
+    "record_coaching_note",
     "load_journal",
     "export_anonymized_corpus",
 ]

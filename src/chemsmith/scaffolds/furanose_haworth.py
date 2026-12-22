@@ -415,6 +415,7 @@ class FuranoseHaworthPlugin:
             is_oxo_ring
             and has_cis_23_acetal
             and projection != "haworth"
+            and conformer not in ("haworth", "left_anomer", "e3", "3e", "flat_pentagon")
             and view not in ("haworth", "left_anomer", "e3", "3e", "flat_pentagon")
             and oxo_conf not in ("haworth", "e3", "3e", "furanose_oxo_e3", "furanose_oxo_3e")
         ):
@@ -447,7 +448,8 @@ class FuranoseHaworthPlugin:
         oxo_conf = str(options.get("oxocarbenium_conformer", match.params.get("oxocarbenium_conformer", ""))).lower()
         oxo_norm = "e3" if oxo_conf in ("e3", "furanose_oxo_e3") else ("3e" if oxo_conf in ("3e", "furanose_oxo_3e") else "")
         fur_conf = oxo_norm or (conformer if conformer in ("e3", "3e") else (view if view in ("e3", "3e") else ""))
-        tpl = get_furanose_template(fur_conf, left_anomer=is_left, oxocarbenium=is_oxo_ring)
+        want_flat_haworth = (conformer == "haworth") or (view == "haworth") or (oxo_conf == "haworth")
+        tpl = get_furanose_template(fur_conf, left_anomer=is_left, oxocarbenium=(is_oxo_ring and not want_flat_haworth))
         is_3e_env = tpl.name in ("furanose_oxo_3E", "furanose_oxo_3E_left")
         rel_verts = tpl.coords
         coords: Dict[str, Tuple[float, float]] = {

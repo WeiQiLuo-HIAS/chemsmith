@@ -389,11 +389,26 @@ SCIENTIFIC_ICONS: Tuple[str, ...] = (
     "check",
     "cross",
     "prohibit",
+    "photo_lamp",
+    "screw_bulb",
+    "screw_bulb_only",
+    "wave_bundle",
 )
 
 _ICON_ALIASES: Dict[str, str] = {
     "blue_led": "led",
-    "lamp": "led",
+    "lamp": "photo_lamp",
+    "photocatalysis": "photo_lamp",
+    "light_bulb": "screw_bulb",
+    "blue_bulb": "screw_bulb",
+    "bulb_led": "screw_bulb",
+    "bulb_waves": "screw_bulb",
+    "bulb_only": "screw_bulb_only",
+    "bulb_halo": "screw_bulb_only",
+    "photo": "photo_lamp",
+    "light_waves": "wave_bundle",
+    "photon_waves": "wave_bundle",
+    "wavy_rays": "wave_bundle",
     "hv": "sun",
     "light": "sun",
     "echem": "electrodes",
@@ -610,6 +625,239 @@ def build_icon_spec(
         ovals.append({"cx": cx, "cy": cy, "rx": 0.78 * r, "ry": 0.78 * r, "fill": "#FFFFFF", "stroke": c_main, "line_width": 2.0, "layer": "mid"})
         lines.append({"x0": cx - 0.54 * r, "y0": cy - 0.54 * r, "x1": cx + 0.54 * r, "y1": cy + 0.54 * r, "color": c_main, "line_width": 2.0, "layer": "foreground"})
 
+    elif k == "photo_lamp":
+        # Modern top-journal photocatalysis bulb: luminous frosted glass sphere + petite horizontal base +
+        # fine sweeping orbital arc arrow + 5 delicate sinusoidal photon waves on the right.
+        c_main = normalize_hex_color(color or "#4A6D91")
+        c_bulb = normalize_hex_color(accent or "#AECAE2")
+        bx_c = cx - 0.62 * r
+        by_c = cy
+        bulb_r = 0.54 * r
+        arc_r = 0.88 * r
+        # Soft luminous frosted glass globe
+        ovals.append({
+            "cx": bx_c,
+            "cy": by_c,
+            "rx": bulb_r,
+            "ry": bulb_r,
+            "fill": c_bulb,
+            "gradient_sphere": True,
+            "stroke": None,
+            "line_width": 0.0,
+            "layer": "mid",
+        })
+        # Petite horizontal socket cap tucked cleanly into left side of globe
+        rects.append({
+            "x0": bx_c - 0.58 * r,
+            "y0": by_c - 0.11 * r,
+            "x1": bx_c - 0.33 * r,
+            "y1": by_c + 0.11 * r,
+            "fill": c_main,
+            "rounded": True,
+            "corner_radius": 180,
+            "layer": "foreground",
+        })
+        # Delicate circular sweeping halo arc (opening cleanly at upper-left 9:30-11:00) with sleek arrowhead at lower-left
+        arc_pts: List[Tuple[float, float]] = []
+        a_start_deg = -108.0
+        a_end_deg = 152.0
+        n_arc = 64
+        for ai in range(n_arc + 1):
+            ang = math.radians(a_start_deg + (a_end_deg - a_start_deg) * (ai / float(n_arc)))
+            arc_pts.append((bx_c + arc_r * math.cos(ang), by_c + arc_r * math.sin(ang)))
+        polygons.append({
+            "points": arc_pts,
+            "fill": None,
+            "stroke": c_main,
+            "line_width": max(0.95, 0.044 * r),
+            "closed": False,
+            "layer": "foreground",
+        })
+        end_rad = math.radians(a_end_deg)
+        tip_x = bx_c + arc_r * math.cos(end_rad)
+        tip_y = by_c + arc_r * math.sin(end_rad)
+        tx, ty = -math.sin(end_rad), math.cos(end_rad)
+        nx_a, ny_a = -ty, tx
+        hl = max(3.4, 0.22 * r)
+        hw = max(1.5, 0.095 * r)
+        polygons.append({
+            "points": [
+                (tip_x + tx * 0.25 * hl, tip_y + ty * 0.25 * hl),
+                (tip_x - tx * hl + nx_a * hw, tip_y - ty * hl + ny_a * hw),
+                (tip_x - tx * 0.72 * hl, tip_y - ty * 0.72 * hl),
+                (tip_x - tx * hl - nx_a * hw, tip_y - ty * hl - ny_a * hw),
+            ],
+            "fill": c_main,
+            "stroke": None,
+            "line_width": 0.0,
+            "closed": True,
+            "layer": "foreground",
+        })
+        # 5 delicate, smooth sinusoidal photon waves radiating to the right
+        wx0 = bx_c + arc_r + 0.14 * r
+        wx1 = wx0 + 1.66 * r
+        n_wpts = 64
+        w_amp = 0.058 * r
+        w_cycles = 3.25
+        for wy_frac in (-0.72, -0.36, 0.0, 0.36, 0.72):
+            wy0 = by_c + wy_frac * r
+            wpts: List[Tuple[float, float]] = []
+            for wi in range(n_wpts + 1):
+                t_w = wi / float(n_wpts)
+                px_w = wx0 + (wx1 - wx0) * t_w
+                py_w = wy0 + w_amp * math.sin(2.0 * math.pi * w_cycles * t_w)
+                wpts.append((px_w, py_w))
+            polygons.append({
+                "points": wpts,
+                "fill": None,
+                "stroke": c_main,
+                "line_width": max(0.75, 0.036 * r),
+                "closed": False,
+                "layer": "foreground",
+            })
+
+    elif k in ("screw_bulb", "screw_bulb_only"):
+        # Classic journal horizontal blue screw-base lightbulb + thick 275 deg glowing halo ring
+        # (+ optional compact 6 crisp blue waves when k == 'screw_bulb'; use 'screw_bulb_only' + add_wave_bundle for full wave freedom)
+        c_main = normalize_hex_color(color or "#0281FF")
+        c_body = normalize_hex_color(accent or "#58ADFF")
+        c_base = "#0F4D8A"
+        with_waves = (k == "screw_bulb")
+        bx_c = (cx - 0.56 * r) if with_waves else (cx + 0.08 * r)
+        by_c = cy
+        # Screw-thread metallic socket on left (tapered contact tip + fine metallic ribs)
+        polygons.append({
+            "points": [
+                (bx_c - 0.90 * r, by_c),
+                (bx_c - 0.77 * r, by_c - 0.13 * r),
+                (bx_c - 0.77 * r, by_c + 0.13 * r),
+            ],
+            "fill": c_main,
+            "stroke": None,
+            "line_width": 0.0,
+            "closed": True,
+            "layer": "foreground",
+        })
+        rects.append({
+            "x0": bx_c - 0.78 * r,
+            "y0": by_c - 0.21 * r,
+            "x1": bx_c - 0.45 * r,
+            "y1": by_c + 0.21 * r,
+            "fill": c_base,
+            "stroke": "#0A335C",
+            "line_width": max(0.55, 0.024 * r),
+            "rounded": True,
+            "corner_radius": 110,
+            "layer": "foreground",
+        })
+        for ti in range(4):
+            tx_t = bx_c - (0.72 - ti * 0.075) * r
+            lines.append({
+                "x0": tx_t,
+                "y0": by_c - 0.19 * r,
+                "x1": tx_t + 0.025 * r,
+                "y1": by_c + 0.19 * r,
+                "color": "#7CC0FF",
+                "line_width": max(0.65, 0.030 * r),
+                "layer": "foreground",
+            })
+        # Seamless soft-filled blue glass neck + dome (no harsh dark border cutting across neck/dome join)
+        polygons.append({
+            "points": [
+                (bx_c - 0.46 * r, by_c - 0.19 * r),
+                (bx_c - 0.14 * r, by_c - 0.36 * r),
+                (bx_c - 0.14 * r, by_c + 0.36 * r),
+                (bx_c - 0.46 * r, by_c + 0.19 * r),
+            ],
+            "fill": c_body,
+            "stroke": None,
+            "line_width": 0.0,
+            "closed": True,
+            "layer": "mid",
+        })
+        ovals.append({
+            "cx": bx_c + 0.04 * r,
+            "cy": by_c,
+            "rx": 0.43 * r,
+            "ry": 0.43 * r,
+            "fill": c_body,
+            "stroke": "#7EC1FF",
+            "line_width": max(0.6, 0.028 * r),
+            "layer": "mid",
+        })
+        # Inner bold blue filament/refraction arc inside glass dome (classic journal icon look)
+        hi_pts: List[Tuple[float, float]] = []
+        for hi in range(22):
+            ah = math.radians(-105.0 + 170.0 * (hi / 21.0))
+            hi_pts.append((bx_c + 0.04 * r + 0.30 * r * math.cos(ah), by_c + 0.30 * r * math.sin(ah)))
+        polygons.append({
+            "points": hi_pts,
+            "fill": None,
+            "stroke": "#2992FF",
+            "line_width": max(1.1, 0.068 * r),
+            "closed": False,
+            "layer": "foreground",
+        })
+        # Thick clean circular glowing halo arc around bulb (opening on left, hugging dome cleanly)
+        arc_r = 0.68 * r
+        arc_pts = [
+            (bx_c + 0.02 * r + arc_r * math.cos(math.radians(-136.0 + 272.0 * (ai / 56.0))),
+             by_c + arc_r * math.sin(math.radians(-136.0 + 272.0 * (ai / 56.0))))
+            for ai in range(57)
+        ]
+        polygons.append({
+            "points": arc_pts,
+            "fill": None,
+            "stroke": c_main,
+            "line_width": max(1.8, 0.120 * r),
+            "closed": False,
+            "layer": "foreground",
+        })
+        if with_waves:
+            # 6 compact crisp sinusoidal blue photon waves on the right (aspect w/h ~ 0.72)
+            wx0 = bx_c + 0.02 * r + arc_r + 0.18 * r
+            wx1 = wx0 + 0.96 * r
+            n_wpts = 64
+            w_amp = 0.044 * r
+            w_cycles = 5.0
+            for wy_frac in (-0.68, -0.408, -0.136, 0.136, 0.408, 0.68):
+                wy0 = by_c + wy_frac * r
+                wpts = [
+                    (wx0 + (wx1 - wx0) * (wi / float(n_wpts)), wy0 + w_amp * math.sin(2.0 * math.pi * w_cycles * (wi / float(n_wpts))))
+                    for wi in range(n_wpts + 1)
+                ]
+                polygons.append({
+                    "points": wpts,
+                    "fill": None,
+                    "stroke": c_main,
+                    "line_width": max(1.2, 0.070 * r),
+                    "closed": False,
+                    "layer": "foreground",
+                })
+
+    elif k == "wave_bundle":
+        # Standalone bundle of 5 delicate sinusoidal photon / irradiation waves
+        c_main = normalize_hex_color(color or "#4A6D91")
+        wx0 = cx - 0.90 * r
+        wx1 = cx + 0.90 * r
+        n_wpts = 56
+        w_amp = 0.056 * r
+        w_cycles = 3.5
+        for wy_frac in (-0.64, -0.32, 0.0, 0.32, 0.64):
+            wy0 = cy + wy_frac * r
+            wpts = [
+                (wx0 + (wx1 - wx0) * (wi / float(n_wpts)), wy0 + w_amp * math.sin(2.0 * math.pi * w_cycles * (wi / float(n_wpts))))
+                for wi in range(n_wpts + 1)
+            ]
+            polygons.append({
+                "points": wpts,
+                "fill": None,
+                "stroke": c_main,
+                "line_width": max(0.75, 0.036 * r),
+                "closed": False,
+                "layer": "foreground",
+            })
+
     if label and str(label).strip():
         lcol = normalize_hex_color(label_color or color or "#0F172A")
         texts.append(
@@ -647,7 +895,7 @@ def build_energy_profile_spec(
     *,
     width: float = 420.0,
     height: float = 210.0,
-    y_label: str = "ΔG (kcal/mol)",
+    y_label: str = "Δ*G* (kcal/mol)",
     x_label: str = "Reaction Coordinate",
     title: Optional[str] = None,
     y_min: Optional[float] = None,
@@ -656,6 +904,7 @@ def build_energy_profile_spec(
     value_fmt: str = "{:.1f}",
     show_zero_line: bool = True,
     step_width: Optional[float] = None,
+    style: str = "step",
     callouts: Optional[Sequence[Dict[str, Any]]] = None,
     font_size: float = 9.5,
     font_family: Optional[str] = None,
@@ -664,7 +913,7 @@ def build_energy_profile_spec(
     # Normalize paths: allow passing either a single list of state dicts OR a list of path dicts
     norm_paths: List[Dict[str, Any]] = []
     default_palette = ["#1D4ED8", "#DC2626", "#0F766E", "#7C3AED", "#D97706"]
-    if paths and isinstance(paths[0], dict) and ("energy" in paths[0] or "E" in paths[0]):
+    if paths and isinstance(paths[0], dict) and ("energy" in paths[0] or "E" in paths[0] or "y" in paths[0]):
         norm_paths.append({"name": "", "color": default_palette[0], "dashed": False, "states": list(paths)})
     else:
         for pi, p in enumerate(paths):
@@ -691,7 +940,7 @@ def build_energy_profile_spec(
     all_xs: List[float] = []
     for p in norm_paths:
         for si, st in enumerate(p["states"]):
-            e_val = float(st.get("energy", st.get("E", 0.0)))
+            e_val = float(st.get("energy", st.get("E", st.get("y", 0.0))))
             x_val = float(st.get("x", si))
             all_energies.append(e_val)
             all_xs.append(x_val)
@@ -755,64 +1004,84 @@ def build_energy_profile_spec(
             )
         )
 
-    # Axes (L-frame with clean arrowheads)
-    arrows.append({"tail": (plot_x0, plot_y1), "head": (plot_x0, plot_y0 - 6.0), "color": "#0F172A", "line_width": 1.35, "head_size": 650, "head_type": "Full"})
-    arrows.append({"tail": (plot_x0, plot_y1), "head": (plot_x1 + 8.0, plot_y1), "color": "#0F172A", "line_width": 1.35, "head_size": 650, "head_type": "Full"})
-
-    # Y ticks (4-5 clean ticks)
-    tick_step = max(5.0, round(erange / 4.0 / 5.0) * 5.0) if erange >= 12.0 else max(1.0, round(erange / 4.0))
-    t_start = math.ceil(e_lo / tick_step) * tick_step
-    t_cur = t_start
-    while t_cur <= e_hi + 1e-6:
-        ty = map_y(t_cur)
-        if plot_y0 + 4.0 <= ty <= plot_y1 - 2.0:
-            lines.append({"x0": plot_x0 - 4.0, "y0": ty, "x1": plot_x0, "y1": ty, "color": "#0F172A", "line_width": 1.0})
+    is_smooth = str(style or "step").strip().lower() in ("smooth", "curve", "parabola", "bell")
+    if is_smooth:
+        # Clean minimalist journal energy arrow on upper-left (like Adv. Sci. / JACS smooth PES)
+        ay_bot = plot_y0 + 0.45 * (plot_y1 - plot_y0)
+        arrows.append({"tail": (plot_x0, ay_bot), "head": (plot_x0, plot_y0), "color": "#475569", "line_width": 0.95, "head_size": 520, "head_type": "Full"})
+        if y_label:
             texts.append(
                 _make_text_spec(
-                    f"{t_cur:g}",
-                    plot_x0 - 7.0,
-                    ty + 0.34 * (float(font_size) - 0.5),
-                    just="Right",
-                    size=float(font_size) - 0.5,
+                    str(y_label),
+                    plot_x0 + 8.0,
+                    plot_y0 + 12.0,
+                    just="Left",
+                    size=float(font_size) - 0.8,
                     color="#334155",
+                    bold=False,
+                    font_family=font_family,
+                    auto_chem=True,
+                )
+            )
+    else:
+        # Axes (L-frame with clean arrowheads)
+        arrows.append({"tail": (plot_x0, plot_y1), "head": (plot_x0, plot_y0 - 6.0), "color": "#0F172A", "line_width": 1.35, "head_size": 650, "head_type": "Full"})
+        arrows.append({"tail": (plot_x0, plot_y1), "head": (plot_x1 + 8.0, plot_y1), "color": "#0F172A", "line_width": 1.35, "head_size": 650, "head_type": "Full"})
+
+        # Y ticks (4-5 clean ticks)
+        tick_step = max(5.0, round(erange / 4.0 / 5.0) * 5.0) if erange >= 12.0 else max(1.0, round(erange / 4.0))
+        t_start = math.ceil(e_lo / tick_step) * tick_step
+        t_cur = t_start
+        while t_cur <= e_hi + 1e-6:
+            ty = map_y(t_cur)
+            if plot_y0 + 4.0 <= ty <= plot_y1 - 2.0:
+                lines.append({"x0": plot_x0 - 4.0, "y0": ty, "x1": plot_x0, "y1": ty, "color": "#0F172A", "line_width": 1.0})
+                texts.append(
+                    _make_text_spec(
+                        f"{t_cur:g}",
+                        plot_x0 - 7.0,
+                        ty + 0.34 * (float(font_size) - 0.5),
+                        just="Right",
+                        size=float(font_size) - 0.5,
+                        color="#334155",
+                        font_family=font_family,
+                        auto_chem=False,
+                    )
+                )
+            t_cur += tick_step
+
+        if show_zero_line and e_lo < 0.0 < e_hi:
+            zy = map_y(0.0)
+            lines.append({"x0": plot_x0 + 2.0, "y0": zy, "x1": plot_x1, "y1": zy, "color": "#CBD5E1", "line_width": 0.85, "dashed": True})
+
+        if y_label:
+            texts.append(
+                _make_text_spec(
+                    str(y_label),
+                    plot_x0 + 6.0,
+                    plot_y0 - 4.0,
+                    just="Left",
+                    size=float(font_size) - 0.5,
+                    color="#0F172A",
+                    bold=True,
+                    font_family=font_family,
+                    auto_chem=True,
+                )
+            )
+        if x_label:
+            texts.append(
+                _make_text_spec(
+                    str(x_label),
+                    0.5 * (plot_x0 + plot_x1),
+                    plot_y1 + 16.0,
+                    just="Center",
+                    size=float(font_size),
+                    color="#0F172A",
+                    bold=True,
                     font_family=font_family,
                     auto_chem=False,
                 )
             )
-        t_cur += tick_step
-
-    if show_zero_line and e_lo < 0.0 < e_hi:
-        zy = map_y(0.0)
-        lines.append({"x0": plot_x0 + 2.0, "y0": zy, "x1": plot_x1, "y1": zy, "color": "#CBD5E1", "line_width": 0.85, "dashed": True})
-
-    if y_label:
-        texts.append(
-            _make_text_spec(
-                str(y_label),
-                plot_x0 + 6.0,
-                plot_y0 - 4.0,
-                just="Left",
-                size=float(font_size) - 0.5,
-                color="#0F172A",
-                bold=True,
-                font_family=font_family,
-                auto_chem=False,
-            )
-        )
-    if x_label:
-        texts.append(
-            _make_text_spec(
-                str(x_label),
-                0.5 * (plot_x0 + plot_x1),
-                plot_y1 + 16.0,
-                just="Center",
-                size=float(font_size),
-                color="#0F172A",
-                bold=True,
-                font_family=font_family,
-                auto_chem=False,
-            )
-        )
 
     # Pre-group all states by x coordinate so competing paths auto-separate labels (higher above, lower below)
     x_buckets: Dict[float, List[Tuple[int, float]]] = {}
@@ -829,27 +1098,47 @@ def build_energy_profile_spec(
         pcol = p["color"]
         pdash = p["dashed"]
         prev_right: Optional[Tuple[float, float]] = None
+        prev_pt: Optional[Tuple[float, float]] = None
         for si, st in enumerate(p["states"]):
-            e_val = float(st.get("energy", st.get("E", 0.0)))
+            e_val = float(st.get("energy", st.get("E", st.get("y", 0.0))))
             x_val = float(st.get("x", si))
             sx = map_x(x_val)
             sy = map_y(e_val)
             scol = normalize_hex_color(str(st["color"])) if st.get("color") else pcol
-            lx0, lx1 = sx - 0.5 * bar_w, sx + 0.5 * bar_w
-            lines.append({"x0": lx0, "y0": sy, "x1": lx1, "y1": sy, "color": scol, "line_width": 3.0})
-            if prev_right is not None:
-                lines.append(
-                    {
-                        "x0": prev_right[0],
-                        "y0": prev_right[1],
-                        "x1": lx0,
-                        "y1": sy,
-                        "color": scol,
-                        "line_width": 1.15,
-                        "dashed": True if (pdash or st.get("dashed", True)) else False,
-                    }
-                )
-            prev_right = (lx1, sy)
+            if is_smooth:
+                if prev_pt is not None:
+                    # Smooth horizontal-tangent cubic Bezier bell/sigmoid connecting minima & transition states!
+                    px0, py0 = prev_pt
+                    dx_s = sx - px0
+                    c1 = (px0 + 0.48 * dx_s, py0)
+                    c2 = (sx - 0.48 * dx_s, sy)
+                    curves.append(
+                        {
+                            "points": [(px0, py0), c1, c2, (sx, sy)],
+                            "color": scol,
+                            "line_width": 1.35,
+                            "dashed": bool(pdash),
+                        }
+                    )
+                ovals.append({"cx": sx, "cy": sy, "rx": 3.2, "ry": 3.2, "fill": scol, "stroke": "#FFFFFF", "line_width": 0.7, "layer": "foreground"})
+                prev_pt = (sx, sy)
+            else:
+                lx0, lx1 = sx - 0.5 * bar_w, sx + 0.5 * bar_w
+                lines.append({"x0": lx0, "y0": sy, "x1": lx1, "y1": sy, "color": scol, "line_width": 3.0})
+                if prev_right is not None:
+                    lines.append(
+                        {
+                            "x0": prev_right[0],
+                            "y0": prev_right[1],
+                            "x1": lx0,
+                            "y1": sy,
+                            "color": scol,
+                            "line_width": 1.15,
+                            "dashed": True if (pdash or st.get("dashed", True)) else False,
+                            "layer": "mid",
+                        }
+                    )
+                prev_right = (lx1, sy)
 
             st_lbl = str(st.get("label") or "").strip()
             if st_lbl:
@@ -876,16 +1165,36 @@ def build_energy_profile_spec(
             v_txt = str(st.get("energy_text") or value_fmt.format(e_val)) if show_values else ""
             compact_both = len(distinct_es) >= 2 and (has_higher_peer or has_lower_peer)
             if compact_both and st_lbl and v_txt:
-                # Single crisp line on the open side (zero collision between stacked paths!)
+                # Single crisp line on the open side with subtle white knockout so sloped dashed ties never strike text
                 comb = f"{st_lbl} ({v_txt})"
-                ty_c = (sy - 7.5) if val_side == "above" else (sy + 12.5)
+                lbl_sz = float(font_size) - 0.8
+                ty_c = (sy - 8.5) if val_side == "above" else (sy + 13.5)
+                tw_c, th_c = measure_rich_spans(
+                    parse_workbench_text(comb, default_bold=True, default_size=lbl_sz),
+                    default_size=lbl_sz,
+                )
+                rects.append(
+                    {
+                        "x0": sx - 0.5 * tw_c - 2.5,
+                        "y0": ty_c - 0.85 * th_c - 1.0,
+                        "x1": sx + 0.5 * tw_c + 2.5,
+                        "y1": ty_c + 0.25 * th_c + 1.0,
+                        "fill": "#FFFFFF",
+                        "fill_opacity": 0.92,
+                        "stroke": None,
+                        "line_width": 0.0,
+                        "rounded": True,
+                        "corner_radius": 180,
+                        "layer": "foreground",
+                    }
+                )
                 texts.append(
                     _make_text_spec(
                         comb,
                         sx,
                         ty_c,
                         just="Center",
-                        size=float(font_size) - 0.8,
+                        size=lbl_sz,
                         color=scol,
                         bold=True,
                         font_family=font_family,
@@ -1028,6 +1337,13 @@ def build_scale_axis_spec(
     if not entries:
         raise ValueError("Canvas.scale_axis requires at least one entry dict with 'value'.")
 
+    norm_entries: List[Dict[str, Any]] = []
+    for ent_raw in entries:
+        e_c = dict(ent_raw)
+        if "value" not in e_c:
+            e_c["value"] = e_c.get("pos", e_c.get("x", 0.0))
+        norm_entries.append(e_c)
+    entries = norm_entries
     vals = [float(e["value"]) for e in entries]
     lo = float(vmin) if vmin is not None else min(vals)
     hi = float(vmax) if vmax is not None else max(vals)
@@ -1093,8 +1409,32 @@ def build_scale_axis_spec(
                     }
                 )
 
-        # Ticks
-        tick_vals = list(ticks) if ticks is not None else [lo + k * (hi - lo) / 4.0 for k in range(5)]
+        # Clean Heckbert 1-2-5 nice ticks (never ugly decimals like 9.84 / 45.65)
+        if ticks is not None:
+            tick_vals = [float(t) for t in ticks]
+        else:
+            raw_span = max(1e-6, hi - lo)
+            raw_step = raw_span / 4.0
+            mag = 10.0 ** math.floor(math.log10(raw_step))
+            norm_s = raw_step / mag
+            if norm_s <= 1.25:
+                nice_step = 1.0 * mag
+            elif norm_s <= 2.25:
+                nice_step = 2.0 * mag
+            elif norm_s <= 3.5:
+                nice_step = 2.5 * mag
+            elif norm_s <= 7.0:
+                nice_step = 5.0 * mag
+            else:
+                nice_step = 10.0 * mag
+            t0 = math.ceil((lo - 1e-9) / nice_step) * nice_step
+            tick_vals = []
+            tv_cur = t0
+            while tv_cur <= hi + 1e-9 and len(tick_vals) < 12:
+                tick_vals.append(round(tv_cur, 8))
+                tv_cur += nice_step
+            if len(tick_vals) < 2:
+                tick_vals = [lo + k * (hi - lo) / 4.0 for k in range(5)]
         for tv in tick_vals:
             tx = map_pos(float(tv))
             if -1.0 <= tx <= L + 1.0:
@@ -1137,7 +1477,7 @@ def build_scale_axis_spec(
             is_above = (ei % 2 == 0) if side_raw == "auto" else (side_raw in ("above", "top", "up"))
             sgn = -1.0 if is_above else 1.0
             y_bar_edge = sgn * (0.5 * bt)
-            eff_stem = float(ent.get("stem", stem_len)) + (10.0 if not is_above else 0.0)
+            eff_stem = float(ent.get("stem", stem_len)) + (20.0 if not is_above else 0.0)
             y_tip = y_bar_edge + sgn * eff_stem
 
             ovals.append({"cx": px, "cy": 0.0, "rx": 3.4, "ry": 3.4, "fill": ecol, "stroke": "#FFFFFF", "line_width": 0.9, "layer": "foreground"})

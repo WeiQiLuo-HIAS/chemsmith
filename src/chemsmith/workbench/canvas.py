@@ -17,6 +17,13 @@ from ..io.normalizer import cdxml_to_cdx
 from ..render.png_renderer import render_png
 from ..render.preview import render_preview
 from ..render.svg_renderer import render_svg
+from .kernel import (
+    MetricContext,
+    SemanticZStack,
+    catmull_rom_to_cdx_triplets,
+    choose_obstacle_free_bend,
+    detect_canvas_conflicts,
+)
 from .mol import Mol
 from .rich import (
     PALETTE,
@@ -45,6 +52,129 @@ def _is_handle(obj: Any) -> bool:
     return isinstance(obj, (ItemHandle, GroupHandle))
 
 
+def _point_to_box_dist(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+    dx = max(x0 - px, 0.0, px - x1)
+    dy = max(y0 - py, 0.0, py - y1)
+    return math.hypot(dx, dy)
+
+
+def _box_to_box_dist(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> float:
+    dx = max(b[0] - a[2], a[0] - b[2], 0.0)
+    dy = max(b[1] - a[3], a[1] - b[3], 0.0)
+    return math.hypot(dx, dy)
+
+
+def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    vx, vy = x2 - x1, y2 - y1
+    l2 = vx * vx + vy * vy
+    if l2 < 1e-8:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / l2))
+    return math.hypot(px - (x1 + t * vx), py - (y1 + t * vy))
+
+
+def _segment_intersects_box(x1: float, y1: float, x2: float, y2: float, bx0: float, by0: float, bx1: float, by1: float) -> bool:
+    """Liang-Barsky exact segment-AABB intersection test."""
+    dx, dy = x2 - x1, y2 - y1
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x1 - bx0), (dx, bx1 - x1), (-dy, y1 - by0), (dy, by1 - y1)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _segment_to_box_dist(x1: float, y1: float, x2: float, y2: float, bx0: float, by0: float, bx1: float, by1: float) -> float:
+    if _segment_intersects_box(x1, y1, x2, y2, bx0, by0, bx1, by1):
+        return 0.0
+    return min(
+        _point_to_box_dist(x1, y1, bx0, by0, bx1, by1),
+        _point_to_box_dist(x2, y2, bx0, by0, bx1, by1),
+        _point_to_segment_dist(bx0, by0, x1, y1, x2, y2),
+        _point_to_segment_dist(bx1, by0, x1, y1, x2, y2),
+        _point_to_segment_dist(bx0, by1, x1, y1, x2, y2),
+        _point_to_segment_dist(bx1, by1, x1, y1, x2, y2),
+    )
+
+
+def _segment_to_segment_dist(
+    a1x: float, a1y: float, a2x: float, a2y: float,
+    b1x: float, b1y: float, b2x: float, b2y: float,
+) -> float:
+    # Fast orientation check for proper segment intersection
+    def _ccw(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qy - py) * (rx - qx) - (qx - px) * (ry - qy)
+    d1 = _ccw(a1x, a1y, a2x, a2y, b1x, b1y)
+    d2 = _ccw(a1x, a1y, a2x, a2y, b2x, b2y)
+    d3 = _ccw(b1x, b1y, b2x, b2y, a1x, a1y)
+    d4 = _ccw(b1x, b1y, b2x, b2y, a2x, a2y)
+    if ((d1 > 0.0 and d2 < 0.0) or (d1 < 0.0 and d2 > 0.0)) and ((d3 > 0.0 and d4 < 0.0) or (d3 < 0.0 and d4 > 0.0)):
+        return 0.0
+    return min(
+        _point_to_segment_dist(a1x, a1y, b1x, b1y, b2x, b2y),
+        _point_to_segment_dist(a2x, a2y, b1x, b1y, b2x, b2y),
+        _point_to_segment_dist(b1x, b1y, a1x, a1y, a2x, a2y),
+        _point_to_segment_dist(b2x, b2y, a1x, a1y, a2x, a2y),
+    )
+
+
+def _convex_hull_2d(points: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Andrew's monotone chain 2D convex hull (CCW order, zero external deps)."""
+    pts = sorted(set((round(float(x), 4), round(float(y), 4)) for x, y in points))
+    if len(pts) <= 2:
+        return list(pts)
+
+    def _cross(o: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: List[Tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: List[Tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _point_to_convex_polygon_dist(px: float, py: float, hull: Sequence[Tuple[float, float]]) -> float:
+    """0.0 if (px, py) lies inside or on the convex polygon `hull`, else exact Euclidean distance to boundary."""
+    n = len(hull)
+    if n == 0:
+        return 1e9
+    if n == 1:
+        return math.hypot(px - hull[0][0], py - hull[0][1])
+    if n == 2:
+        return _point_to_segment_dist(px, py, hull[0][0], hull[0][1], hull[1][0], hull[1][1])
+    inside = True
+    best = 1e9
+    for i in range(n):
+        ax, ay = hull[i]
+        bx, by = hull[(i + 1) % n]
+        # Hull is CCW in standard Cartesian coords -> cross >= 0 means left/inside
+        if (bx - ax) * (py - ay) - (by - ay) * (px - ax) < -1e-6:
+            inside = False
+        d = _point_to_segment_dist(px, py, ax, ay, bx, by)
+        if d < best:
+            best = d
+    return 0.0 if inside else best
+
+
 class _CanvasItem:
     """Base internal drawable item hosted on a Canvas."""
 
@@ -62,9 +192,21 @@ class _CanvasItem:
         self.item_id: str = str(item_id or name or "")
         self.semantic_role: Optional[str] = str(semantic_role).strip() if semantic_role else None
         self.tags: List[str] = [str(t).strip() for t in (tags or ()) if str(t).strip()]
+        self.locked: bool = False
+        self.frame_step: Optional[int] = None
+        self.style_override: Dict[str, Any] = {}
 
     def bbox(self) -> Tuple[float, float, float, float]:
         raise NotImplementedError
+
+    def distance_to_point(self, px: float, py: float) -> float:
+        """Signed/unsigned Euclidean clearance from (px, py) to this item's true visual silhouette."""
+        x0, y0, x1, y1 = self.bbox()
+        return _point_to_box_dist(px, py, x0, y0, x1, y1)
+
+    def distance_to_box(self, bx0: float, by0: float, bx1: float, by1: float) -> float:
+        """True Euclidean clearance from an axis-aligned rectangle to this item's visual silhouette."""
+        return _box_to_box_dist(self.bbox(), (bx0, by0, bx1, by1))
 
     def ring_cy(self) -> float:
         _, y0, _, y1 = self.bbox()
@@ -83,12 +225,199 @@ class _MolItem(_CanvasItem):
         item_id: Optional[str] = None,
         semantic_role: Optional[str] = None,
         tags: Optional[Sequence[str]] = None,
+        stoich: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__("mol", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.mol = mol
+        self.stoich: Dict[str, Any] = dict(stoich) if isinstance(stoich, dict) else {}
 
     def bbox(self) -> Tuple[float, float, float, float]:
         return self.mol.visual_bbox()
+
+    def _geom_primitives(
+        self,
+    ) -> Tuple[
+        List[Tuple[float, float, float, float]],
+        List[Tuple[float, float, float]],
+        List[Tuple[float, float, float, float]],
+    ]:
+        """Extract exact (label_boxes, atom_and_cap_circles, bond_segments) for real geometry queries."""
+        nodes = getattr(self.mol, "_nodes", None) or {}
+        bonds = getattr(self.mol, "_bonds", None) or ()
+        decs = getattr(self.mol, "_decorations", None) or ()
+        lsz_def = max(6.0, float(getattr(self.mol, "label_size", 11.0) or 11.0))
+        boxes: List[Tuple[float, float, float, float]] = []
+        circles: List[Tuple[float, float, float]] = []
+        segments: List[Tuple[float, float, float, float]] = []
+        for nd in nodes.values():
+            ax, ay = float(nd.get("x", 0.0)), float(nd.get("y", 0.0))
+            spans = nd.get("label_spans")
+            el = int(nd.get("element", 6) or 6)
+            if spans:
+                nsz = max(6.0, float(nd.get("label_size", lsz_def) or lsz_def))
+                just = str(nd.get("label_just") or "Center")
+                off = nd.get("label_offset")
+                ox_l = float(off[0]) if isinstance(off, (list, tuple)) and len(off) >= 2 else 0.0
+                oy_l = float(off[1]) if isinstance(off, (list, tuple)) and len(off) >= 2 else 0.0
+                lx0, ly0, lx1, ly1 = measure_rich_bbox(spans, ax + ox_l, ay + oy_l, just=just, default_size=nsz)
+                boxes.append((lx0, ly0, lx1, ly1))
+            elif el != 6:
+                nh = int(nd.get("num_h") or 0)
+                if nh <= 0 and nd.get("num_h") is None:
+                    # Estimate implicit hydrogens for standard organic heteroatoms (O->OH, N->NH2, S->SH, B->BH2)
+                    deg = sum(1 for bd in bonds if str(bd.get("b") or bd.get("begin") or "") == str(nd.get("id", "")) or str(bd.get("e") or bd.get("end") or "") == str(nd.get("id", "")))
+                    val_map = {7: 3, 8: 2, 16: 2, 5: 3, 15: 3}
+                    nh = max(0, val_map.get(el, 0) - deg)
+                # Determine which side the hydrogen label extends (away from attached neighbor bond)
+                nbr_dx = 0.0
+                for bd in bonds:
+                    bu, bv = str(bd.get("b") or bd.get("begin") or ""), str(bd.get("e") or bd.get("end") or "")
+                    oid = bv if bu == str(nd.get("id", "")) else (bu if bv == str(nd.get("id", "")) else "")
+                    if oid and oid in nodes:
+                        nbr_dx += float(nodes[oid]["x"]) - ax
+                half_y = 0.50 * lsz_def
+                base_w = 0.48 * lsz_def
+                extra_w = (0.62 * lsz_def if nh == 1 else (0.95 * lsz_def if nh >= 2 else 0.0))
+                if extra_w > 0.0 and nbr_dx > 1.0:
+                    # Neighbor is to the right -> H extends left (HO-)
+                    boxes.append((ax - base_w - extra_w, ay - half_y, ax + base_w, ay + half_y))
+                elif extra_w > 0.0:
+                    # Neighbor is to the left/vertical -> H extends right (-OH)
+                    boxes.append((ax - base_w, ay - half_y, ax + base_w + extra_w, ay + half_y))
+                else:
+                    boxes.append((ax - base_w, ay - half_y, ax + base_w, ay + half_y))
+            else:
+                circles.append((ax, ay, 2.2))
+        for dec in decs:
+            if not isinstance(dec, dict):
+                continue
+            dk = str(dec.get("kind") or "").lower()
+            if dk in ("cap_shape", "atom_dot", "sphere"):
+                cx_d = float(dec.get("cx", dec.get("x", 0.0)))
+                cy_d = float(dec.get("cy", dec.get("y", 0.0)))
+                r_d = float(dec.get("radius", dec.get("r", 5.5)))
+                circles.append((cx_d, cy_d, max(2.0, r_d)))
+        for bd in bonds:
+            u = nodes.get(str(bd.get("b") or bd.get("begin") or ""))
+            v = nodes.get(str(bd.get("e") or bd.get("end") or ""))
+            if u is not None and v is not None:
+                segments.append((float(u["x"]), float(u["y"]), float(v["x"]), float(v["y"])))
+        return boxes, circles, segments
+
+    def distance_to_point(self, px: float, py: float) -> float:
+        boxes, circles, segments = self._geom_primitives()
+        if not (boxes or circles or segments):
+            return super().distance_to_point(px, py)
+        best = 1e9
+        for bx0, by0, bx1, by1 in boxes:
+            d = _point_to_box_dist(px, py, bx0, by0, bx1, by1)
+            if d < best:
+                best = d
+        for cx, cy, r in circles:
+            d = math.hypot(px - cx, py - cy) - r
+            if d < best:
+                best = d
+        for x1, y1, x2, y2 in segments:
+            d = _point_to_segment_dist(px, py, x1, y1, x2, y2) - 2.0
+            if d < best:
+                best = d
+        return best
+
+    def convex_hull(self) -> List[Tuple[float, float]]:
+        """Whole-compound outer convex hull enclosing all atoms, labels, bonds, and cap spheres."""
+        boxes, circles, segments = self._geom_primitives()
+        pts: List[Tuple[float, float]] = []
+        for x0, y0, x1, y1 in boxes:
+            pts.extend(((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
+        for cx, cy, r in circles:
+            rr = max(2.0, r)
+            for k in range(8):
+                ang = k * (math.pi / 4.0)
+                pts.append((cx + rr * math.cos(ang), cy + rr * math.sin(ang)))
+        for x1, y1, x2, y2 in segments:
+            pts.append((x1, y1))
+            pts.append((x2, y2))
+        return _convex_hull_2d(pts)
+
+    def hull_distance_to_point(self, px: float, py: float) -> float:
+        """Distance from (px, py) to the whole-compound outer convex hull (0.0 inside)."""
+        hull = self.convex_hull()
+        if not hull:
+            return super().distance_to_point(px, py)
+        return _point_to_convex_polygon_dist(px, py, hull)
+
+    def distance_to_box(self, bx0: float, by0: float, bx1: float, by1: float) -> float:
+        # Fast coarse AABB rejection
+        coarse = _box_to_box_dist(self.bbox(), (bx0, by0, bx1, by1))
+        if coarse > 24.0:
+            return coarse
+        boxes, circles, segments = self._geom_primitives()
+        if not (boxes or circles or segments):
+            return coarse
+        best = 1e9
+        qbox = (bx0, by0, bx1, by1)
+        for lb in boxes:
+            d = _box_to_box_dist(lb, qbox)
+            if d < best:
+                best = d
+        for cx, cy, r in circles:
+            d = _point_to_box_dist(cx, cy, bx0, by0, bx1, by1) - r
+            if d < best:
+                best = d
+        for x1, y1, x2, y2 in segments:
+            d = _segment_to_box_dist(x1, y1, x2, y2, bx0, by0, bx1, by1) - 2.0
+            if d < best:
+                best = d
+        return best
+
+    def distance_to_mol(self, other: "_MolItem") -> float:
+        """Exact minimum Euclidean clearance between two molecules' real atom/bond/label silhouettes."""
+        coarse = _box_to_box_dist(self.bbox(), other.bbox())
+        if coarse > 16.0:
+            return coarse
+        b1, c1, s1 = self._geom_primitives()
+        b2, c2, s2 = other._geom_primitives()
+        best = 1e9
+        for lb1 in b1:
+            for lb2 in b2:
+                d = _box_to_box_dist(lb1, lb2)
+                if d < best:
+                    best = d
+            for cx2, cy2, r2 in c2:
+                d = _point_to_box_dist(cx2, cy2, *lb1) - r2
+                if d < best:
+                    best = d
+            for x1, y1, x2, y2 in s2:
+                d = _segment_to_box_dist(x1, y1, x2, y2, *lb1) - 1.8
+                if d < best:
+                    best = d
+        for cx1, cy1, r1 in c1:
+            for lb2 in b2:
+                d = _point_to_box_dist(cx1, cy1, *lb2) - r1
+                if d < best:
+                    best = d
+            for cx2, cy2, r2 in c2:
+                d = math.hypot(cx1 - cx2, cy1 - cy2) - (r1 + r2)
+                if d < best:
+                    best = d
+            for x1, y1, x2, y2 in s2:
+                d = _point_to_segment_dist(cx1, cy1, x1, y1, x2, y2) - (r1 + 1.8)
+                if d < best:
+                    best = d
+        for ax1, ay1, ax2, ay2 in s1:
+            for lb2 in b2:
+                d = _segment_to_box_dist(ax1, ay1, ax2, ay2, *lb2) - 1.8
+                if d < best:
+                    best = d
+            for cx2, cy2, r2 in c2:
+                d = _point_to_segment_dist(cx2, cy2, ax1, ay1, ax2, ay2) - (r2 + 1.8)
+                if d < best:
+                    best = d
+            for bx1, by1, bx2, by2 in s2:
+                d = _segment_to_segment_dist(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2) - 3.2
+                if d < best:
+                    best = d
+        return best
 
     def ring_cy(self) -> float:
         return self.mol.ring_cy
@@ -117,6 +446,10 @@ class _TextItem(_CanvasItem):
         default_italic: bool = False,
         explicit_size: bool = False,
         font_family: Optional[str] = None,
+        rotation: float = 0.0,
+        opacity: float = 1.0,
+        bg_color: Optional[str] = None,
+        bg_border: Optional[str] = None,
     ) -> None:
         super().__init__("text", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
         self.spans = spans
@@ -131,6 +464,10 @@ class _TextItem(_CanvasItem):
         self.default_italic: bool = bool(default_italic)
         self.explicit_size: bool = bool(explicit_size)
         self.font_family: Optional[str] = normalize_font_name(font_family)
+        self.rotation: float = float(rotation or 0.0)
+        self.opacity: float = max(0.0, min(1.0, float(opacity if opacity is not None else 1.0)))
+        self.bg_color: Optional[str] = normalize_hex_color(bg_color) if bg_color else None
+        self.bg_border: Optional[str] = normalize_hex_color(bg_border) if bg_border else None
 
     def plain_text(self) -> str:
         return "".join(sp.text for sp in self.spans)
@@ -189,6 +526,10 @@ class _TextItem(_CanvasItem):
             "bold": bool(self.default_bold),
             "italic": bool(self.default_italic),
             "font_family": self.font_family,
+            "rotation": float(getattr(self, "rotation", 0.0) or 0.0),
+            "opacity": float(getattr(self, "opacity", 1.0)),
+            "bg_color": getattr(self, "bg_color", None),
+            "bg_border": getattr(self, "bg_border", None),
             "spans": [sp.to_dict() for sp in self.spans],
         }
 
@@ -212,6 +553,10 @@ class _TextItem(_CanvasItem):
             default_italic=bool(data.get("italic", False)),
             explicit_size=bool(data.get("explicit_size", True)),
             font_family=data.get("font_family"),
+            rotation=float(data.get("rotation", 0.0) or 0.0),
+            opacity=float(data.get("opacity", 1.0)),
+            bg_color=data.get("bg_color"),
+            bg_border=data.get("bg_border"),
         )
 
 
@@ -308,6 +653,8 @@ def _make_badge_specs(
         st_b = str(bd.get("style", default_style) or "circle").strip().lower()
         if st_b in ("capsule", "rounded", "rect"):
             st_b = "pill"
+        elif st_b in ("round_square", "rounded_square", "square", "box"):
+            st_b = "round_square"
         elif st_b not in ("circle", "pill"):
             st_b = "circle"
         fill_b = normalize_hex_color(str(bd.get("fill", default_fill)))
@@ -325,11 +672,16 @@ def _make_badge_specs(
         if st_b == "pill":
             rx = float(bd["rx"]) if bd.get("rx") is not None else max(11.0, 0.5 * tw + 6.0)
             ry = float(bd["ry"]) if bd.get("ry") is not None else max(7.5, 0.5 * th + 2.8)
+        elif st_b == "round_square":
+            r_sq = float(bd["radius"]) if bd.get("radius") is not None else max(8.5, 0.5 * max(tw, th) + 4.2)
+            rx = float(bd["rx"]) if bd.get("rx") is not None else r_sq
+            ry = float(bd["ry"]) if bd.get("ry") is not None else r_sq
         else:
             r_c = float(bd["radius"]) if bd.get("radius") is not None else max(7.6, 0.5 * max(tw, th) + 3.2)
             rx, ry = r_c, r_c
         out.append(
             {
+                "name": str(bd.get("name") or "").strip() or None,
                 "x": float(bx),
                 "y": float(by),
                 "rx": float(rx),
@@ -367,6 +719,8 @@ class _ArrowItem(_CanvasItem):
         explicit_label_size: bool = False,
         line_width: float = 1.4,
         head_size: int = 850,
+        head_width: int = 300,
+        head_center_size: int = 750,
         line_gap: float = 14.5,
         parallel_sep: float = 13.5,
         above_text: Optional[str] = None,
@@ -389,6 +743,8 @@ class _ArrowItem(_CanvasItem):
         self.explicit_label_size = bool(explicit_label_size)
         self.line_width = float(line_width)
         self.head_size = int(head_size)
+        self.head_width = int(head_width)
+        self.head_center_size = int(head_center_size)
         self.line_gap = float(line_gap)
         self.parallel_sep = float(parallel_sep)
         self.above_text = above_text
@@ -440,6 +796,56 @@ class _ArrowItem(_CanvasItem):
         for lb in self.labels:
             lb.translate(dx, dy)
 
+    def point(self, t: float) -> Tuple[float, float]:
+        """Exact point along the primary straight arrow shaft at parameter t in [0, 1]."""
+        if not self.shafts:
+            return (0.0, 0.0)
+        x1, y1 = self.shafts[0]["tail"]
+        x2, y2 = self.shafts[0]["head"]
+        tf = float(t)
+        return (x1 + (x2 - x1) * tf, y1 + (y2 - y1) * tf)
+
+    def tangent(self, t: float = 0.5) -> Tuple[float, float]:
+        """Unit forward tangent vector (dx, dy) along the primary straight arrow shaft."""
+        if not self.shafts:
+            return (1.0, 0.0)
+        x1, y1 = self.shafts[0]["tail"]
+        x2, y2 = self.shafts[0]["head"]
+        dx, dy = x2 - x1, y2 - y1
+        L = math.hypot(dx, dy)
+        return (dx / L, dy / L) if L > 1e-6 else (1.0, 0.0)
+
+    def normal(self, t: float = 0.5) -> Tuple[float, float]:
+        """Unit normal pointing above a rightward shaft (dy/L, -dx/L) in y-down screen coords."""
+        tx, ty = self.tangent(t)
+        return (ty, -tx)
+
+    def distance_to_point(self, px: float, py: float) -> float:
+        if not self.shafts:
+            return super().distance_to_point(px, py)
+        half_w = 0.5 * max(0.8, float(self.line_width))
+        best = 1e9
+        for sh in self.shafts:
+            x1, y1 = sh["tail"]
+            x2, y2 = sh["head"]
+            d = _point_to_segment_dist(px, py, float(x1), float(y1), float(x2), float(y2)) - half_w
+            if d < best:
+                best = d
+        return best
+
+    def distance_to_box(self, bx0: float, by0: float, bx1: float, by1: float) -> float:
+        if not self.shafts:
+            return super().distance_to_box(bx0, by0, bx1, by1)
+        half_w = 0.5 * max(0.8, float(self.line_width))
+        best = 1e9
+        for sh in self.shafts:
+            x1, y1 = sh["tail"]
+            x2, y2 = sh["head"]
+            d = _segment_to_box_dist(float(x1), float(y1), float(x2), float(y2), bx0, by0, bx1, by1) - half_w
+            if d < best:
+                best = d
+        return best
+
 
 class _CurvedArrowItem(_CanvasItem):
     def __init__(
@@ -458,6 +864,8 @@ class _CurvedArrowItem(_CanvasItem):
         color: str = "#000000",
         line_width: float = 1.35,
         head_size: int = 800,
+        head_width: int = 300,
+        head_center_size: int = 750,
         name: Optional[str] = None,
         item_id: Optional[str] = None,
         semantic_role: Optional[str] = "curved_arrow",
@@ -477,6 +885,8 @@ class _CurvedArrowItem(_CanvasItem):
         self.color = normalize_hex_color(color)
         self.line_width = float(line_width)
         self.head_size = int(head_size)
+        self.head_width = int(head_width)
+        self.head_center_size = int(head_center_size)
 
     def _arc_angles(self) -> Tuple[float, float]:
         """Return (t0_rad, signed_sweep_rad) matching ChemDraw/VectorDoc exact screen y-down convention."""
@@ -525,6 +935,26 @@ class _CurvedArrowItem(_CanvasItem):
     def _sample_points(self, n_pts: int = 24) -> List[Tuple[float, float]]:
         return [self.point(k / float(n_pts)) for k in range(n_pts + 1)]
 
+    def distance_to_point(self, px: float, py: float) -> float:
+        pts = self._sample_points(28)
+        half_w = 0.5 * max(0.8, float(self.line_width))
+        best = 1e9
+        for i in range(len(pts) - 1):
+            d = _point_to_segment_dist(px, py, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) - half_w
+            if d < best:
+                best = d
+        return best
+
+    def distance_to_box(self, bx0: float, by0: float, bx1: float, by1: float) -> float:
+        pts = self._sample_points(28)
+        half_w = 0.5 * max(0.8, float(self.line_width))
+        best = 1e9
+        for i in range(len(pts) - 1):
+            d = _segment_to_box_dist(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], bx0, by0, bx1, by1) - half_w
+            if d < best:
+                best = d
+        return best
+
     def bbox(self) -> Tuple[float, float, float, float]:
         pts = self._sample_points(24)
         xs = [p[0] for p in pts]
@@ -550,6 +980,207 @@ class _CurvedArrowItem(_CanvasItem):
             bd["y"] = float(bd["y"]) + dy
         for lb in self.labels:
             lb.translate(dx, dy)
+
+
+class _SplineArrowItem(_CanvasItem):
+    """First-class native cubic-Bezier spline arrow supporting arc-length .point(t)/.tangent(t)/.normal(t)
+    sampling, 0.00 deg C1 tangent branching/merging with any other curve, and native ChemDraw <curve> export."""
+
+    def __init__(
+        self,
+        segments: Sequence[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]],
+        *,
+        head_type: str = "Full",
+        tail_type: str = "",
+        dashed: bool = False,
+        labels: Optional[List[_TextItem]] = None,
+        badges: Optional[List[Dict[str, Any]]] = None,
+        color: str = "#000000",
+        line_width: float = 1.25,
+        head_size: int = 800,
+        head_width: int = 300,
+        head_center_size: int = 750,
+        name: Optional[str] = None,
+        item_id: Optional[str] = None,
+        semantic_role: Optional[str] = "spline_arrow",
+        tags: Optional[Sequence[str]] = None,
+    ) -> None:
+        super().__init__("spline_arrow", name=name, item_id=item_id, semantic_role=semantic_role, tags=tags)
+        self.segments: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = [
+            ((float(p0[0]), float(p0[1])), (float(c1[0]), float(c1[1])), (float(c2[0]), float(c2[1])), (float(p3[0]), float(p3[1])))
+            for p0, c1, c2, p3 in segments
+        ]
+        self.head_type = str(head_type or "")
+        self.tail_type = str(tail_type or "")
+        self.dashed = bool(dashed)
+        self.labels: List[_TextItem] = list(labels or [])
+        self.badges: List[Dict[str, Any]] = [dict(b) for b in (badges or [])]
+        self.color = normalize_hex_color(color)
+        self.line_width = float(line_width)
+        self.head_size = int(head_size)
+        self.head_width = int(head_width)
+        self.head_center_size = int(head_center_size)
+        self._sampled: List[Tuple[float, float]] = []
+        self._cum_s: List[float] = [0.0]
+        self._total_len: float = 1e-4
+        self._rebuild_arc_table()
+
+    def _rebuild_arc_table(self, n_per_seg: int = 36) -> None:
+        pts: List[Tuple[float, float]] = []
+        for s_idx, (p0, c1, c2, p3) in enumerate(self.segments):
+            k_start = 0 if s_idx == 0 else 1
+            for k in range(k_start, n_per_seg + 1):
+                u = k / float(n_per_seg)
+                mu = 1.0 - u
+                px_u = (mu**3) * p0[0] + 3.0 * (mu**2) * u * c1[0] + 3.0 * mu * (u**2) * c2[0] + (u**3) * p3[0]
+                py_u = (mu**3) * p0[1] + 3.0 * (mu**2) * u * c1[1] + 3.0 * mu * (u**2) * c2[1] + (u**3) * p3[1]
+                pts.append((px_u, py_u))
+        self._sampled = pts
+        cum = [0.0]
+        for i in range(1, len(pts)):
+            cum.append(cum[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+        self._cum_s = cum
+        self._total_len = max(1e-4, cum[-1] if cum else 1e-4)
+
+    def _query(self, t: float) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+        if len(self._sampled) < 2:
+            return ((0.0, 0.0), (1.0, 0.0))
+        t_clamped = max(0.0, min(1.0, float(t)))
+        target_s = t_clamped * self._total_len
+        lo = 0
+        hi = len(self._cum_s) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if self._cum_s[mid] <= target_s:
+                lo = mid
+            else:
+                hi = mid
+        ds = max(1e-6, self._cum_s[hi] - self._cum_s[lo])
+        f = (target_s - self._cum_s[lo]) / ds
+        x_i = self._sampled[lo][0] + f * (self._sampled[hi][0] - self._sampled[lo][0])
+        y_i = self._sampled[lo][1] + f * (self._sampled[hi][1] - self._sampled[lo][1])
+        # Exact analytic Bezier endpoint derivatives eliminate chord-sampling error at t=0 and t=1
+        if self.segments:
+            if t_clamped <= 1e-6:
+                p0_s, c1_s, c2_s, p3_s = self.segments[0]
+                vx, vy = c1_s[0] - p0_s[0], c1_s[1] - p0_s[1]
+                vl = math.hypot(vx, vy)
+                if vl < 1e-6:
+                    vx, vy = c2_s[0] - p0_s[0], c2_s[1] - p0_s[1]
+                    vl = math.hypot(vx, vy)
+                if vl < 1e-6:
+                    vx, vy = p3_s[0] - p0_s[0], p3_s[1] - p0_s[1]
+                    vl = math.hypot(vx, vy)
+                if vl >= 1e-6:
+                    return (p0_s, (vx / vl, vy / vl))
+            elif t_clamped >= 1.0 - 1e-6:
+                p0_e, c1_e, c2_e, p3_e = self.segments[-1]
+                vx, vy = p3_e[0] - c2_e[0], p3_e[1] - c2_e[1]
+                vl = math.hypot(vx, vy)
+                if vl < 1e-6:
+                    vx, vy = p3_e[0] - c1_e[0], p3_e[1] - c1_e[1]
+                    vl = math.hypot(vx, vy)
+                if vl < 1e-6:
+                    vx, vy = p3_e[0] - p0_e[0], p3_e[1] - p0_e[1]
+                    vl = math.hypot(vx, vy)
+                if vl >= 1e-6:
+                    return (p3_e, (vx / vl, vy / vl))
+        # Use a slightly wider central difference for rock-solid tangent direction in interior
+        i_prev = max(0, lo - 1) if lo == hi else lo
+        i_next = min(len(self._sampled) - 1, hi + 1) if lo == hi else hi
+        tx_i = self._sampled[i_next][0] - self._sampled[i_prev][0]
+        ty_i = self._sampled[i_next][1] - self._sampled[i_prev][1]
+        tl_i = math.hypot(tx_i, ty_i)
+        if tl_i < 1e-6:
+            return ((x_i, y_i), (1.0, 0.0))
+        return ((x_i, y_i), (tx_i / tl_i, ty_i / tl_i))
+
+    def point(self, t: float) -> Tuple[float, float]:
+        return self._query(t)[0]
+
+    def tangent(self, t: float) -> Tuple[float, float]:
+        return self._query(t)[1]
+
+    def normal(self, t: float) -> Tuple[float, float]:
+        tx, ty = self.tangent(t)
+        return (ty, -tx)
+
+    def offset_point(self, t: float, dist: float = 14.0, *, side: str = "outside") -> Tuple[float, float]:
+        px, py = self.point(t)
+        nx, ny = self.normal(t)
+        sgn = -1.0 if str(side or "outside").strip().lower() in ("inside", "in", "inner") else 1.0
+        return (px + sgn * float(dist) * nx, py + sgn * float(dist) * ny)
+
+    def distance_to_point(self, px: float, py: float) -> float:
+        pts = self._sampled
+        if len(pts) < 2:
+            return super().distance_to_point(px, py)
+        half_w = 0.5 * max(0.8, float(self.line_width))
+        best = 1e9
+        for i in range(len(pts) - 1):
+            d = _point_to_segment_dist(px, py, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) - half_w
+            if d < best:
+                best = d
+        return best
+
+    def distance_to_box(self, bx0: float, by0: float, bx1: float, by1: float) -> float:
+        pts = self._sampled
+        if len(pts) < 2:
+            return super().distance_to_box(bx0, by0, bx1, by1)
+        half_w = 0.5 * max(0.8, float(self.line_width))
+        best = 1e9
+        for i in range(len(pts) - 1):
+            d = _segment_to_box_dist(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], bx0, by0, bx1, by1) - half_w
+            if d < best:
+                best = d
+        return best
+
+    def bbox(self) -> Tuple[float, float, float, float]:
+        pts = self._sampled or [(0.0, 0.0)]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, y0, x1, y1 = min(xs) - 3.0, min(ys) - 3.0, max(xs) + 3.0, max(ys) + 3.0
+        for bd in self.badges:
+            x0 = min(x0, float(bd["x"]) - float(bd["rx"]))
+            y0 = min(y0, float(bd["y"]) - float(bd["ry"]))
+            x1 = max(x1, float(bd["x"]) + float(bd["rx"]))
+            y1 = max(y1, float(bd["y"]) + float(bd["ry"]))
+        for lb in self.labels:
+            bx0, by0, bx1, by1 = lb.bbox()
+            x0, y0 = min(x0, bx0), min(y0, by0)
+            x1, y1 = max(x1, bx1), max(y1, by1)
+        return (x0, y0, x1, y1)
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.segments = [
+            ((p0[0] + dx, p0[1] + dy), (c1[0] + dx, c1[1] + dy), (c2[0] + dx, c2[1] + dy), (p3[0] + dx, p3[1] + dy))
+            for p0, c1, c2, p3 in self.segments
+        ]
+        self._rebuild_arc_table()
+        for bd in self.badges:
+            bd["x"] = float(bd["x"]) + dx
+            bd["y"] = float(bd["y"]) + dy
+        for lb in self.labels:
+            lb.translate(dx, dy)
+
+    def to_cdx_curve_points_str(self, dx: float = 0.0, dy: float = 0.0) -> str:
+        """Encode cubic segments into native ChemDraw 3*N node-triplet format (in_handle, anchor, out_handle)."""
+        if not self.segments:
+            return ""
+        n_seg = len(self.segments)
+        triplets: List[Tuple[float, float]] = []
+        # Node 0
+        p0_0, c1_0, _, _ = self.segments[0]
+        triplets.extend([p0_0, p0_0, c1_0])
+        # Interior nodes 1..n_seg-1
+        for i in range(1, n_seg):
+            _, _, c2_prev, p3_prev = self.segments[i - 1]
+            _, c1_cur, _, _ = self.segments[i]
+            triplets.extend([c2_prev, p3_prev, c1_cur])
+        # Final node n_seg
+        _, _, c2_last, p3_last = self.segments[-1]
+        triplets.extend([c2_last, p3_last, p3_last])
+        return " ".join(f"{x + dx:.2f} {y + dy:.2f}" for x, y in triplets)
 
 
 class _DividerItem(_CanvasItem):
@@ -794,7 +1425,7 @@ class _BoxItem(_CanvasItem):
         fill_gradient: Optional[Sequence[str]] = None,
         gradient_orient: str = "v",
         border: Optional[str] = "#94A3B8",
-        line_width: float = 1.2,
+        line_width: Optional[float] = None,
         dashed: bool = False,
         rounded: bool = True,
         corner_radius: float = 600.0,
@@ -803,6 +1434,9 @@ class _BoxItem(_CanvasItem):
         layer: str = "background",
         label_item: Optional[_TextItem] = None,
         header_bar: Optional[Dict[str, Any]] = None,
+        target_ids: Optional[Sequence[str]] = None,
+        pad_x: float = 12.0,
+        pad_y: float = 12.0,
         name: Optional[str] = None,
         item_id: Optional[str] = None,
         semantic_role: Optional[str] = None,
@@ -832,16 +1466,24 @@ class _BoxItem(_CanvasItem):
             self.fill_gradient = None
         self.gradient_orient: str = "h" if str(gradient_orient or "v").strip().lower().startswith("h") else "v"
         self.border: Optional[str] = normalize_hex_color(border) if border else None
-        self.line_width: float = float(line_width)
+        self.line_width: float = float(line_width if line_width is not None else 1.2)
         self.dashed: bool = bool(dashed)
         self.rounded: bool = bool(rounded)
         self.corner_radius: float = float(corner_radius)
         self.shadow: bool = bool(shadow)
         sh_norm = str(shape or "rect").strip().lower()
-        self.shape: str = "oval" if sh_norm in ("oval", "circle", "ellipse") else "rect"
+        if sh_norm in ("oval", "circle", "ellipse"):
+            self.shape: str = "oval"
+        elif sh_norm in ("broken_frame", "broken", "inline_title"):
+            self.shape = "broken_frame"
+        else:
+            self.shape = "rect"
         self.layer: str = norm_layer
         self.label_item: Optional[_TextItem] = label_item
         self.header_bar: Optional[Dict[str, Any]] = header_bar
+        self.target_ids: List[str] = [str(t) for t in (target_ids or ()) if str(t).strip()]
+        self.pad_x: float = float(pad_x)
+        self.pad_y: float = float(pad_y)
 
     def bbox(self) -> Tuple[float, float, float, float]:
         x0, y0, x1, y1 = self.x0, self.y0, self.x1, self.y1
@@ -897,6 +1539,9 @@ class _BoxItem(_CanvasItem):
             "layer": self.layer,
             "label": self.label_item.to_dict() if self.label_item is not None else None,
             "header_bar": hb_ser,
+            "target_ids": list(self.target_ids),
+            "pad_x": float(self.pad_x),
+            "pad_y": float(self.pad_y),
         }
 
     @classmethod
@@ -930,6 +1575,9 @@ class _BoxItem(_CanvasItem):
             layer=str(data.get("layer", "background")),
             label_item=lbl_it,
             header_bar=hb_obj,
+            target_ids=data.get("target_ids"),
+            pad_x=float(data.get("pad_x", 12.0)),
+            pad_y=float(data.get("pad_y", 12.0)),
             name=data.get("name"),
             item_id=item_id or data.get("id"),
             semantic_role=data.get("semantic_role"),
@@ -977,6 +1625,12 @@ class _SphereItem(_CanvasItem):
             x0, y0 = min(x0, lx0), min(y0, ly0)
             x1, y1 = max(x1, lx1), max(y1, ly1)
         return (x0, y0, x1, y1)
+
+    def distance_to_point(self, px: float, py: float) -> float:
+        return math.hypot(px - self.cx, py - self.cy) - self.radius
+
+    def distance_to_box(self, bx0: float, by0: float, bx1: float, by1: float) -> float:
+        return _point_to_box_dist(self.cx, self.cy, bx0, by0, bx1, by1) - self.radius
 
     def translate(self, dx: float, dy: float) -> None:
         self.cx += dx
@@ -1144,6 +1798,7 @@ class _VectorDrawingItem(_CanvasItem):
         arrows: Optional[Sequence[Dict[str, Any]]] = None,
         texts: Optional[Sequence[_TextItem]] = None,
         mols: Optional[Sequence[Mol]] = None,
+        meta: Optional[Dict[str, Any]] = None,
         name: Optional[str] = None,
         item_id: Optional[str] = None,
         semantic_role: Optional[str] = "vector_drawing",
@@ -1158,6 +1813,7 @@ class _VectorDrawingItem(_CanvasItem):
         self.arrows: List[Dict[str, Any]] = [copy.deepcopy(a) for a in (arrows or ())]
         self.texts: List[_TextItem] = list(texts or ())
         self.mols: List[Mol] = list(mols or ())
+        self.meta: Dict[str, Any] = copy.deepcopy(meta) if isinstance(meta, dict) else {}
 
     def bbox(self) -> Tuple[float, float, float, float]:
         xs: List[float] = []
@@ -1220,6 +1876,12 @@ class _VectorDrawingItem(_CanvasItem):
             t.translate(dx, dy)
         for m in self.mols:
             m._translate(dx, dy)
+        nc_m = self.meta.get("noncovalent")
+        if isinstance(nc_m, dict):
+            if "p1" in nc_m:
+                nc_m["p1"] = [float(nc_m["p1"][0]) + dx, float(nc_m["p1"][1]) + dy]
+            if "p2" in nc_m:
+                nc_m["p2"] = [float(nc_m["p2"][0]) + dx, float(nc_m["p2"][1]) + dy]
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1245,6 +1907,7 @@ class _VectorDrawingItem(_CanvasItem):
             ],
             "texts": [t.to_dict() for t in self.texts],
             "mols": [m.to_doc() for m in self.mols],
+            "meta": copy.deepcopy(self.meta),
         }
 
     @classmethod
@@ -1270,6 +1933,7 @@ class _VectorDrawingItem(_CanvasItem):
             arrows=arrs,
             texts=[_TextItem.from_dict(t) for t in (data.get("texts") or [])],
             mols=[Mol.from_doc(md) for md in (data.get("mols") or [])],
+            meta=data.get("meta") if isinstance(data.get("meta"), dict) else None,
             name=data.get("name"),
             item_id=item_id or data.get("id"),
             semantic_role=data.get("semantic_role") or "vector_drawing",
@@ -1368,27 +2032,32 @@ class ItemHandle:
         return self._item.ring_cy()
 
     def point(self, t: float) -> Tuple[float, float]:
-        """Exact point on an arc/curved arrow at parameter t in [0, 1] (0=tail, 1=head)."""
-        if isinstance(self._item, _CurvedArrowItem):
+        """Exact point on an arc/spline/straight arrow at parameter t in [0, 1] (0=tail, 1=head)."""
+        if isinstance(self._item, (_CurvedArrowItem, _SplineArrowItem, _ArrowItem)):
             return self._item.point(t)
         raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not support arc sampling .point(t).")
 
     def tangent(self, t: float) -> Tuple[float, float]:
-        """Unit forward tangent vector (dx, dy) on an arc/curved arrow at parameter t in [0, 1]."""
-        if isinstance(self._item, _CurvedArrowItem):
+        """Unit forward tangent vector (dx, dy) on an arc/spline/straight arrow at parameter t in [0, 1]."""
+        if isinstance(self._item, (_CurvedArrowItem, _SplineArrowItem, _ArrowItem)):
             return self._item.tangent(t)
         raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not support .tangent(t).")
 
     def normal(self, t: float) -> Tuple[float, float]:
-        """Unit outward normal vector on an arc/curved arrow at parameter t in [0, 1]."""
-        if isinstance(self._item, _CurvedArrowItem):
+        """Unit outward normal vector on an arc/spline/straight arrow at parameter t in [0, 1]."""
+        if isinstance(self._item, (_CurvedArrowItem, _SplineArrowItem, _ArrowItem)):
             return self._item.normal(t)
         raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not support .normal(t).")
 
     def offset_point(self, t: float, dist: float = 14.0, *, side: str = "outside") -> Tuple[float, float]:
-        """Point offset by `dist` pt along the arc's outward/inward normal at parameter t."""
-        if isinstance(self._item, _CurvedArrowItem):
+        """Point offset by `dist` pt along the curve's outward/inward normal at parameter t."""
+        if isinstance(self._item, (_CurvedArrowItem, _SplineArrowItem)):
             return self._item.offset_point(t, dist=dist, side=side)
+        if isinstance(self._item, _ArrowItem):
+            px, py = self._item.point(t)
+            nx, ny = self._item.normal(t)
+            sgn = -1.0 if str(side or "outside").strip().lower() in ("inside", "in", "inner") else 1.0
+            return (px + sgn * float(dist) * nx, py + sgn * float(dist) * ny)
         raise TypeError(f"Item {self.id!r} of kind {self._item.kind!r} does not support .offset_point(t, dist).")
 
     def site(self, name: str) -> Tuple[float, float]:
@@ -1419,6 +2088,22 @@ class GroupHandle:
                 if id(it) not in seen:
                     seen.add(id(it))
                     out.append(it)
+        return out
+
+    def leaf_items(self) -> List[ItemHandle]:
+        """Flatten nested GroupHandles into unique leaf ItemHandles."""
+        seen: set[int] = set()
+        out: List[ItemHandle] = []
+        for m in self._members:
+            if isinstance(m, GroupHandle):
+                for leaf in m.leaf_items():
+                    if id(leaf._item) not in seen:
+                        seen.add(id(leaf._item))
+                        out.append(leaf)
+            elif isinstance(m, ItemHandle):
+                if id(m._item) not in seen:
+                    seen.add(id(m._item))
+                    out.append(m)
         return out
 
     @property
@@ -1545,11 +2230,11 @@ class Canvas:
         bond_length: float = 25.2,
         label_size: Optional[float] = None,
         caption_size: Optional[float] = None,
-        line_width: float = 1.59,
-        bold_width: float = 3.66,
-        bond_spacing: float = 16.0,
-        hash_spacing: float = 5.05,
-        margin_width: float = 2.01,
+        line_width: Optional[float] = None,
+        bold_width: Optional[float] = None,
+        bond_spacing: float = 18.0,
+        hash_spacing: Optional[float] = None,
+        margin_width: Optional[float] = None,
         frame_width_pt: Optional[float] = None,
         frame_height_pt: Optional[float] = None,
         white_frame: Optional[bool] = None,
@@ -1563,13 +2248,16 @@ class Canvas:
         self.preset: str = canon_preset
         self.doc_id: Optional[str] = str(doc_id).strip() if doc_id else None
         self.bond_length = float(bond_length)
-        self.label_size = float(cfg["label_size"] if label_size is None else label_size)
-        self.caption_size = float(cfg["caption_size"] if caption_size is None else caption_size)
-        self.line_width = float(line_width)
-        self.bold_width = float(bold_width)
+        bl_scale = max(0.35, self.bond_length / 25.2)
+        self.label_size = float(cfg["label_size"] * (bl_scale if abs(bl_scale - 1.0) > 0.05 else 1.0) if label_size is None else label_size)
+        self.caption_size = float(cfg["caption_size"] * (bl_scale if abs(bl_scale - 1.0) > 0.05 else 1.0) if caption_size is None else caption_size)
+        # Bond-length dimensionless scaling law: when bond_length changes (e.g. ACS 14.4pt), stroke widths scale
+        # proportionally instead of sticking to 25.2pt's thick 1.59pt; explicit overrides are always respected.
+        self.line_width = float(round(max(0.55, 1.59 * bl_scale), 2) if line_width is None else line_width)
+        self.bold_width = float(round(max(1.40, 3.66 * bl_scale), 2) if bold_width is None else bold_width)
         self.bond_spacing = float(bond_spacing)
-        self.hash_spacing = float(hash_spacing)
-        self.margin_width = float(margin_width)
+        self.hash_spacing = float(round(max(1.80, 5.05 * bl_scale), 2) if hash_spacing is None else hash_spacing)
+        self.margin_width = float(round(max(0.85, 2.01 * bl_scale), 2) if margin_width is None else margin_width)
         self.frame_width_pt: Optional[float] = (
             float(frame_width_pt)
             if frame_width_pt is not None
@@ -1591,10 +2279,22 @@ class Canvas:
         self.applied_preferences: List[Dict[str, Any]] = []
         self._prefs_applied: bool = False
         self.metadata: Dict[str, Any] = dict(metadata or {})
+        self.review_notes: List[Dict[str, Any]] = []
+        self.reference_image: Optional[Dict[str, Any]] = None
         self._items: List[_CanvasItem] = []
         self._named: Dict[str, HandleLike] = {}
         self._by_id: Dict[str, ItemHandle] = {}
         self._id_counters: Dict[str, int] = {}
+        self.metrics: MetricContext = MetricContext(
+            bond_length=self.bond_length,
+            line_width=self.line_width,
+            bold_width=self.bold_width,
+            bond_spacing=self.bond_spacing,
+            hash_spacing=self.hash_spacing,
+            margin_width=self.margin_width,
+            label_size=self.label_size,
+            caption_size=self.caption_size,
+        )
 
     def _alloc_item_id(self, kind: str, name: Optional[str] = None) -> str:
         if name:
@@ -1786,6 +2486,64 @@ class Canvas:
                 if y is None:
                     y = ay
         m = mol.clone()
+        # Keep every placed molecule matched to the active Canvas stylesheet bond_length & label_size
+        # without disturbing legitimate terminal bond-length compensation or 3D chair/furanose foreshortening.
+        target_bl = max(1.0, float(self.bond_length or 25.2))
+        if len(m._bonds) >= 1:
+            from dataclasses import replace as _dc_replace
+
+            nom_bl = max(1.0, float(m.bond_length or 25.2))
+            is_3d_tpl = bool(
+                (m._stamp_recipe and (m._stamp_recipe.get("sugar_spec") or m._stamp_recipe.get("conformer") or m._stamp_recipe.get("oxocarbenium_conformer") or m._stamp_recipe.get("template")))
+                or (getattr(m, "_scaffold_summary", None) and any(s.get("conformer") for s in m._scaffold_summary))
+            )
+            b_lens = []
+            for bd_p in m._bonds:
+                nu_p = m._nodes.get(str(bd_p.get("b", "")))
+                nv_p = m._nodes.get(str(bd_p.get("e", "")))
+                if nu_p is not None and nv_p is not None:
+                    dl_p = math.hypot(float(nv_p["x"]) - float(nu_p["x"]), float(nv_p["y"]) - float(nu_p["y"]))
+                    if dl_p > 1e-3:
+                        b_lens.append(dl_p)
+            cur_bl = sorted(b_lens)[len(b_lens) // 2] if b_lens else nom_bl
+            needs_meta_sync = abs(nom_bl - target_bl) > 0.05
+            sc_p: Optional[float] = None
+            if needs_meta_sync:
+                # Molecule was stamped at a different nominal stylesheet bond_length (e.g. 25.2 -> 14.4)
+                base_bl = nom_bl if is_3d_tpl else cur_bl
+                if base_bl > 1e-3 and abs(base_bl - target_bl) / target_bl > 0.04:
+                    sc_p = target_bl / base_bl
+            elif (not is_3d_tpl) and cur_bl > 1e-3 and (cur_bl > target_bl * 1.25 or cur_bl < target_bl * 0.70):
+                # Same nominal bond_length but extreme coordinate scale mismatch (e.g. unscaled 25.2 coords in 14.4 doc)
+                sc_p = target_bl / cur_bl
+
+            if sc_p is not None:
+                cx_p = sum(float(n["x"]) for n in m._nodes.values()) / float(len(m._nodes))
+                cy_p = sum(float(n["y"]) for n in m._nodes.values()) / float(len(m._nodes))
+                for nd_p in m._nodes.values():
+                    nd_p["x"] = cx_p + (float(nd_p["x"]) - cx_p) * sc_p
+                    nd_p["y"] = cy_p + (float(nd_p["y"]) - cy_p) * sc_p
+                for dec_p in m._decorations:
+                    if "x" in dec_p:
+                        dec_p["x"] = cx_p + (float(dec_p["x"]) - cx_p) * sc_p
+                    if "y" in dec_p:
+                        dec_p["y"] = cy_p + (float(dec_p["y"]) - cy_p) * sc_p
+                    if "points" in dec_p and isinstance(dec_p["points"], list):
+                        dec_p["points"] = [
+                            (cx_p + (float(px) - cx_p) * sc_p, cy_p + (float(py) - cy_p) * sc_p)
+                            for px, py in dec_p["points"]
+                        ]
+            if sc_p is not None or needs_meta_sync:
+                m.bond_length = target_bl
+                eff_ls = float(self.label_size or max(8.0, round(target_bl * 0.56, 1)))
+                m.label_size = eff_ls
+                for nd_p in m._nodes.values():
+                    nd_p["label_size"] = eff_ls
+                    if nd_p.get("label_spans"):
+                        nd_p["label_spans"] = [
+                            _dc_replace(sp, size=eff_ls) if isinstance(sp, RichSpan) else sp
+                            for sp in nd_p["label_spans"]
+                        ]
         x0, y0, x1, y1 = m.visual_bbox()
         cur_cx = 0.5 * (x0 + x1)
         cur_cy = 0.5 * (y0 + y1)
@@ -1846,11 +2604,21 @@ class Canvas:
 
     def move(self, handle: Union[str, HandleLike], dx: float = 0.0, dy: float = 0.0) -> HandleLike:
         h = self.resolve(handle)
+        skipped: List[str] = []
         for it in h._collect_items():
+            if getattr(it, "locked", False):
+                skipped.append(str(it.name or it.item_id))
+                continue
             it.translate(float(dx), float(dy))
+        if skipped:
+            self._last_skipped_locked = list(dict.fromkeys(list(getattr(self, "_last_skipped_locked", [])) + skipped))
         return h
 
     def align(self, handles: Sequence[Union[str, HandleLike]], mode: str = "ring_y") -> None:
+        """Align a set of handles along ring_y, cy, top, bottom, left, right, cx, or 'scaffold' (MCS orientation lock)."""
+        if str(mode or "").strip().lower() in ("scaffold", "mcs", "core"):
+            self.align_scaffold(handles)
+            return
         resolved = [self.resolve(h) for h in handles]
         if len(resolved) < 2:
             return
@@ -1873,6 +2641,33 @@ class Canvas:
                 self.move(h, dy=ref.cy - h.cy)
             else:
                 raise ValueError(f"Unknown align mode {mode!r}.")
+
+    def align_scaffold(
+        self,
+        targets: Sequence[Union[str, HandleLike]],
+        *,
+        ref: Optional[Union[str, HandleLike]] = None,
+        allow_flip: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Lock a family of molecules to the same 2D MCS core orientation (Clark 2010 JCIM)."""
+        from .kernel import align_molecules_to_scaffold
+
+        ordered_handles: List[ItemHandle] = []
+        seen_ids: Set[str] = set()
+        if ref is not None:
+            rh = self.resolve(ref)
+            if isinstance(rh, ItemHandle) and isinstance(rh._item, _MolItem):
+                ordered_handles.append(rh)
+                seen_ids.add(rh._item.item_id)
+        for t in targets:
+            th = self.resolve(t)
+            if isinstance(th, ItemHandle) and isinstance(th._item, _MolItem) and th._item.item_id not in seen_ids:
+                ordered_handles.append(th)
+                seen_ids.add(th._item.item_id)
+        if len(ordered_handles) < 2:
+            return []
+        mols = [h._item.mol for h in ordered_handles]
+        return align_molecules_to_scaffold(mols, ref_index=0, allow_flip=allow_flip)
 
     def distribute(self, handles: Sequence[Union[str, HandleLike]], axis: str = "x") -> None:
         resolved = [self.resolve(h) for h in handles]
@@ -2011,6 +2806,9 @@ class Canvas:
         h = self.resolve(target)
         col_hex = normalize_hex_color(color)
         for it in h._collect_items():
+            if getattr(it, "locked", False):
+                self._last_skipped_locked = list(dict.fromkeys(list(getattr(self, "_last_skipped_locked", [])) + [str(it.name or it.item_id)]))
+                continue
             if isinstance(it, _MolItem):
                 it.mol.recolor(col_hex, sites=sites)
             elif isinstance(it, _TextItem):
@@ -2025,8 +2823,45 @@ class Canvas:
                 ]
                 for lb in it.labels:
                     lb.recolor(col_hex)
-            elif isinstance(it, (_BracketItem, _CurvedArrowItem, _DividerItem)):
+            elif isinstance(it, (_BracketItem, _CurvedArrowItem, _SplineArrowItem, _DividerItem)):
                 it.color = col_hex
+            elif isinstance(it, _BoxItem):
+                it.border = col_hex
+                if it.label_item is not None:
+                    it.label_item.recolor(col_hex)
+            elif isinstance(it, _SphereItem):
+                it.color = col_hex
+                if it.border:
+                    it.border = col_hex
+            elif isinstance(it, _VectorDrawingItem):
+                for ln in it.lines:
+                    ln["color"] = col_hex
+                for r in it.rects:
+                    if str(r.get("stroke") or "").lower() not in ("", "none", "transparent"):
+                        r["stroke"] = col_hex
+                for o in it.ovals:
+                    if str(o.get("stroke") or "").lower() not in ("", "none", "transparent"):
+                        o["stroke"] = col_hex
+                for p in it.polygons:
+                    if str(p.get("stroke") or "").lower() not in ("", "none", "transparent"):
+                        p["stroke"] = col_hex
+                    elif str(p.get("fill") or "").lower() not in ("", "none", "transparent", "#ffffff"):
+                        p["fill"] = col_hex
+                for c in it.curves:
+                    c["color"] = col_hex
+                for a in it.arrows:
+                    a["color"] = col_hex
+                for t in it.texts:
+                    t.recolor(col_hex)
+                for m in it.mols:
+                    m.recolor(col_hex)
+            elif isinstance(it, _TableItem):
+                for ln in it.lines:
+                    ln["color"] = col_hex
+                for t in it.texts:
+                    t.recolor(col_hex)
+                for m in it.mols:
+                    m.recolor(col_hex)
         return h
 
     def dim(self, target: Union[str, HandleLike], color: str = "#808080") -> HandleLike:
@@ -2034,6 +2869,9 @@ class Canvas:
         h = self.resolve(target)
         col_hex = normalize_hex_color(color)
         for it in h._collect_items():
+            if getattr(it, "locked", False):
+                self._last_skipped_locked = list(dict.fromkeys(list(getattr(self, "_last_skipped_locked", [])) + [str(it.name or it.item_id)]))
+                continue
             if isinstance(it, _MolItem):
                 it.mol.dim(col_hex)
             elif isinstance(it, _TextItem):
@@ -2048,8 +2886,45 @@ class Canvas:
                 ]
                 for lb in it.labels:
                     lb.recolor(col_hex)
-            elif isinstance(it, (_BracketItem, _CurvedArrowItem, _DividerItem)):
+            elif isinstance(it, (_BracketItem, _CurvedArrowItem, _SplineArrowItem, _DividerItem)):
                 it.color = col_hex
+            elif isinstance(it, _BoxItem):
+                it.border = col_hex
+                if it.label_item is not None:
+                    it.label_item.recolor(col_hex)
+            elif isinstance(it, _SphereItem):
+                it.color = col_hex
+                if it.border:
+                    it.border = col_hex
+            elif isinstance(it, _VectorDrawingItem):
+                for ln in it.lines:
+                    ln["color"] = col_hex
+                for r in it.rects:
+                    if str(r.get("stroke") or "").lower() not in ("", "none", "transparent"):
+                        r["stroke"] = col_hex
+                for o in it.ovals:
+                    if str(o.get("stroke") or "").lower() not in ("", "none", "transparent"):
+                        o["stroke"] = col_hex
+                for p in it.polygons:
+                    if str(p.get("stroke") or "").lower() not in ("", "none", "transparent"):
+                        p["stroke"] = col_hex
+                    elif str(p.get("fill") or "").lower() not in ("", "none", "transparent", "#ffffff"):
+                        p["fill"] = col_hex
+                for c in it.curves:
+                    c["color"] = col_hex
+                for a in it.arrows:
+                    a["color"] = col_hex
+                for t in it.texts:
+                    t.recolor(col_hex)
+                for m in it.mols:
+                    m.recolor(col_hex)
+            elif isinstance(it, _TableItem):
+                for ln in it.lines:
+                    ln["color"] = col_hex
+                for t in it.texts:
+                    t.recolor(col_hex)
+                for m in it.mols:
+                    m.recolor(col_hex)
         return h
 
     def set_role(
@@ -2083,6 +2958,9 @@ class Canvas:
         """Update text content and/or styling on a placed _TextItem or _ArrowItem."""
         h = self.resolve(target)
         for it in h._collect_items():
+            if getattr(it, "locked", False):
+                self._last_skipped_locked = list(dict.fromkeys(list(getattr(self, "_last_skipped_locked", [])) + [str(it.name or it.item_id)]))
+                continue
             if isinstance(it, _TextItem):
                 new_content = content if content is not None else (it.raw_content if it.raw_content is not None else it.plain_text())
                 new_size = float(size) if size is not None else it.size
@@ -2223,9 +3101,18 @@ class Canvas:
         return h
 
     def remove(self, target: Union[str, HandleLike]) -> List[str]:
-        """Remove one or more placed items from the canvas by handle or ID."""
+        """Remove one or more placed items from the canvas by handle or ID (respects physical freeze lock)."""
         h = self.resolve(target)
-        to_remove = set(id(it) for it in h._collect_items())
+        mutable = []
+        skipped: List[str] = []
+        for it in h._collect_items():
+            if getattr(it, "locked", False):
+                skipped.append(str(it.name or it.item_id))
+            else:
+                mutable.append(it)
+        if skipped:
+            self._last_skipped_locked = list(dict.fromkeys(list(getattr(self, "_last_skipped_locked", [])) + skipped))
+        to_remove = set(id(it) for it in mutable)
         removed_ids: List[str] = []
         kept: List[_CanvasItem] = []
         for it in self._items:
@@ -2332,6 +3219,7 @@ class Canvas:
             str(text),
             default_color=default_color,
             default_size=label_size,
+            auto_chem=True,
         )
         raw_lines = split_rich_lines(spans_all)
         lines = [ln for ln in raw_lines if ln]
@@ -2351,26 +3239,27 @@ class Canvas:
                 for i, ln in enumerate(lines):
                     out.append(_TextItem(ln, mx - 12.0 + label_dx, start_y + i * line_gap, just="Right", size=label_size))
         elif is_diagonal:
-            # Offset cleanly outside the diagonal shaft so text never intersects the arrow line
-            shift_x = -max(16.0, min(28.0, 0.18 * abs(dx_span))) + label_dx
-            if side == "above":
-                base_bottom = my - 15.0 + label_dy
-                for i, ln in enumerate(lines):
-                    ly = base_bottom - (n - 1 - i) * line_gap
-                    out.append(_TextItem(ln, mx + shift_x, ly, just="Center", size=label_size))
-            else:
-                base_top = my + 18.0 + label_dy
-                for i, ln in enumerate(lines):
-                    ly = base_top + i * line_gap
-                    out.append(_TextItem(ln, mx + shift_x, ly, just="Center", size=label_size))
+            # Right-align on the left side and left-align on the right side so labels never cross the diagonal shaft
+            L_d = math.hypot(dx_span, slope_dy) or 1.0
+            nx_d, ny_d = slope_dy / L_d, -dx_span / L_d
+            if side == "below":
+                nx_d, ny_d = -nx_d, -ny_d
+            off_d = 12.0
+            ax = mx + nx_d * off_d + label_dx
+            ay = my + ny_d * off_d + label_dy
+            d_just = "Right" if nx_d < -0.15 else ("Left" if nx_d > 0.15 else "Center")
+            start_y = ay + 0.34 * label_size - 0.5 * (n - 1) * line_gap
+            for i, ln in enumerate(lines):
+                out.append(_TextItem(ln, ax, start_y + i * line_gap, just=d_just, size=label_size))
         else:
+            bl_r = min(1.0, max(0.55, float(self.bond_length or 25.2) / 25.2))
             if side == "above":
-                base_bottom = my - 10.5 + label_dy
+                base_bottom = my - (10.5 * bl_r if bl_r < 0.92 else 10.5) + label_dy
                 for i, ln in enumerate(lines):
                     ly = base_bottom - (n - 1 - i) * line_gap
                     out.append(_TextItem(ln, mx + label_dx, ly, just="Center", size=label_size))
             else:
-                base_top = my + 16.5 + label_dy
+                base_top = my + (16.5 * bl_r if bl_r < 0.92 else 16.5) + label_dy
                 for i, ln in enumerate(lines):
                     ly = base_top + i * line_gap
                     out.append(_TextItem(ln, mx + label_dx, ly, just="Center", size=label_size))
@@ -2386,15 +3275,16 @@ class Canvas:
         style: str = "solid",
         paths: Optional[Sequence[Dict[str, Any]]] = None,
         color: str = "black",
-        gap: float = 16.0,
+        gap: Optional[float] = None,
+        auto_fit_flow: bool = True,
         dy_src: float = 0.0,
         dy_dst: float = 0.0,
         label_size: Optional[float] = None,
         label_dx: float = 0.0,
         label_dy_above: float = 0.0,
         label_dy_below: float = 0.0,
-        line_width: float = 1.4,
-        head_size: int = 850,
+        line_width: Optional[float] = None,
+        head_size: Optional[int] = None,
         line_gap: Optional[float] = None,
         parallel_sep: float = 13.5,
         parallel_waves: int = 1,
@@ -2410,32 +3300,95 @@ class Canvas:
         semantic_role: Optional[str] = "reaction_arrow",
         tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
-        """Draw a reaction arrow snapped cleanly between two handles or coordinate points."""
+        """Draw a reaction arrow snapped cleanly between two handles or coordinate points.
+
+        Default chemical-flow behavior (`auto_fit_flow=True`): when connecting two horizontal handles,
+        measures the actual width of reagent/condition text above/below and advances the unlocked downstream
+        product if needed so condition text never collides with reactants or products. Set `auto_fit_flow=False`
+        or pass explicit coordinates/locked handles to override freely.
+        """
         explicit_lsz = label_size is not None
         label_size = float(self._default_text_size() if label_size is None else label_size)
-        line_gap = float(line_gap) if line_gap is not None else (14.5 if label_size <= 12.0 else round(label_size * 1.32, 1))
+        bl_cur = max(6.0, float(self.bond_length or 25.2))
+        bl_ratio_g = min(1.0, max(0.50, bl_cur / 25.2))
+        eff_gap = float(gap) if gap is not None else (16.0 if bl_ratio_g >= 0.92 else round(16.0 * bl_ratio_g, 1))
+        if line_width is None:
+            line_width = 1.4 if float(self.line_width or 1.59) >= 1.3 else max(0.65, round(float(self.line_width or 0.8) * 1.1, 2))
+        if head_size is None:
+            bl_ratio = max(0.55, min(1.0, bl_cur / 25.2))
+            head_size = 850 if bl_ratio >= 0.92 else max(520, int(round(850 * bl_ratio)))
+        line_gap = float(line_gap) if line_gap is not None else (round(label_size * 1.28, 1) if label_size < 10.0 else (14.5 if label_size <= 12.0 else round(label_size * 1.32, 1)))
         src_id = src.id if isinstance(src, ItemHandle) else (src.name if isinstance(src, GroupHandle) else None)
         dst_id = dst.id if isinstance(dst, ItemHandle) else (dst.name if isinstance(dst, GroupHandle) else None)
+
+        # Reaction-flow causal spacing: arrow length is naturally governed by its reagent/condition text width
+        if auto_fit_flow and _is_handle(src) and _is_handle(dst):
+            cond_w = 0.0
+            for raw_txt in (above, below):
+                if raw_txt and str(raw_txt).strip():
+                    for ln_s in str(raw_txt).splitlines():
+                        if ln_s.strip():
+                            w_l, _ = measure_rich_spans(
+                                parse_workbench_text(ln_s, default_size=label_size, auto_chem=True),
+                                default_size=label_size,
+                            )
+                            cond_w = max(cond_w, w_l)
+            if paths:
+                for p_ent in paths:
+                    if isinstance(p_ent, dict):
+                        psz = float(p_ent.get("label_size", label_size))
+                        for pk in ("above", "below", "text"):
+                            ptx = p_ent.get(pk)
+                            if ptx and str(ptx).strip():
+                                for ln_s in str(ptx).splitlines():
+                                    if ln_s.strip():
+                                        w_l, _ = measure_rich_spans(
+                                            parse_workbench_text(ln_s, default_size=psz, auto_chem=True),
+                                            default_size=psz,
+                                        )
+                                        cond_w = max(cond_w, w_l)
+            if cond_w > 1.0:
+                cond_pad = max(8.0, 0.55 * bl_cur)
+                need_shaft = cond_w + 2.0 * cond_pad
+                dst_item = getattr(dst, "_item", None)
+                dst_locked = bool(getattr(dst_item, "locked", False)) if dst_item is not None else False
+                if not dst_locked and dst.left >= src.right - 2.0:
+                    cur_shaft = (dst.left - eff_gap) - (src.right + eff_gap)
+                    if cur_shaft < need_shaft - 0.5:
+                        delta_x = need_shaft - cur_shaft
+                        if isinstance(dst, ItemHandle):
+                            dst._item.translate(delta_x, 0.0)
+                        elif isinstance(dst, GroupHandle):
+                            dst.translate(delta_x, 0.0)
+                elif not dst_locked and src.left >= dst.right - 2.0:
+                    cur_shaft = (src.left - eff_gap) - (dst.right + eff_gap)
+                    if cur_shaft < need_shaft - 0.5:
+                        delta_x = need_shaft - cur_shaft
+                        if isinstance(dst, ItemHandle):
+                            dst._item.translate(-delta_x, 0.0)
+                        elif isinstance(dst, GroupHandle):
+                            dst.translate(-delta_x, 0.0)
+
         if _is_handle(src) and _is_handle(dst):
             if dst.left >= src.right - 2.0:
-                x1, x2 = src.right + float(gap), dst.left - float(gap)
+                x1, x2 = src.right + eff_gap, dst.left - eff_gap
                 y1, y2 = src.ring_cy + float(dy_src), dst.ring_cy + float(dy_dst)
             elif src.left >= dst.right - 2.0:
-                x1, x2 = src.left - float(gap), dst.right + float(gap)
+                x1, x2 = src.left - eff_gap, dst.right + eff_gap
                 y1, y2 = src.ring_cy + float(dy_src), dst.ring_cy + float(dy_dst)
             elif dst.top >= src.bottom - 2.0:
-                x1, y1 = src.cx, src.bottom + float(gap)
-                x2, y2 = dst.cx, dst.top - float(gap)
+                x1, y1 = src.cx, src.bottom + eff_gap
+                x2, y2 = dst.cx, dst.top - eff_gap
             else:
-                x1, y1 = src.cx, src.top - float(gap)
-                x2, y2 = dst.cx, dst.bottom + float(gap)
+                x1, y1 = src.cx, src.top - eff_gap
+                x2, y2 = dst.cx, dst.bottom + eff_gap
         elif _is_handle(src):
             x2, y2 = float(dst[0]), float(dst[1])
-            x1 = (src.right + float(gap)) if x2 >= src.cx else (src.left - float(gap))
+            x1 = (src.right + eff_gap) if x2 >= src.cx else (src.left - eff_gap)
             y1 = src.ring_cy + float(dy_src)
         elif _is_handle(dst):
             x1, y1 = float(src[0]), float(src[1])
-            x2 = (dst.left - float(gap)) if x1 <= dst.cx else (dst.right + float(gap))
+            x2 = (dst.left - eff_gap) if x1 <= dst.cx else (dst.right + eff_gap)
             y2 = dst.ring_cy + float(dy_dst)
         else:
             x1, y1 = float(src[0]), float(src[1])
@@ -2563,6 +3516,20 @@ class Canvas:
                     "arrow_style": "Angle",
                     "line_type": "",
                     "shaft_spacing": 260,
+                    "color": col_hex,
+                    "line_width": line_width,
+                    "head_size": head_size,
+                }
+            )
+        elif st in ("resonance", "res", "double_headed", "double_head"):
+            shafts.append(
+                {
+                    "tail": (x1, y1),
+                    "head": (x2, y2),
+                    "head_type": "Full",
+                    "tail_type": "Full",
+                    "arrow_style": "Solid",
+                    "line_type": "",
                     "color": col_hex,
                     "line_width": line_width,
                     "head_size": head_size,
@@ -2754,8 +3721,8 @@ class Canvas:
         pad_x: float = 12.0,
         pad_top: Optional[float] = None,
         pad_bottom: Optional[float] = None,
-        min_arrow: float = 82.0,
-        gap: float = 18.0,
+        min_arrow: Optional[float] = None,
+        gap: Optional[float] = None,
         label_size: Optional[float] = None,
         parallel_sep: float = 13.5,
         semantic_role: Optional[str] = None,
@@ -2787,8 +3754,11 @@ class Canvas:
                         )
                         text_w = max(text_w, w_t)
 
-        arrow_len = max(float(min_arrow), text_w + 32.0)
-        place_gap = arrow_len + 2.0 * float(gap) + (float(pad_x) if bracket else 0.0)
+        bl_s = min(1.0, max(0.50, float(self.bond_length or 25.2) / 25.2))
+        eff_min_arr = float(min_arrow) if min_arrow is not None else (82.0 if bl_s >= 0.92 else round(82.0 * bl_s, 1))
+        eff_gap_s = float(gap) if gap is not None else (18.0 if bl_s >= 0.92 else round(18.0 * bl_s, 1))
+        arrow_len = max(eff_min_arr, text_w + (32.0 if bl_s >= 0.92 else round(24.0 * bl_s, 1)))
+        place_gap = arrow_len + 2.0 * eff_gap_s + (float(pad_x) if bracket else 0.0)
         mol_h = self.place(
             next_mol,
             name=None if bracket else name,
@@ -2817,7 +3787,7 @@ class Canvas:
             style=style,
             paths=paths,
             color=color,
-            gap=gap,
+            gap=eff_gap_s,
             label_size=label_size,
             parallel_sep=parallel_sep,
             name=arrow_name,
@@ -2837,8 +3807,8 @@ class Canvas:
         style: str = "full",
         bend: float = 24.0,
         color: str = "black",
-        line_width: float = 1.35,
-        head_size: int = 800,
+        line_width: Optional[float] = None,
+        head_size: Optional[int] = None,
         name: Optional[str] = None,
         semantic_role: Optional[str] = "curved_arrow",
         tags: Optional[Sequence[str]] = None,
@@ -2850,6 +3820,12 @@ class Canvas:
         L = math.hypot(dx, dy)
         if L < 1e-4:
             raise ValueError("curved_arrow endpoints must be distinct.")
+        eff_lw = float(line_width) if line_width is not None else max(0.58, float(self.line_width or 0.60))
+        if head_size is None:
+            bl_ratio = float(self.bond_length or 25.2) / 25.2
+            eff_hs = 720 if bl_ratio >= 0.92 else max(460, int(round(720 * bl_ratio)))
+        else:
+            eff_hs = int(head_size)
         mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
         # Screen-left normal (points UP on a rightward chord)
         nx, ny = dy / L, -dx / L
@@ -2889,8 +3865,8 @@ class Canvas:
             angular_size=ang_deg,
             head_type=htype,
             color=color,
-            line_width=line_width,
-            head_size=head_size,
+            line_width=eff_lw,
+            head_size=eff_hs,
             name=name,
             item_id=item_id,
             semantic_role=semantic_role,
@@ -2907,9 +3883,104 @@ class Canvas:
         other_xy: Tuple[float, float],
         pad: float,
     ) -> Tuple[float, float]:
-        """Resolve an arc_arrow endpoint: exact (x, y), (arc, t), (mol, site), or handle bbox boundary + pad."""
+        """Resolve an arc/spline endpoint against true whole-compound geometry while preserving full Agent override freedom.
+
+        - Default Mol reference: outer whole-compound convex hull aimed at visual center (never pokes into a
+          compound's interior concavity like a mechanism arrow, and never stops at empty diagonal bbox air).
+        - Agent override dicts:
+            * `{"item": name, "side": "left|right|top|bottom", "offset_bl": ..., "dx_bl": ..., "dy_bl": ...}`
+            * `{"mol": name, "site": ":4"}` (point directly at a specific atom/site)
+            * `{"item": name, "mode": "hull" | "atom" | "bbox"}`
+        """
+        bl = max(8.0, float(self.bond_length or 25.2))
+        ep_mode = "hull"
+        if isinstance(ep, dict):
+            if ep.get("curve") is not None or ep.get("arc") is not None:
+                cname = ep.get("curve") if ep.get("curve") is not None else ep.get("arc")
+                ch = self.resolve(cname)
+                tv = float(ep.get("t", 0.5))
+                pt_c = ch.point(tv)
+                if ep.get("offset_bl") or ep.get("offset"):
+                    off_c = float(ep.get("offset_bl", 0.0)) * bl + float(ep.get("offset", 0.0))
+                    nx_c, ny_c = ch.normal(tv)
+                    pt_c = (pt_c[0] + off_c * nx_c, pt_c[1] + off_c * ny_c)
+                return pt_c
+            if ep.get("site") is not None and (ep.get("mol") is not None or ep.get("item") is not None):
+                mref = ep.get("mol") if ep.get("mol") is not None else ep.get("item")
+                mh = self.resolve(mref)
+                mol_o = getattr(mh, "mol", None)
+                if mol_o is not None:
+                    from ..surgical import _resolve_atom_ref
+
+                    nid = _resolve_atom_ref(self, mh._item, mol_o, ep["site"])
+                    nd = mol_o._nodes[nid]
+                    ax, ay = float(nd["x"]), float(nd["y"])
+                    dx, dy = float(other_xy[0]) - ax, float(other_xy[1]) - ay
+                    ln = math.hypot(dx, dy)
+                    eff_p = float(ep["pad_bl"]) * bl if ep.get("pad_bl") is not None else float(ep.get("pad", pad))
+                    if ln > 1e-4:
+                        return (ax + (dx / ln) * eff_p, ay + (dy / ln) * eff_p)
+                    return (ax, ay)
+            if ep.get("item") is not None or ep.get("mol") is not None:
+                t_ref = ep.get("item") if ep.get("item") is not None else ep.get("mol")
+                if ep.get("side") is not None or ep.get("dx_bl") or ep.get("dy_bl") or ep.get("dx") or ep.get("dy"):
+                    rh = self.resolve(t_ref)
+                    bx0, by0, bx1, by1 = rh.bbox
+                    rcx, rcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                    side_k = str(ep.get("side") or "").strip().lower()
+                    off_pt = float(ep.get("offset_bl", 0.0)) * bl + float(ep.get("offset", 0.0))
+                    if side_k and ep.get("offset_bl") is None and ep.get("offset") is None:
+                        off_pt = float(ep["pad_bl"]) * bl if ep.get("pad_bl") is not None else float(ep.get("pad", pad))
+                    dx_w = float(ep.get("dx_bl", 0.0)) * bl + float(ep.get("dx", 0.0))
+                    dy_w = float(ep.get("dy_bl", 0.0)) * bl + float(ep.get("dy", 0.0))
+                    if side_k in ("right", "e"):
+                        return (bx1 + off_pt + dx_w, rcy + dy_w)
+                    if side_k in ("left", "w"):
+                        return (bx0 - off_pt + dx_w, rcy + dy_w)
+                    if side_k in ("top", "above", "up", "n"):
+                        return (rcx + dx_w, by0 - off_pt + dy_w)
+                    if side_k in ("bottom", "below", "down", "s"):
+                        return (rcx + dx_w, by1 + off_pt + dy_w)
+                    return (rcx + dx_w, rcy + dy_w)
+                ep_mode = str(ep.get("mode") or "hull").strip().lower()
+                ep = t_ref
+
         if _is_handle(ep) or isinstance(ep, str):
             h = self.resolve(ep)
+            raw_it = getattr(h, "_item", None)
+            # 1. Exact circle circumference for sphere nodes
+            if isinstance(raw_it, _SphereItem):
+                cx, cy = float(raw_it.cx), float(raw_it.cy)
+                dx, dy = other_xy[0] - cx, other_xy[1] - cy
+                ln = math.hypot(dx, dy)
+                if ln < 1e-4:
+                    return (cx, cy)
+                rr = float(raw_it.radius) + float(pad)
+                return (cx + (dx / ln) * rr, cy + (dy / ln) * rr)
+            # 2. Whole-compound outer convex hull (default) or explicit atom-silhouette mode aimed at visual center
+            if isinstance(raw_it, _MolItem) and ep_mode != "bbox" and getattr(raw_it.mol, "_nodes", None):
+                bx0, by0, bx1, by1 = h.bbox
+                vcx, vcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                ox, oy = float(other_xy[0]), float(other_xy[1])
+                rx, ry = vcx - ox, vcy - oy
+                if math.hypot(rx, ry) > 1e-4:
+                    eff_pad = max(1.5, float(pad))
+                    dist_fn = raw_it.distance_to_point if ep_mode in ("atom", "sdf", "concave") else raw_it.hull_distance_to_point
+                    if dist_fn(ox, oy) > eff_pad:
+                        steps = 28
+                        prev_s = 0.0
+                        for k in range(1, steps + 1):
+                            sk = k / steps
+                            if dist_fn(ox + rx * sk, oy + ry * sk) <= eff_pad:
+                                lo_s, hi_s = prev_s, sk
+                                for _ in range(14):
+                                    mid_s = 0.5 * (lo_s + hi_s)
+                                    if dist_fn(ox + rx * mid_s, oy + ry * mid_s) <= eff_pad:
+                                        hi_s = mid_s
+                                    else:
+                                        lo_s = mid_s
+                                return (ox + rx * lo_s, oy + ry * lo_s)
+                            prev_s = sk
             bx0, by0, bx1, by1 = h.bbox
             cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
             dx, dy = other_xy[0] - cx, other_xy[1] - cy
@@ -2924,6 +3995,107 @@ class Canvas:
             t_hit = min(tx, ty)
             return (cx + ux * t_hit, cy + uy * t_hit)
         return self._resolve_anchor_xy(ep)
+
+    def _place_clear_curve_label(
+        self,
+        curve_item: Union[_SplineArrowItem, _CurvedArrowItem],
+        label: str,
+        *,
+        label_t: float = 0.5,
+        label_offset: float = 12.0,
+        label_side: str = "outside",
+        label_color: Optional[str] = None,
+        label_size: Optional[float] = None,
+        label_bold: bool = False,
+        fallback_color: str = "#000000",
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Place a label beside any curve using the unified real-geometry clearance model so it never slices through curves or molecules."""
+        l_sz = float(label_size if label_size is not None else self.label_size)
+        l_col = str(label_color if label_color is not None else fallback_color)
+        l_spans = parse_workbench_text(str(label), default_size=l_sz, default_color=l_col, default_bold=bool(label_bold))
+        lbx0, lby0, lbx1, lby1 = measure_rich_bbox(l_spans, 0.0, 0.0, just="Center", default_size=l_sz)
+        hw = 0.5 * max(4.0, lbx1 - lbx0)
+        hh = 0.5 * max(4.0, lby1 - lby0)
+        base_sgn = -1.0 if str(label_side or "outside").strip().lower() in ("inside", "in", "below", "bottom", "right") else 1.0
+
+        # Collect foreground obstacles across the entire canvas
+        obstacles: List[_CanvasItem] = []
+        for it in self._items:
+            role_l = str(getattr(it, "semantic_role", "") or "").lower()
+            if role_l in ("highlight", "glow", "bg", "background", "backdrop", "atom_dot", "marker", "dot"):
+                continue
+            if it.kind == "box" and getattr(it, "layer", "background") == "background":
+                continue
+            obstacles.append(it)
+
+        def _clearance(cx_c: float, cy_c: float) -> float:
+            q = (cx_c - hw, cy_c - hh, cx_c + hw, cy_c + hh)
+            best_d = 1e9
+            for ob in obstacles:
+                d = float(ob.distance_to_box(*q))
+                if d < best_d:
+                    best_d = d
+                    if best_d <= 0.0:
+                        return 0.0
+            return best_d
+
+        def _cand_xy(t_c: float, sgn_c: float, extra_off: float) -> Tuple[float, float]:
+            pt = curve_item.point(t_c)
+            nx, ny = curve_item.normal(t_c)
+            nx *= sgn_c
+            ny *= sgn_c
+            proj_half = abs(nx) * hw + abs(ny) * hh
+            dist = max(float(label_offset), proj_half + 4.0) + extra_off
+            return (pt[0] + nx * dist, pt[1] + ny * dist)
+
+        base_t = max(0.12, min(0.88, float(label_t)))
+        def_xy = _cand_xy(base_t, base_sgn, 0.0)
+        if _clearance(*def_xy) >= 2.8:
+            chosen_xy = def_xy
+        else:
+            t_cands: List[float] = [base_t]
+            for dt in (0.12, -0.12, 0.22, -0.22, 0.30, -0.30):
+                tc = max(0.14, min(0.86, base_t + dt))
+                if all(abs(tc - prev) > 0.03 for prev in t_cands):
+                    t_cands.append(tc)
+            best_xy = def_xy
+            best_score = -1e9
+            found_clear = False
+            for sgn_c in (base_sgn, -base_sgn):
+                side_pen = 0.0 if sgn_c == base_sgn else 14.0
+                for extra_off in (0.0, 5.0, 10.0):
+                    for tc in t_cands:
+                        cxy = _cand_xy(tc, sgn_c, extra_off)
+                        cl = _clearance(*cxy)
+                        move_dist = math.hypot(cxy[0] - def_xy[0], cxy[1] - def_xy[1])
+                        if cl >= 2.8:
+                            score = 1000.0 - move_dist - side_pen * 3.0 - extra_off * 1.5
+                            if score > best_score:
+                                best_score = score
+                                best_xy = cxy
+                                found_clear = True
+                        elif not found_clear:
+                            score = cl * 20.0 - 0.35 * move_dist - side_pen
+                            if score > best_score:
+                                best_score = score
+                                best_xy = cxy
+                if found_clear:
+                    break
+            chosen_xy = best_xy
+
+        return self.text(
+            str(label),
+            at=chosen_xy,
+            size=l_sz,
+            color=l_col,
+            bold=bool(label_bold),
+            just="Center",
+            name=name,
+            semantic_role="arrow_label",
+            tags=tags,
+        )
 
     def arc_arrow(
         self,
@@ -2940,7 +4112,11 @@ class Canvas:
         color: str = "black",
         line_width: float = 1.45,
         head_size: int = 850,
+        head_width: int = 300,
+        head_center_size: int = 750,
         pad: float = 10.0,
+        pad_start: Optional[float] = None,
+        pad_end: Optional[float] = None,
         label: Optional[str] = None,
         label_t: float = 0.5,
         label_offset: float = 14.0,
@@ -2967,8 +4143,10 @@ class Canvas:
         """
         raw_src_xy = self._resolve_anchor_xy(src)
         raw_dst_xy = self._resolve_anchor_xy(dst)
-        x1, y1 = self._resolve_arc_endpoint(src, raw_dst_xy, pad)
-        x2, y2 = self._resolve_arc_endpoint(dst, raw_src_xy, pad)
+        p_start = float(pad if pad_start is None else pad_start)
+        p_end = float(pad if pad_end is None else pad_end)
+        x1, y1 = self._resolve_arc_endpoint(src, raw_dst_xy, p_start)
+        x2, y2 = self._resolve_arc_endpoint(dst, raw_src_xy, p_end)
 
         dx, dy = x2 - x1, y2 - y1
         L = math.hypot(dx, dy)
@@ -2978,19 +4156,89 @@ class Canvas:
         eff_cw = bool(cw)
         if sagitta is not None:
             s_val = float(sagitta)
+            if abs(s_val) < 0.05:
+                return self.arrow(
+                    (x1, y1),
+                    (x2, y2),
+                    above=label if str(label_side or "outside").lower() != "inside" else None,
+                    below=label if str(label_side or "outside").lower() == "inside" else None,
+                    style="dashed" if bool(dashed) else "solid",
+                    color=color,
+                    gap=0.0,
+                    line_width=line_width,
+                    head_size=head_size,
+                    badge=badge,
+                    badge_t=badge_t,
+                    badge_style=badge_style,
+                    badge_fill=badge_fill,
+                    badge_color=badge_color,
+                    badge_border=badge_border,
+                    badge_size=badge_size,
+                    badge_offset=badge_offset,
+                    name=name,
+                    semantic_role=semantic_role,
+                    tags=tags,
+                )
             if s_val < 0.0:
                 eff_cw = not eff_cw
-            h = max(1.0, abs(s_val))
+            h = abs(s_val)
         elif bulge is not None:
             b_val = float(bulge)
+            if abs(b_val) < 1e-4:
+                return self.arrow(
+                    (x1, y1),
+                    (x2, y2),
+                    above=label if str(label_side or "outside").lower() != "inside" else None,
+                    below=label if str(label_side or "outside").lower() == "inside" else None,
+                    style="dashed" if bool(dashed) else "solid",
+                    color=color,
+                    gap=0.0,
+                    line_width=line_width,
+                    head_size=head_size,
+                    badge=badge,
+                    badge_t=badge_t,
+                    badge_style=badge_style,
+                    badge_fill=badge_fill,
+                    badge_color=badge_color,
+                    badge_border=badge_border,
+                    badge_size=badge_size,
+                    badge_offset=badge_offset,
+                    name=name,
+                    semantic_role=semantic_role,
+                    tags=tags,
+                )
             if b_val < 0.0:
                 eff_cw = not eff_cw
-            h = max(1.0, abs(b_val) * L)
+            h = abs(b_val) * L
         else:
             h = max(4.0, 0.18 * L)
 
         mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
         R = (L * L / 4.0 + h * h) / (2.0 * h)
+        # Guard binary CDX 32-bit fixed-point Center3D against near-straight astronomical radii
+        if R > 3500.0:
+            return self.arrow(
+                (x1, y1),
+                (x2, y2),
+                above=label if str(label_side or "outside").lower() != "inside" else None,
+                below=label if str(label_side or "outside").lower() == "inside" else None,
+                style="dashed" if bool(dashed) else "solid",
+                color=color,
+                gap=0.0,
+                line_width=line_width,
+                head_size=head_size,
+                badge=badge,
+                badge_t=badge_t,
+                badge_style=badge_style,
+                badge_fill=badge_fill,
+                badge_color=badge_color,
+                badge_border=badge_border,
+                badge_size=badge_size,
+                badge_offset=badge_offset,
+                name=name,
+                semantic_role=semantic_role,
+                tags=tags,
+            )
         d = R - h
         if eff_cw:
             cx, cy = mx + (-dy / L) * d, my + (dx / L) * d
@@ -3046,14 +4294,17 @@ class Canvas:
             color=color,
             line_width=line_width,
             head_size=head_size,
+            head_width=head_width,
+            head_center_size=head_center_size,
             name=name,
             item_id=item_id,
             semantic_role=semantic_role,
             tags=tags,
         )
 
+        named_badge_specs: List[Dict[str, Any]] = []
         if badge is not None:
-            item.badges = _make_badge_specs(
+            built_badges = _make_badge_specs(
                 badge,
                 default_t=badge_t,
                 default_style=badge_style,
@@ -3065,6 +4316,13 @@ class Canvas:
                 point_fn=item.point,
                 normal_fn=item.normal,
             )
+            inline_badges: List[Dict[str, Any]] = []
+            for bd_s in built_badges:
+                if bd_s.get("name"):
+                    named_badge_specs.append(bd_s)
+                else:
+                    inline_badges.append(bd_s)
+            item.badges = inline_badges
 
         if label is not None and str(label).strip():
             lsz = float(label_size if label_size is not None else self._default_text_size())
@@ -3076,12 +4334,13 @@ class Canvas:
                 default_size=lsz,
             )
             eff_loff = float(label_offset)
-            if item.badges and abs(float(label_t) - float(badge_t)) < 0.22:
-                eff_loff = max(eff_loff, max(float(b["ry"]) for b in item.badges) + 8.0)
-            lx, ly = item.offset_point(label_t, dist=eff_loff, side=label_side)
             nx, ny = item.normal(label_t)
             sgn_n = -1.0 if str(label_side or "outside").strip().lower() in ("inside", "in", "inner") else 1.0
             nx, ny = sgn_n * nx, sgn_n * ny
+            if item.badges and abs(float(label_t) - float(badge_t)) < 0.22:
+                b_proj = max(abs(nx) * float(b["rx"]) + abs(ny) * float(b["ry"]) for b in item.badges)
+                eff_loff = max(eff_loff, b_proj + 7.5)
+            lx, ly = item.offset_point(label_t, dist=eff_loff, side=label_side)
             if nx > 0.35:
                 l_just = "Left"
             elif nx < -0.35:
@@ -3094,7 +4353,433 @@ class Canvas:
         self._items.append(item)
         handle = ItemHandle(item, self)
         self._register_handle(handle, name)
+        # Promote named arc badges to first-class addressable canvas items (zero double-draw!)
+        for nbd in named_badge_specs:
+            st_nb = str(nbd.get("style") or "circle")
+            if st_nb == "circle":
+                self.sphere(
+                    at=(nbd["x"], nbd["y"]),
+                    label=nbd["text"],
+                    radius=max(nbd["rx"], nbd["ry"]),
+                    color=nbd["fill"],
+                    border=nbd.get("border"),
+                    line_width=float(nbd.get("line_width", 0.0 if not nbd.get("border") else 1.0)),
+                    flat=True,
+                    label_color=nbd["color"],
+                    label_size=float(nbd["size"]),
+                    label_bold=bool(nbd.get("bold", True)),
+                    layer="foreground",
+                    name=nbd["name"],
+                    semantic_role="arc_badge",
+                    tags=tags,
+                )
+            else:
+                self.box(
+                    at=(nbd["x"], nbd["y"]),
+                    width=2.0 * float(nbd["rx"]),
+                    height=2.0 * float(nbd["ry"]),
+                    fill=nbd["fill"],
+                    border=nbd.get("border"),
+                    line_width=float(nbd.get("line_width", 0.0 if not nbd.get("border") else 1.0)),
+                    rounded=True,
+                    corner_radius=280 if st_nb == "round_square" else 900,
+                    layer="foreground",
+                    label=nbd["text"],
+                    label_pos="center",
+                    label_color=nbd["color"],
+                    label_size=float(nbd["size"]),
+                    label_bold=bool(nbd.get("bold", True)),
+                    name=nbd["name"],
+                    semantic_role="arc_badge",
+                    tags=tags,
+                )
         return handle
+
+    def _place_outer_species_at_tip(
+        self,
+        spec: Any,
+        tip_xy: Tuple[float, float],
+        out_dir: Tuple[float, float],
+        *,
+        pad: float = 7.5,
+        color: str = "black",
+        font: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Auto-dock a text label or Mol neatly just outside an arc tip along `out_dir`."""
+        ox, oy = float(out_dir[0]), float(out_dir[1])
+        olen = math.hypot(ox, oy)
+        ux, uy = (ox / olen, oy / olen) if olen > 1e-6 else (1.0, 0.0)
+        if isinstance(spec, Mol):
+            bb = spec.visual_bbox()
+            mw, mh = bb[2] - bb[0], bb[3] - bb[1]
+            cx = tip_xy[0] + ux * (pad + 0.5 * mw)
+            cy = tip_xy[1] + uy * (pad + 0.5 * mh)
+            return self.place(spec, at=(cx, cy), tags=tags)
+        txt = str(spec).strip()
+        sz = max(10.0, self._default_text_size() * 0.96)
+        sp = parse_workbench_text(txt, default_color=normalize_hex_color(color), default_size=sz)
+        tbb = measure_rich_bbox(sp, 0.0, 0.0, default_size=sz)
+        tw, th = tbb[2] - tbb[0], tbb[3] - tbb[1]
+        cx = tip_xy[0] + ux * (pad + 0.5 * tw)
+        cy = tip_xy[1] + uy * (pad + 0.5 * th)
+        return self.text(
+            txt,
+            at=(cx, cy + 0.32 * sz),
+            just="Center",
+            size=sz,
+            color=color,
+            font=font,
+            semantic_role="cycle_branch_species",
+            tags=tags,
+        )
+
+    def _is_existing_endpoint(self, ref: Any) -> bool:
+        if _is_handle(ref):
+            return True
+        if isinstance(ref, (tuple, list)) and len(ref) == 2 and all(isinstance(v, (int, float)) for v in ref):
+            return True
+        if isinstance(ref, str) and (ref.strip() in self._named or ref.strip() in self._by_id):
+            return True
+        if isinstance(ref, dict) and any(ref.get(k) is not None for k in ("item", "mol", "curve", "arc")):
+            return True
+        return False
+
+    def spline_arrow(
+        self,
+        waypoints: Sequence[Any],
+        *,
+        start_tangent: Optional[Tuple[float, float]] = None,
+        end_tangent: Optional[Tuple[float, float]] = None,
+        match_start_tangent: bool = True,
+        match_end_tangent: bool = True,
+        tangent_scale: float = 0.42,
+        tension: float = 0.5,
+        style: str = "full",
+        arrowhead: Optional[str] = None,
+        tail_head: str = "",
+        dashed: bool = False,
+        color: str = "black",
+        line_width: float = 1.25,
+        head_size: int = 800,
+        head_width: int = 300,
+        head_center_size: int = 750,
+        pad: float = 8.0,
+        pad_start: Optional[float] = None,
+        pad_end: Optional[float] = None,
+        label: Optional[str] = None,
+        label_t: float = 0.5,
+        label_offset: float = 12.0,
+        label_side: str = "outside",
+        label_color: Optional[str] = None,
+        label_size: Optional[float] = None,
+        label_bold: bool = False,
+        badge: Optional[Union[str, Dict[str, Any], Sequence[Any]]] = None,
+        badge_t: float = 0.5,
+        badge_style: str = "circle",
+        badge_fill: str = "#111827",
+        badge_color: str = "#FFFFFF",
+        badge_border: Optional[str] = None,
+        badge_size: float = 9.5,
+        badge_offset: float = 0.0,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "spline_arrow",
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Draw a first-class native cubic-Bezier / centripetal Catmull-Rom arrow (_SplineArrowItem).
+
+        Supports:
+          - Semantic waypoints: canvas item names, `(x, y)` coordinates, item-relative dicts
+            `{"item": "badge_B", "side": "right", "offset_bl": 0.25}`, OR curve-anchor dicts
+            `{"curve": "sp_main", "t": 0.35}` (automatically snapping point + tangent for 0.00 deg merge/fork!).
+          - Full `.point(t)`, `.tangent(t)`, `.normal(t)` queries so `Canvas.branch_at` or another
+            `spline_arrow` can branch from or merge seamlessly into this spline!
+          - Native ChemDraw `<curve CurvePoints="..." ArrowheadHead="..."/>` export in CDXML & CDX.
+        """
+        if len(waypoints) < 2:
+            raise ValueError("Canvas.spline_arrow requires at least 2 waypoints.")
+        bl = max(8.0, float(self.bond_length or 25.2))
+
+        def _resolve_wp(wp: Any) -> Tuple[Tuple[float, float], Optional[Tuple[float, float]]]:
+            if isinstance(wp, dict) and (wp.get("curve") is not None or wp.get("arc") is not None):
+                cname = wp.get("curve") if wp.get("curve") is not None else wp.get("arc")
+                ch = self.resolve(cname)
+                t_val = float(wp.get("t", 0.5))
+                pt_c = ch.point(t_val)
+                tan_c = ch.tangent(t_val)
+                if wp.get("offset_bl") or wp.get("offset"):
+                    off_c = float(wp.get("offset_bl", 0.0)) * bl + float(wp.get("offset", 0.0))
+                    nx_c, ny_c = ch.normal(t_val)
+                    pt_c = (pt_c[0] + off_c * nx_c, pt_c[1] + off_c * ny_c)
+                if wp.get("reverse_tangent"):
+                    tan_c = (-tan_c[0], -tan_c[1])
+                return pt_c, tan_c
+            if isinstance(wp, dict) and wp.get("item") is not None:
+                ref_h = self.resolve(wp["item"])
+                bx0, by0, bx1, by1 = ref_h.bbox
+                rcx, rcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                side_k = str(wp.get("side") or "").strip().lower()
+                off_pt = float(wp.get("offset_bl", 0.0)) * bl + float(wp.get("offset", 0.0))
+                if side_k and wp.get("offset_bl") is None and wp.get("offset") is None:
+                    if wp.get("pad_bl") is not None:
+                        off_pt = float(wp["pad_bl"]) * bl
+                    elif wp.get("pad") is not None:
+                        off_pt = float(wp["pad"])
+                dx_w = float(wp.get("dx_bl", 0.0)) * bl + float(wp.get("dx", 0.0))
+                dy_w = float(wp.get("dy_bl", 0.0)) * bl + float(wp.get("dy", 0.0))
+                if side_k in ("right", "e"):
+                    return (bx1 + off_pt + dx_w, rcy + dy_w), None
+                if side_k in ("left", "w"):
+                    return (bx0 - off_pt + dx_w, rcy + dy_w), None
+                if side_k in ("top", "above", "up", "n"):
+                    return (rcx + dx_w, by0 - off_pt + dy_w), None
+                if side_k in ("bottom", "below", "down", "s"):
+                    return (rcx + dx_w, by1 + off_pt + dy_w), None
+                return (rcx + dx_w, rcy + dy_w), None
+            return self._resolve_anchor_xy(wp), None
+
+        resolved_wps = [_resolve_wp(w) for w in waypoints]
+        raw_pts = [p for p, _ in resolved_wps]
+        wp_tans = [tn for _, tn in resolved_wps]
+        p_s = float(pad if pad_start is None else pad_start)
+        p_e = float(pad if pad_end is None else pad_end)
+        pts = list(raw_pts)
+        if not isinstance(waypoints[0], (tuple, list, dict)):
+            pts[0] = self._resolve_arc_endpoint(waypoints[0], raw_pts[1], p_s)
+        if not isinstance(waypoints[-1], (tuple, list, dict)):
+            pts[-1] = self._resolve_arc_endpoint(waypoints[-1], raw_pts[-2], p_e)
+
+        # Auto-inherit curve tangents when start/end waypoint anchors onto another curve (prevent foldback)
+        eff_st_tan = start_tangent
+        if eff_st_tan is None and match_start_tangent and wp_tans[0] is not None:
+            st0 = wp_tans[0]
+            d0x, d0y = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+            eff_st_tan = st0 if (st0[0] * d0x + st0[1] * d0y) >= -1e-4 else (-st0[0], -st0[1])
+        eff_et_tan = end_tangent
+        if eff_et_tan is None and match_end_tangent and wp_tans[-1] is not None:
+            et0 = wp_tans[-1]
+            dnx, dny = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+            eff_et_tan = et0 if (et0[0] * dnx + et0[1] * dny) >= -1e-4 else (-et0[0], -et0[1])
+
+        segs: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+        if len(pts) == 2:
+            p0, p3 = pts[0], pts[1]
+            dx_s, dy_s = p3[0] - p0[0], p3[1] - p0[1]
+            L_s = max(1e-4, math.hypot(dx_s, dy_s))
+            ux_s, uy_s = dx_s / L_s, dy_s / L_s
+            k_t = max(0.15, min(0.75, float(tangent_scale))) * L_s
+            if eff_st_tan is not None and eff_et_tan is not None:
+                st_l0 = max(1e-6, math.hypot(eff_st_tan[0], eff_st_tan[1]))
+                et_l0 = max(1e-6, math.hypot(eff_et_tan[0], eff_et_tan[1]))
+                stx0, sty0 = eff_st_tan[0] / st_l0, eff_st_tan[1] / st_l0
+                etx0, ety0 = eff_et_tan[0] / et_l0, eff_et_tan[1] / et_l0
+                # For parallel S-curves, clamp handle length to projected axial span so handles never cross into a vertical Z-kink
+                if (stx0 * etx0 + sty0 * ety0) > 0.85:
+                    axial_proj = dx_s * stx0 + dy_s * sty0
+                    if axial_proj > 4.0:
+                        k_t = min(k_t, 0.56 * axial_proj)
+            if eff_st_tan is not None:
+                st_l = max(1e-6, math.hypot(eff_st_tan[0], eff_st_tan[1]))
+                stx, sty = eff_st_tan[0] / st_l, eff_st_tan[1] / st_l
+                c1 = (p0[0] + stx * k_t, p0[1] + sty * k_t)
+            else:
+                c1 = None  # fill after c2 if end_tangent is locked
+            if eff_et_tan is not None:
+                et_l = max(1e-6, math.hypot(eff_et_tan[0], eff_et_tan[1]))
+                etx, ety = eff_et_tan[0] / et_l, eff_et_tan[1] / et_l
+                c2 = (p3[0] - etx * k_t, p3[1] - ety * k_t)
+            else:
+                c2 = None
+            if c1 is None and c2 is None:
+                c1 = (p0[0] + ux_s * (0.33 * L_s), p0[1] + uy_s * (0.33 * L_s))
+                c2 = (p3[0] - ux_s * (0.33 * L_s), p3[1] - uy_s * (0.33 * L_s))
+            elif c1 is None and c2 is not None:
+                vx1, vy1 = c2[0] - p0[0], c2[1] - p0[1]
+                v1_l = max(1e-6, math.hypot(vx1, vy1))
+                c1 = (p0[0] + (vx1 / v1_l) * (0.36 * L_s), p0[1] + (vy1 / v1_l) * (0.36 * L_s))
+            elif c2 is None and c1 is not None:
+                vx2, vy2 = p3[0] - c1[0], p3[1] - c1[1]
+                v2_l = max(1e-6, math.hypot(vx2, vy2))
+                c2 = (p3[0] - (vx2 / v2_l) * (0.36 * L_s), p3[1] - (vy2 / v2_l) * (0.36 * L_s))
+            segs.append((p0, c1, c2, p3))
+        else:
+            # Global C2 minimum-bending-energy Natural/Clamped Cubic Spline (chord-length parameterized)
+            # Eliminates Catmull-Rom S-wiggles on uneven waypoints and reproduces physical draftsman spline fairness!
+            alpha_cr = max(0.25, min(1.0, float(tension)))
+            n_w = len(pts)
+            h_seg: List[float] = []
+            for i in range(n_w - 1):
+                dist_i = max(1e-3, math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]))
+                h_seg.append(dist_i ** alpha_cr)
+
+            def _solve_c2_derivatives(vals: List[float], d0_lock: Optional[float], dn_lock: Optional[float]) -> List[float]:
+                # Solve tridiagonal system A * m = rhs for C2-continuous first derivatives m[0..n_w-1]
+                a_sub = [0.0] * n_w
+                b_diag = [0.0] * n_w
+                c_sup = [0.0] * n_w
+                rhs = [0.0] * n_w
+                if d0_lock is not None:
+                    b_diag[0] = 1.0
+                    rhs[0] = d0_lock
+                else:
+                    # Natural boundary (second derivative = 0 at start)
+                    b_diag[0] = 2.0
+                    c_sup[0] = 1.0
+                    rhs[0] = 3.0 * (vals[1] - vals[0]) / h_seg[0]
+                for i in range(1, n_w - 1):
+                    h0, h1 = h_seg[i - 1], h_seg[i]
+                    a_sub[i] = 1.0 / h0
+                    b_diag[i] = 2.0 * (1.0 / h0 + 1.0 / h1)
+                    c_sup[i] = 1.0 / h1
+                    rhs[i] = 3.0 * ((vals[i] - vals[i - 1]) / (h0 * h0) + (vals[i + 1] - vals[i]) / (h1 * h1))
+                if dn_lock is not None:
+                    b_diag[-1] = 1.0
+                    rhs[-1] = dn_lock
+                else:
+                    # Natural boundary (second derivative = 0 at end)
+                    a_sub[-1] = 1.0
+                    b_diag[-1] = 2.0
+                    rhs[-1] = 3.0 * (vals[-1] - vals[-2]) / h_seg[-1]
+                # Thomas algorithm forward sweep + back substitution
+                for i in range(1, n_w):
+                    w_t = a_sub[i] / max(1e-12, b_diag[i - 1])
+                    b_diag[i] -= w_t * c_sup[i - 1]
+                    rhs[i] -= w_t * rhs[i - 1]
+                m_sol = [0.0] * n_w
+                m_sol[-1] = rhs[-1] / max(1e-12, b_diag[-1])
+                for i in range(n_w - 2, -1, -1):
+                    m_sol[i] = (rhs[i] - c_sup[i] * m_sol[i + 1]) / max(1e-12, b_diag[i])
+                return m_sol
+
+            d0x_l: Optional[float] = None
+            d0y_l: Optional[float] = None
+            if eff_st_tan is not None:
+                stl = max(1e-6, math.hypot(eff_st_tan[0], eff_st_tan[1]))
+                sec0 = math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]) / h_seg[0]
+                d0x_l, d0y_l = eff_st_tan[0] / stl * sec0, eff_st_tan[1] / stl * sec0
+            dnx_l: Optional[float] = None
+            dny_l: Optional[float] = None
+            if eff_et_tan is not None:
+                etl = max(1e-6, math.hypot(eff_et_tan[0], eff_et_tan[1]))
+                secn = math.hypot(pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]) / h_seg[-1]
+                dnx_l, dny_l = eff_et_tan[0] / etl * secn, eff_et_tan[1] / etl * secn
+
+            mx_sol = _solve_c2_derivatives([p[0] for p in pts], d0x_l, dnx_l)
+            my_sol = _solve_c2_derivatives([p[1] for p in pts], d0y_l, dny_l)
+            m_tan = list(zip(mx_sol, my_sol))
+            for i in range(1, n_w - 1):
+                wp_i = waypoints[i]
+                if isinstance(wp_i, dict) and bool(wp_i.get("match_tangent", False)) and wp_tans[i] is not None:
+                    wt = wp_tans[i]
+                    ch_dx, ch_dy = pts[i + 1][0] - pts[i - 1][0], pts[i + 1][1] - pts[i - 1][1]
+                    if (wt[0] * ch_dx + wt[1] * ch_dy) < 0.0:
+                        wt = (-wt[0], -wt[1])
+                    spd = math.hypot(m_tan[i][0], m_tan[i][1])
+                    m_tan[i] = (wt[0] * spd, wt[1] * spd)
+            for i in range(n_w - 1):
+                dti = h_seg[i]
+                p0, p3 = pts[i], pts[i + 1]
+                c1 = (p0[0] + m_tan[i][0] * (dti / 3.0), p0[1] + m_tan[i][1] * (dti / 3.0))
+                c2 = (p3[0] - m_tan[i + 1][0] * (dti / 3.0), p3[1] - m_tan[i + 1][1] * (dti / 3.0))
+                segs.append((p0, c1, c2, p3))
+
+        st_l = str(style or "full").strip().lower()
+        if arrowhead is not None:
+            ah_l = str(arrowhead).strip().lower()
+            if ah_l in ("", "none", "off", "false"):
+                htype = "None"
+            elif ah_l in ("halfleft", "half_left", "fishhook_left"):
+                htype = "HalfLeft"
+            elif ah_l in ("halfright", "half_right", "fishhook_right"):
+                htype = "HalfRight"
+            else:
+                htype = "Full"
+        elif st_l in ("none", "plain", "no_head"):
+            htype = "None"
+        elif st_l in ("fishhook_left", "half_left", "halfleft"):
+            htype = "HalfLeft"
+        elif st_l in ("fishhook_right", "half_right", "halfright"):
+            htype = "HalfRight"
+        else:
+            htype = "Full"
+
+        eff_dashed = bool(dashed) or ("dash" in st_l)
+        sp_name = name or f"spline_arrow_{len(self._items) + 1}"
+        item_id = self._alloc_item_id("spline_arrow", sp_name)
+        item = _SplineArrowItem(
+            segs,
+            head_type=htype,
+            tail_type=str(tail_head or ""),
+            dashed=eff_dashed,
+            color=color,
+            line_width=line_width,
+            head_size=head_size,
+            head_width=head_width,
+            head_center_size=head_center_size,
+            name=sp_name,
+            item_id=item_id,
+            semantic_role=semantic_role,
+            tags=tags,
+        )
+        self._items.append(item)
+        h = ItemHandle(item, self)
+        self._register_handle(h, sp_name)
+
+        if label:
+            self._place_clear_curve_label(
+                item,
+                str(label),
+                label_t=label_t,
+                label_offset=label_offset,
+                label_side=label_side,
+                label_color=label_color,
+                label_size=label_size,
+                label_bold=label_bold,
+                fallback_color=color,
+                name=f"{sp_name}_label",
+                tags=tags,
+            )
+
+        if badge is not None:
+            built_badges = _make_badge_specs(
+                badge,
+                default_t=badge_t,
+                default_style=badge_style,
+                default_fill=badge_fill,
+                default_color=badge_color,
+                default_border=badge_border,
+                default_size=badge_size,
+                default_offset=badge_offset,
+                point_fn=item.point,
+                normal_fn=item.normal,
+            )
+            for bsp in built_badges:
+                b_st = str(bsp.get("style", "round_square")).lower()
+                b_is_circle = b_st == "circle"
+                b_rx = float(bsp.get("rx", 9.5))
+                b_ry = float(bsp.get("ry", 10.5))
+                b_cr = 280 if b_st in ("round_square", "round_rect", "square_round") else (420 if b_st == "pill" else 0)
+                self.box(
+                    at=(float(bsp["x"]), float(bsp["y"])),
+                    width=2.0 * b_rx,
+                    height=2.0 * b_ry,
+                    shape="oval" if b_is_circle else "rect",
+                    fill=str(bsp.get("fill", "#111827")),
+                    border=bsp.get("border"),
+                    line_width=1.0 if bsp.get("border") else 0.0,
+                    rounded=b_cr > 0,
+                    corner_radius=b_cr,
+                    layer="foreground",
+                    label=str(bsp.get("text", "")),
+                    label_pos="center",
+                    label_color=str(bsp.get("color", "#FFFFFF")),
+                    label_size=float(bsp.get("size", 11.0)),
+                    label_bold=bool(bsp.get("bold", False)),
+                    name=str(bsp["name"]) if bsp.get("name") else f"{sp_name}_badge",
+                    semantic_role="cycle_badge",
+                    tags=tags,
+                )
+        return h
 
     def branch_at(
         self,
@@ -3109,16 +4794,24 @@ class Canvas:
         sagitta: Optional[float] = None,
         bulge: Optional[float] = None,
         cw: Optional[bool] = None,
+        strict_tangent: bool = True,
+        max_bulge: float = 0.38,
+        arm_len: Optional[float] = None,
+        side: str = "outside",
         style: str = "full",
         arrowhead: Optional[str] = None,
         dashed: bool = False,
         color: Optional[str] = None,
         line_width: Optional[float] = None,
         head_size: Optional[int] = None,
-        pad: float = 10.0,
+        head_width: Optional[int] = None,
+        head_center_size: Optional[int] = None,
+        curve_mode: str = "auto",
+        tangent_scale: float = 0.42,
+        pad: float = 8.0,
         label: Optional[str] = None,
         label_t: float = 0.5,
-        label_offset: float = 14.0,
+        label_offset: float = 12.0,
         label_side: str = "outside",
         label_color: Optional[str] = None,
         label_size: Optional[float] = None,
@@ -3135,17 +4828,20 @@ class Canvas:
         semantic_role: Optional[str] = "cycle_branch",
         tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
-        """Create a 0.00 pt coincident circular branch exiting from or entering `arc` at parameter `t` in [0, 1].
+        """Create a 0.00 pt coincident, G1 tangent-continuous circular branch exiting or entering an arc or straight arrow.
 
-        When `cw` is omitted, automatically picks the tangent-aligned curvature side so the branch peels
-        off or merges smoothly with the parent arc's tangent vector at `arc.point(t)`.
+        Solves the exact tangent-matched circle (`h = (L / 2) * tan(|alpha| / 2)`) so the branch peels off
+        or merges with 0.00 deg kink against the parent tangent vector at `arc.point(t)`.
         """
         arc_h = self.resolve(arc)
-        if not isinstance(arc_h, ItemHandle) or not isinstance(arc_h._item, _CurvedArrowItem):
-            raise TypeError(f"Canvas.branch_at expects an arc_arrow/curved_arrow handle, got {arc!r}.")
-        parent_it: _CurvedArrowItem = arc_h._item
+        if not isinstance(arc_h, ItemHandle) or not isinstance(arc_h._item, (_CurvedArrowItem, _SplineArrowItem, _ArrowItem)):
+            raise TypeError(f"Canvas.branch_at expects an arc_arrow, spline_arrow, or arrow handle, got {arc!r}.")
+        parent_it = arc_h._item
         p_junc = parent_it.point(float(t))
         tx, ty = parent_it.tangent(float(t))
+        nx, ny = parent_it.normal(float(t))
+        if str(side or "outside").strip().lower() in ("inside", "in", "below", "bottom"):
+            nx, ny = -nx, -ny
 
         eff_to = to if to is not None else dst
         eff_from = from_pt if from_pt is not None else src
@@ -3171,20 +4867,108 @@ class Canvas:
         eff_col = color if color is not None else parent_it.color
         eff_lw = float(line_width if line_width is not None else parent_it.line_width)
         eff_hs = int(head_size if head_size is not None else parent_it.head_size)
+        eff_hw = int(head_width if head_width is not None else getattr(parent_it, "head_width", 300))
+        eff_hcs = int(head_center_size if head_center_size is not None else getattr(parent_it, "head_center_size", 750))
+        eff_arm = float(arm_len if arm_len is not None else self.metrics.pt(1.95))
+        cmode_l = str(curve_mode or "auto").strip().lower()
 
         if is_exit:
-            target_xy = self._resolve_arc_endpoint(eff_to, p_junc, pad)
-            if cw is None:
-                dx, dy = target_xy[0] - p_junc[0], target_xy[1] - p_junc[1]
-                eff_cw = (tx * dy - ty * dx) >= 0.0
+            if self._is_existing_endpoint(eff_to):
+                # Aim from the tangent-evolved control point so curved exits land on the facing side
+                # of a whole compound rather than diving down onto its top edge from above.
+                raw_t = self._resolve_arc_endpoint(eff_to, p_junc, 0.0)
+                dx0, dy0 = raw_t[0] - p_junc[0], raw_t[1] - p_junc[1]
+                L0 = math.hypot(dx0, dy0)
+                etx, ety = (tx, ty) if (tx * dx0 + ty * dy0) >= -0.15 * max(L0, 1e-4) else (-tx, -ty)
+                k_app = max(0.25, min(0.55, float(tangent_scale))) * L0
+                app_ref = (p_junc[0] + etx * k_app, p_junc[1] + ety * k_app) if L0 > 4.0 else p_junc
+                target_xy = self._resolve_arc_endpoint(eff_to, app_ref, pad)
             else:
-                eff_cw = bool(cw)
+                # Auto-dock unplaced label/Mol at golden 41 deg peel-off point outside the arc
+                target_xy = (
+                    p_junc[0] + 0.80 * eff_arm * tx + 0.72 * eff_arm * nx,
+                    p_junc[1] + 0.80 * eff_arm * ty + 0.72 * eff_arm * ny,
+                )
+                self._place_outer_species_at_tip(
+                    eff_to,
+                    target_xy,
+                    (0.55 * tx + 0.84 * nx, 0.55 * ty + 0.84 * ny),
+                    pad=pad,
+                    color=eff_col,
+                    tags=tags,
+                )
+            dx, dy = target_xy[0] - p_junc[0], target_xy[1] - p_junc[1]
+            L = math.hypot(dx, dy)
+            ux, uy = (dx / L, dy / L) if L > 1e-6 else (tx, ty)
+            dot_exit = tx * ux + ty * uy
+            # Signed angle from parent tangent T to chord u (y-down: >0 means CW)
+            alpha = math.atan2(tx * uy - ty * ux, dot_exit)
+            eff_cw = (alpha >= 0.0) if cw is None else bool(cw)
+            user_shape_exit = (sagitta is not None or bulge is not None)
+            eff_sag = sagitta
+            eff_bulge = bulge
+            if eff_bulge is not None and float(eff_bulge) < 0.0 and cw is None:
+                eff_cw = not eff_cw
+                eff_bulge = abs(float(eff_bulge))
+            if not user_shape_exit:
+                a_abs = abs(alpha)
+                if a_abs < math.radians(3.0):
+                    eff_sag = 0.0
+                elif not strict_tangent:
+                    eff_sag = min(0.20 * L, float(max_bulge) * L)
+                else:
+                    eff_sag = min(0.5 * L * math.tan(0.5 * min(a_abs, math.radians(102.0))), float(max_bulge) * L)
             eff_ah = arrowhead if arrowhead is not None else "Full"
+            use_bezier_exit = (
+                cmode_l in ("bezier", "cubic", "spline", "smooth")
+                or (
+                    cmode_l == "auto"
+                    and strict_tangent
+                    and not user_shape_exit
+                    and (abs(alpha) > math.radians(52.0) or dot_exit < -0.15)
+                )
+            )
+            if use_bezier_exit:
+                # Choose the tangent sign along the parent arc that aligns with the exit chord
+                # so reverse-flow junctions (e.g. exiting downward from an upward arc) stay 0.00 deg tangent without folding back.
+                exit_tan = (tx, ty) if dot_exit >= -0.15 else (-tx, -ty)
+                return self.spline_arrow(
+                    [p_junc, target_xy],
+                    start_tangent=exit_tan,
+                    tangent_scale=tangent_scale,
+                    style=style,
+                    arrowhead=eff_ah,
+                    dashed=dashed,
+                    color=eff_col,
+                    line_width=eff_lw,
+                    head_size=eff_hs,
+                    head_width=eff_hw,
+                    head_center_size=eff_hcs,
+                    pad=0.0,
+                    label=label,
+                    label_t=label_t,
+                    label_offset=label_offset,
+                    label_side=label_side,
+                    label_color=label_color,
+                    label_size=label_size,
+                    label_bold=label_bold,
+                    badge=badge,
+                    badge_t=badge_t,
+                    badge_style=badge_style,
+                    badge_fill=badge_fill,
+                    badge_color=badge_color,
+                    badge_border=badge_border,
+                    badge_size=badge_size,
+                    badge_offset=badge_offset,
+                    name=name,
+                    semantic_role=semantic_role,
+                    tags=tags,
+                )
             return self.arc_arrow(
                 p_junc,
                 target_xy,
-                sagitta=sagitta,
-                bulge=bulge,
+                sagitta=eff_sag,
+                bulge=eff_bulge,
                 cw=eff_cw,
                 style=style,
                 arrowhead=eff_ah,
@@ -3192,6 +4976,8 @@ class Canvas:
                 color=eff_col,
                 line_width=eff_lw,
                 head_size=eff_hs,
+                head_width=eff_hw,
+                head_center_size=eff_hcs,
                 pad=0.0,
                 label=label,
                 label_t=label_t,
@@ -3213,18 +4999,94 @@ class Canvas:
                 tags=tags,
             )
 
-        start_xy = self._resolve_arc_endpoint(eff_from, p_junc, pad)
-        if cw is None:
-            dx, dy = p_junc[0] - start_xy[0], p_junc[1] - start_xy[1]
-            eff_cw = (dx * ty - dy * tx) >= 0.0
+        if self._is_existing_endpoint(eff_from):
+            raw_s = self._resolve_arc_endpoint(eff_from, p_junc, 0.0)
+            dx0, dy0 = p_junc[0] - raw_s[0], p_junc[1] - raw_s[1]
+            L0 = math.hypot(dx0, dy0)
+            ntx, nty = (tx, ty) if (tx * dx0 + ty * dy0) >= -0.15 * max(L0, 1e-4) else (-tx, -ty)
+            k_app = max(0.25, min(0.55, float(tangent_scale))) * L0
+            dep_ref = (p_junc[0] - ntx * k_app, p_junc[1] - nty * k_app) if L0 > 4.0 else p_junc
+            start_xy = self._resolve_arc_endpoint(eff_from, dep_ref, pad)
         else:
-            eff_cw = bool(cw)
+            start_xy = (
+                p_junc[0] - 0.80 * eff_arm * tx + 0.72 * eff_arm * nx,
+                p_junc[1] - 0.80 * eff_arm * ty + 0.72 * eff_arm * ny,
+            )
+            self._place_outer_species_at_tip(
+                eff_from,
+                start_xy,
+                (-0.55 * tx + 0.84 * nx, -0.55 * ty + 0.84 * ny),
+                pad=pad,
+                color=eff_col,
+                tags=tags,
+            )
+        dx, dy = p_junc[0] - start_xy[0], p_junc[1] - start_xy[1]
+        L = math.hypot(dx, dy)
+        ux, uy = (dx / L, dy / L) if L > 1e-6 else (tx, ty)
+        dot_enter = ux * tx + uy * ty
+        # Signed angle from chord u to target end-tangent T (y-down: >0 means CW)
+        beta = math.atan2(ux * ty - uy * tx, dot_enter)
+        eff_cw = (beta >= 0.0) if cw is None else bool(cw)
+        user_shape_enter = (sagitta is not None or bulge is not None)
+        eff_sag = sagitta
+        eff_bulge = bulge
+        if not user_shape_enter:
+            b_abs = abs(beta)
+            if b_abs < math.radians(3.0):
+                eff_sag = 0.0
+            elif not strict_tangent:
+                eff_sag = min(0.20 * L, float(max_bulge) * L)
+            else:
+                eff_sag = min(0.5 * L * math.tan(0.5 * min(b_abs, math.radians(102.0))), float(max_bulge) * L)
         eff_ah = arrowhead if arrowhead is not None else "None"
+        use_bezier_enter = (
+            cmode_l in ("bezier", "cubic", "spline", "smooth")
+            or (
+                cmode_l == "auto"
+                and strict_tangent
+                and not user_shape_enter
+                and (abs(beta) > math.radians(52.0) or dot_enter < -0.15)
+            )
+        )
+        if use_bezier_enter:
+            enter_tan = (tx, ty) if dot_enter >= -0.15 else (-tx, -ty)
+            return self.spline_arrow(
+                [start_xy, p_junc],
+                end_tangent=enter_tan,
+                tangent_scale=tangent_scale,
+                style=style,
+                arrowhead=eff_ah,
+                dashed=dashed,
+                color=eff_col,
+                line_width=eff_lw,
+                head_size=eff_hs,
+                head_width=eff_hw,
+                head_center_size=eff_hcs,
+                pad=0.0,
+                label=label,
+                label_t=label_t,
+                label_offset=label_offset,
+                label_side=label_side,
+                label_color=label_color,
+                label_size=label_size,
+                label_bold=label_bold,
+                badge=badge,
+                badge_t=badge_t,
+                badge_style=badge_style,
+                badge_fill=badge_fill,
+                badge_color=badge_color,
+                badge_border=badge_border,
+                badge_size=badge_size,
+                badge_offset=badge_offset,
+                name=name,
+                semantic_role=semantic_role,
+                tags=tags,
+            )
         return self.arc_arrow(
             start_xy,
             p_junc,
-            sagitta=sagitta,
-            bulge=bulge,
+            sagitta=eff_sag,
+            bulge=eff_bulge,
             cw=eff_cw,
             style=style,
             arrowhead=eff_ah,
@@ -3232,6 +5094,8 @@ class Canvas:
             color=eff_col,
             line_width=eff_lw,
             head_size=eff_hs,
+            head_width=eff_hw,
+            head_center_size=eff_hcs,
             pad=0.0,
             label=label,
             label_t=label_t,
@@ -3252,6 +5116,520 @@ class Canvas:
             semantic_role=semantic_role,
             tags=tags,
         )
+
+    def reaction_junction(
+        self,
+        inputs: Sequence[Any],
+        outputs: Sequence[Any],
+        *,
+        hub: Any = None,
+        flow_dir: Optional[Union[str, float, Tuple[float, float]]] = None,
+        hub_ratio: float = 0.46,
+        stem_len: float = 0.0,
+        end_style: str = "fan",
+        tangent_scale: Optional[float] = None,
+        tension: float = 0.5,
+        color: str = "#000000",
+        line_width: Optional[float] = None,
+        head_size: int = 780,
+        head_width: int = 240,
+        head_center_size: int = 560,
+        pad: float = 7.0,
+        in_arrowhead: str = "None",
+        out_arrowhead: str = "Full",
+        dashed: bool = False,
+        name: Optional[str] = None,
+        semantic_role: Optional[str] = "reaction_junction",
+        tags: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Build a zero-crossing, G1 tangent-continuous N-in -> M-out reaction merge/fork junction.
+
+        Covers convergent merges (N-in -> 1-out), divergent forks (1-in -> M-out), and
+        dual-substrate competitive pathways (N-in -> M-out) with a single shared tangent vector
+        at the merge/split hub so every incoming and outgoing curve flows smoothly without kinks,
+        loops, or scissor crossings. Every generated arm is a first-class `_SplineArrowItem`.
+        """
+        if not inputs or not outputs:
+            raise ValueError("Canvas.reaction_junction requires at least 1 input and 1 output.")
+        bl = max(8.0, float(self.bond_length or 25.2))
+        eff_lw = float(line_width if line_width is not None else float(self.line_width or 1.15))
+        jname = str(name or f"junction_{len(self._items) + 1}")
+        base_tags = list(tags or ())
+
+        def _parse_dir(fd: Any) -> Optional[Tuple[float, float]]:
+            if fd is None:
+                return None
+            if isinstance(fd, (int, float)):
+                rad = math.radians(float(fd))
+                return (math.cos(rad), math.sin(rad))
+            if isinstance(fd, (list, tuple)) and len(fd) >= 2:
+                vx, vy = float(fd[0]), float(fd[1])
+                vl = math.hypot(vx, vy)
+                if vl > 1e-6:
+                    return (vx / vl, vy / vl)
+                return None
+            s = str(fd).strip().lower()
+            lut = {
+                "right": (1.0, 0.0), "e": (1.0, 0.0),
+                "left": (-1.0, 0.0), "w": (-1.0, 0.0),
+                "down": (0.0, 1.0), "s": (0.0, 1.0),
+                "up": (0.0, -1.0), "n": (0.0, -1.0),
+                "se": (0.70710678, 0.70710678), "down_right": (0.70710678, 0.70710678),
+                "sw": (-0.70710678, 0.70710678), "down_left": (-0.70710678, 0.70710678),
+                "ne": (0.70710678, -0.70710678), "up_right": (0.70710678, -0.70710678),
+                "nw": (-0.70710678, -0.70710678), "up_left": (-0.70710678, -0.70710678),
+            }
+            return lut.get(s)
+
+        def _resolve_raw_anchor(spec: Any, role_keys: Tuple[str, ...]) -> Tuple[Tuple[float, float], Optional[Tuple[float, float]], Any]:
+            if isinstance(spec, dict):
+                if spec.get("curve") is not None or spec.get("arc") is not None:
+                    cname = spec.get("curve") if spec.get("curve") is not None else spec.get("arc")
+                    ch = self.resolve(cname)
+                    tv = float(spec.get("t", 0.5))
+                    pt = ch.point(tv)
+                    tn = ch.tangent(tv)
+                    if spec.get("offset_bl") or spec.get("offset"):
+                        off = float(spec.get("offset_bl", 0.0)) * bl + float(spec.get("offset", 0.0))
+                        nx_c, ny_c = ch.normal(tv)
+                        pt = (pt[0] + off * nx_c, pt[1] + off * ny_c)
+                    if spec.get("reverse_tangent"):
+                        tn = (-tn[0], -tn[1])
+                    return pt, tn, None
+                target = None
+                for k in role_keys:
+                    if spec.get(k) is not None:
+                        target = spec[k]
+                        break
+                if target is None:
+                    raise ValueError(f"reaction_junction arm spec missing endpoint key ({role_keys}): {spec!r}")
+                if isinstance(target, (list, tuple)) and len(target) == 2 and all(isinstance(v, (int, float)) for v in target):
+                    pt = (float(target[0]), float(target[1]))
+                    dx_w = float(spec.get("dx_bl", 0.0)) * bl + float(spec.get("dx", 0.0))
+                    dy_w = float(spec.get("dy_bl", 0.0)) * bl + float(spec.get("dy", 0.0))
+                    return (pt[0] + dx_w, pt[1] + dy_w), None, None
+                if spec.get("side") is not None or spec.get("dx_bl") or spec.get("dy_bl") or spec.get("dx") or spec.get("dy"):
+                    ref_h = self.resolve(target)
+                    bx0, by0, bx1, by1 = ref_h.bbox
+                    rcx, rcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                    side_k = str(spec.get("side") or "").strip().lower()
+                    off_pt = float(spec.get("offset_bl", 0.0)) * bl + float(spec.get("offset", 0.0))
+                    if side_k and spec.get("offset_bl") is None and spec.get("offset") is None:
+                        off_pt = float(spec["pad_bl"]) * bl if spec.get("pad_bl") is not None else float(spec.get("pad", pad))
+                    dx_w = float(spec.get("dx_bl", 0.0)) * bl + float(spec.get("dx", 0.0))
+                    dy_w = float(spec.get("dy_bl", 0.0)) * bl + float(spec.get("dy", 0.0))
+                    if side_k in ("right", "e"):
+                        return (bx1 + off_pt + dx_w, rcy + dy_w), None, None
+                    if side_k in ("left", "w"):
+                        return (bx0 - off_pt + dx_w, rcy + dy_w), None, None
+                    if side_k in ("top", "above", "up", "n"):
+                        return (rcx + dx_w, by0 - off_pt + dy_w), None, None
+                    if side_k in ("bottom", "below", "down", "s"):
+                        return (rcx + dx_w, by1 + off_pt + dy_w), None, None
+                    return (rcx + dx_w, rcy + dy_w), None, None
+                return self._resolve_anchor_xy(target), None, target
+            if isinstance(spec, (list, tuple)) and len(spec) == 2 and all(isinstance(v, (int, float)) for v in spec):
+                return (float(spec[0]), float(spec[1])), None, None
+            return self._resolve_anchor_xy(spec), None, spec
+
+        in_parsed = [_resolve_raw_anchor(sp, ("from", "src", "item", "target")) for sp in inputs]
+        out_parsed = [_resolve_raw_anchor(sp, ("to", "dst", "item", "target")) for sp in outputs]
+        c_in = (
+            sum(p[0] for p, _, _ in in_parsed) / len(in_parsed),
+            sum(p[1] for p, _, _ in in_parsed) / len(in_parsed),
+        )
+        c_out = (
+            sum(p[0] for p, _, _ in out_parsed) / len(out_parsed),
+            sum(p[1] for p, _, _ in out_parsed) / len(out_parsed),
+        )
+
+        # Compute cleared net-gap frontiers along the primary flow axis (extremal frontiers, never averaging wide & narrow mols)
+        parsed_fd = _parse_dir(flow_dir)
+        vx0, vy0 = c_out[0] - c_in[0], c_out[1] - c_in[1]
+        vl0 = math.hypot(vx0, vy0)
+        f0x, f0y = parsed_fd if parsed_fd is not None else ((vx0 / vl0, vy0 / vl0) if vl0 > 1e-4 else (1.0, 0.0))
+        n0x, n0y = -f0y, f0x
+
+        in_edges: List[Tuple[float, float]] = []
+        for sp, (rp, _, ep_o) in zip(inputs, in_parsed):
+            sp_d = sp if isinstance(sp, dict) else {}
+            ep_pad = float(sp_d["pad_bl"]) * bl if sp_d.get("pad_bl") is not None else float(sp_d.get("pad", pad))
+            in_edges.append(self._resolve_arc_endpoint(ep_o, (rp[0] + f0x * 500.0, rp[1] + f0y * 500.0), ep_pad) if ep_o is not None else rp)
+        out_edges: List[Tuple[float, float]] = []
+        for sp, (rp, _, ep_o) in zip(outputs, out_parsed):
+            sp_d = sp if isinstance(sp, dict) else {}
+            ep_pad = float(sp_d["pad_bl"]) * bl if sp_d.get("pad_bl") is not None else float(sp_d.get("pad", pad))
+            out_edges.append(self._resolve_arc_endpoint(ep_o, (rp[0] - f0x * 500.0, rp[1] - f0y * 500.0), ep_pad) if ep_o is not None else rp)
+
+        proj_in_max = max(p[0] * f0x + p[1] * f0y for p in in_edges)
+        proj_out_min = min(p[0] * f0x + p[1] * f0y for p in out_edges)
+        lat_in = sum(p[0] * n0x + p[1] * n0y for p in in_edges) / len(in_edges)
+        lat_out = sum(p[0] * n0x + p[1] * n0y for p in out_edges) / len(out_edges)
+        e_in = (proj_in_max * f0x + lat_in * n0x, proj_in_max * f0y + lat_in * n0y)
+        e_out = (proj_out_min * f0x + lat_out * n0x, proj_out_min * f0y + lat_out * n0y)
+        net_span = max(0.0, proj_out_min - proj_in_max)
+
+        hub_curve_tan: Optional[Tuple[float, float]] = None
+        auto_hub = hub is None
+        if auto_hub:
+            if len(in_parsed) == 1 and in_parsed[0][1] is not None and float(stem_len) <= 0.5:
+                hub_pt = in_parsed[0][0]
+                hub_curve_tan = in_parsed[0][1]
+            else:
+                hr = max(0.12, min(0.88, float(hub_ratio)))
+                if net_span >= 8.0:
+                    hub_pt = (e_in[0] + hr * (e_out[0] - e_in[0]), e_in[1] + hr * (e_out[1] - e_in[1]))
+                else:
+                    hub_pt = (c_in[0] + hr * (c_out[0] - c_in[0]), c_in[1] + hr * (c_out[1] - c_in[1]))
+        else:
+            hub_pt, hub_curve_tan, _ = _resolve_raw_anchor(hub, ("item", "at", "target", "from", "to"))
+
+        if parsed_fd is not None:
+            fx, fy = parsed_fd
+        elif hub_curve_tan is not None:
+            vx, vy = e_out[0] - e_in[0], e_out[1] - e_in[1]
+            fx, fy = hub_curve_tan if (hub_curve_tan[0] * vx + hub_curve_tan[1] * vy) >= -1e-4 else (-hub_curve_tan[0], -hub_curve_tan[1])
+        else:
+            fx, fy = f0x, f0y
+
+        s_len = max(0.0, float(stem_len))
+        if auto_hub and s_len > 0.5 and net_span > 12.0:
+            hr = max(0.12, min(0.88, float(hub_ratio)))
+            s_len = min(s_len, 0.42 * max(8.0, net_span * (1.0 - hr)))
+        split_pt = (hub_pt[0] + fx * s_len, hub_pt[1] + fy * s_len) if s_len > 0.5 else hub_pt
+        est_l = str(end_style or "fan").strip().lower()
+        is_parallel_ends = est_l in ("parallel", "s", "s_curve", "tree", "horizontal", "aligned")
+
+        def _parallel_face_point(ep_obj: Any, entering: bool, eff_pad: float) -> Tuple[float, float]:
+            rh = self.resolve(ep_obj)
+            bx0, by0, bx1, by1 = rh.bbox
+            rcx, rcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+            # Use true silhouette ray along flow_dir from outside the bbox so diagonal molecules never leave air gaps
+            sign_ray = -1.0 if entering else 1.0
+            far = max(bx1 - bx0, by1 - by0, 40.0) + eff_pad + 20.0
+            raw_it = getattr(rh, "_item", None)
+            if isinstance(raw_it, (_MolItem, _SphereItem)):
+                ox_r = rcx + sign_ray * fx * far
+                oy_r = rcy + sign_ray * fy * far
+                return self._resolve_arc_endpoint(ep_obj, (ox_r, oy_r), eff_pad)
+            if abs(fx) >= abs(fy):
+                if (fx >= 0.0 and entering) or (fx < 0.0 and not entering):
+                    return (bx0 - eff_pad, rcy)
+                return (bx1 + eff_pad, rcy)
+            if (fy >= 0.0 and entering) or (fy < 0.0 and not entering):
+                return (rcx, by0 - eff_pad)
+            return (rcx, by1 + eff_pad)
+
+        def _auto_ts(p_a: Tuple[float, float], p_b: Tuple[float, float], override_ts: Optional[float]) -> float:
+            if override_ts is not None:
+                return float(override_ts)
+            if tangent_scale is not None:
+                return float(tangent_scale)
+            dx_a, dy_a = p_b[0] - p_a[0], p_b[1] - p_a[1]
+            la = max(1e-4, math.hypot(dx_a, dy_a))
+            cos_th = max(-1.0, min(1.0, (dx_a * fx + dy_a * fy) / la))
+            th = math.acos(cos_th)
+            return min(0.50, max(0.32, 0.34 + 0.16 * (th / (0.5 * math.pi))))
+
+        def _resolve_via_list(spec: Any) -> List[Any]:
+            if not isinstance(spec, dict):
+                return []
+            raw_v = spec.get("via") or spec.get("waypoints") or []
+            out_v: List[Any] = []
+            for vp in raw_v:
+                if isinstance(vp, (list, tuple)) and len(vp) == 2 and all(isinstance(x, (int, float)) for x in vp):
+                    out_v.append((float(vp[0]), float(vp[1])))
+                else:
+                    out_v.append(vp)
+            return out_v
+
+        in_handles: List[ItemHandle] = []
+        pending_labels: List[Tuple[ItemHandle, Dict[str, Any], str, List[str]]] = []
+        for idx, (sp, (raw_pt, raw_tan, ep_obj)) in enumerate(zip(inputs, in_parsed), start=1):
+            sp_d = sp if isinstance(sp, dict) else {}
+            via_pts = _resolve_via_list(sp_d)
+            if math.hypot(raw_pt[0] - hub_pt[0], raw_pt[1] - hub_pt[1]) < 1.0 and not via_pts:
+                continue
+            eff_pad = float(sp_d["pad_bl"]) * bl if sp_d.get("pad_bl") is not None else float(sp_d.get("pad", pad))
+            first_ref = via_pts[0] if (via_pts and isinstance(via_pts[0], tuple)) else hub_pt
+            p_start = (
+                (_parallel_face_point(ep_obj, entering=False, eff_pad=eff_pad) if is_parallel_ends else self._resolve_arc_endpoint(ep_obj, first_ref, eff_pad))
+                if ep_obj is not None
+                else raw_pt
+            )
+            arm_ts = _auto_ts(p_start, hub_pt, float(sp_d["tangent_scale"]) if sp_d.get("tangent_scale") is not None else None)
+            arm_st = _parse_dir(sp_d.get("start_tangent")) or raw_tan or ((fx, fy) if is_parallel_ends else None)
+            arm_name = str(sp_d.get("name") or f"{jname}_in_{idx}")
+            arm_tags = list(base_tags) + [f"junction:{jname}:in"]
+            arm_col = str(sp_d.get("color", color))
+            h_in = self.spline_arrow(
+                [p_start, *via_pts, hub_pt],
+                start_tangent=arm_st,
+                end_tangent=(fx, fy),
+                match_start_tangent=bool(sp_d.get("match_start_tangent", True)),
+                match_end_tangent=True,
+                tangent_scale=arm_ts,
+                tension=float(sp_d.get("tension", tension)),
+                arrowhead=str(sp_d.get("arrowhead", in_arrowhead)),
+                dashed=bool(sp_d.get("dashed", dashed)),
+                color=arm_col,
+                line_width=float(sp_d.get("line_width", eff_lw)),
+                head_size=int(sp_d.get("head_size", head_size)),
+                head_width=int(sp_d.get("head_width", head_width)),
+                head_center_size=int(sp_d.get("head_center_size", head_center_size)),
+                pad=0.0,
+                badge=sp_d.get("badge"),
+                badge_t=float(sp_d.get("badge_t", 0.5)),
+                badge_style=str(sp_d.get("badge_style", "round_square")),
+                badge_fill=str(sp_d.get("badge_fill", "#111827")),
+                badge_color=str(sp_d.get("badge_color", "#FFFFFF")),
+                badge_border=sp_d.get("badge_border"),
+                badge_size=float(sp_d.get("badge_size", 11.0)),
+                name=arm_name,
+                semantic_role=f"{semantic_role}_in",
+                tags=arm_tags,
+            )
+            in_handles.append(h_in)
+            if sp_d.get("label"):
+                pending_labels.append((h_in, sp_d, arm_col, arm_tags))
+
+        stem_handle: Optional[ItemHandle] = None
+        if s_len > 0.5:
+            stem_handle = self.spline_arrow(
+                [hub_pt, split_pt],
+                start_tangent=(fx, fy),
+                end_tangent=(fx, fy),
+                arrowhead="None",
+                dashed=bool(dashed),
+                color=color,
+                line_width=eff_lw,
+                pad=0.0,
+                name=f"{jname}_stem",
+                semantic_role=f"{semantic_role}_stem",
+                tags=list(base_tags) + [f"junction:{jname}:stem"],
+            )
+
+        out_handles: List[ItemHandle] = []
+        for idx, (sp, (raw_pt, raw_tan, ep_obj)) in enumerate(zip(outputs, out_parsed), start=1):
+            sp_d = sp if isinstance(sp, dict) else {}
+            via_pts = _resolve_via_list(sp_d)
+            eff_pad = float(sp_d["pad_bl"]) * bl if sp_d.get("pad_bl") is not None else float(sp_d.get("pad", pad))
+            prev_ref = split_pt
+            if via_pts:
+                last_v = via_pts[-1]
+                if isinstance(last_v, tuple):
+                    prev_ref = last_v
+                elif isinstance(last_v, dict) and last_v.get("item") is not None:
+                    prev_ref = _resolve_raw_anchor(last_v, ("item",))[0]
+                else:
+                    prev_ref = self._resolve_anchor_xy(last_v)
+            p_end = (
+                (_parallel_face_point(ep_obj, entering=True, eff_pad=eff_pad) if (is_parallel_ends and not via_pts) else self._resolve_arc_endpoint(ep_obj, prev_ref, eff_pad))
+                if ep_obj is not None
+                else raw_pt
+            )
+            arm_ts = _auto_ts(split_pt, p_end, float(sp_d["tangent_scale"]) if sp_d.get("tangent_scale") is not None else None)
+            arm_et = _parse_dir(sp_d.get("end_tangent")) or raw_tan or ((fx, fy) if is_parallel_ends else None)
+            arm_name = str(sp_d.get("name") or f"{jname}_out_{idx}")
+            arm_tags = list(base_tags) + [f"junction:{jname}:out"]
+            arm_col = str(sp_d.get("color", color))
+            h_out = self.spline_arrow(
+                [split_pt, *via_pts, p_end],
+                start_tangent=(fx, fy),
+                end_tangent=arm_et,
+                match_start_tangent=True,
+                match_end_tangent=bool(sp_d.get("match_end_tangent", True)),
+                tangent_scale=arm_ts,
+                tension=float(sp_d.get("tension", tension)),
+                arrowhead=str(sp_d.get("arrowhead", out_arrowhead)),
+                dashed=bool(sp_d.get("dashed", dashed)),
+                color=arm_col,
+                line_width=float(sp_d.get("line_width", eff_lw)),
+                head_size=int(sp_d.get("head_size", head_size)),
+                head_width=int(sp_d.get("head_width", head_width)),
+                head_center_size=int(sp_d.get("head_center_size", head_center_size)),
+                pad=0.0,
+                badge=sp_d.get("badge"),
+                badge_t=float(sp_d.get("badge_t", 0.5)),
+                badge_style=str(sp_d.get("badge_style", "round_square")),
+                badge_fill=str(sp_d.get("badge_fill", "#111827")),
+                badge_color=str(sp_d.get("badge_color", "#FFFFFF")),
+                badge_border=sp_d.get("badge_border"),
+                badge_size=float(sp_d.get("badge_size", 11.0)),
+                name=arm_name,
+                semantic_role=f"{semantic_role}_out",
+                tags=arm_tags,
+            )
+            out_handles.append(h_out)
+            if sp_d.get("label"):
+                pending_labels.append((h_out, sp_d, arm_col, arm_tags))
+
+        # Place labels AFTER all arms exist on canvas so unified real-geometry clearance sees every sibling curve
+        for h_arm, sp_d, arm_col, arm_tags in pending_labels:
+            self._place_clear_curve_label(
+                h_arm._item,
+                str(sp_d["label"]),
+                label_t=float(sp_d.get("label_t", 0.5)),
+                label_offset=float(sp_d.get("label_offset", 12.0)),
+                label_side=str(sp_d.get("label_side", "outside")),
+                label_color=sp_d.get("label_color"),
+                label_size=float(sp_d["label_size"]) if sp_d.get("label_size") is not None else None,
+                label_bold=bool(sp_d.get("label_bold", False)),
+                fallback_color=arm_col,
+                name=f"{h_arm.name}_label",
+                tags=arm_tags,
+            )
+
+        return {
+            "name": jname,
+            "hub": [round(hub_pt[0], 3), round(hub_pt[1], 3)],
+            "split": [round(split_pt[0], 3), round(split_pt[1], 3)],
+            "flow_dir": [round(fx, 4), round(fy, 4)],
+            "inputs": [h.name for h in in_handles],
+            "stem": stem_handle.name if stem_handle is not None else None,
+            "outputs": [h.name for h in out_handles],
+        }
+
+    def couple_arc(
+        self,
+        parent: Union[ItemHandle, str],
+        t: float = 0.5,
+        *,
+        src: Optional[Any] = None,
+        dst: Optional[Any] = None,
+        radius: Optional[float] = None,
+        sweep_deg: float = 112.0,
+        side: str = "outside",
+        color: Optional[str] = None,
+        line_width: Optional[float] = None,
+        head_size: Optional[int] = None,
+        dashed: bool = False,
+        label: Optional[str] = None,
+        badge: Optional[Union[str, Dict[str, Any]]] = None,
+        pad: float = 7.5,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> GroupHandle:
+        """Draw a publication-grade back-to-back tangent-kissing `) (` coupling arc at `parent.point(t)`.
+
+        Guarantees 0.00 pt gap, 0.00 deg tangent alignment, and zero crossing through the parent cycle:
+        the coupling circle center lies strictly on the outward normal `C_c = P + R_c * N`, sweeping in the
+        opposite sense so flow aligns seamlessly with the parent tangent at `P`.
+        """
+        par_h = self.resolve(parent)
+        if not isinstance(par_h, ItemHandle) or not isinstance(par_h._item, (_CurvedArrowItem, _ArrowItem)):
+            raise TypeError(f"Canvas.couple_arc expects an arc_arrow or arrow handle, got {parent!r}.")
+        par_it = par_h._item
+        px, py = par_it.point(float(t))
+        tx, ty = par_it.tangent(float(t))
+        nx, ny = par_it.normal(float(t))
+        if str(side or "outside").strip().lower() in ("inside", "in", "below", "bottom"):
+            nx, ny = -nx, -ny
+
+        if radius is not None:
+            Rc = max(self.metrics.pt(1.1), float(radius))
+        elif isinstance(par_it, _CurvedArrowItem):
+            Rc = max(self.metrics.pt(1.5), min(self.metrics.pt(2.6), 0.68 * float(par_it.radius)))
+        else:
+            Rc = self.metrics.pt(1.9)
+
+        # Center on outward normal -> exact external tangency at P
+        ccx = px + Rc * nx
+        ccy = py + Rc * ny
+        # Angle of P from coupling circle center C_c is opposite to N
+        ang_p = math.atan2(py - ccy, px - ccx)
+        # Unit CCW/CW tangent at P on coupling circle:
+        # Increasing angle (+dtheta) has tangent (-sin(ang_p), cos(ang_p)) = (ny, -nx)
+        t_pos_dot = (-math.sin(ang_p)) * tx + math.cos(ang_p) * ty
+        # If increasing angle aligns with parent tangent T, coupling arc sweeps CW (+dtheta in y-down)
+        couple_cw = t_pos_dot >= 0.0
+        half_rad = math.radians(max(24.0, min(80.0, 0.5 * float(sweep_deg))))
+        sgn = 1.0 if couple_cw else -1.0
+        a_start = ang_p - sgn * half_rad
+        a_end = ang_p + sgn * half_rad
+
+        q_in = (ccx + Rc * math.cos(a_start), ccy + Rc * math.sin(a_start))
+        q_out = (ccx + Rc * math.cos(a_end), ccy + Rc * math.sin(a_end))
+        sag_c = Rc * (1.0 - math.cos(half_rad))
+
+        eff_col = color if color is not None else par_it.color
+        eff_lw = float(line_width if line_width is not None else par_it.line_width)
+        eff_hs = int(head_size if head_size is not None else par_it.head_size)
+
+        arc_h = self.arc_arrow(
+            q_in,
+            q_out,
+            sagitta=sag_c,
+            cw=couple_cw,
+            arrowhead="Full",
+            dashed=dashed,
+            color=eff_col,
+            line_width=eff_lw,
+            head_size=eff_hs,
+            pad=0.0,
+            label=label,
+            label_t=0.5,
+            label_offset=11.0,
+            label_side="inside",
+            badge=badge,
+            badge_t=0.5,
+            name=f"{name}_arc" if name else None,
+            semantic_role="cycle_couple",
+            tags=tags,
+        )
+        members: List[HandleLike] = [arc_h]
+
+        if src is not None:
+            if self._is_existing_endpoint(src):
+                src_h = self.resolve(src)
+                members.append(src_h)
+            else:
+                # Outward tip direction at q_in is backward tangent + slight outward radial
+                tan_in_x = -sgn * (-math.sin(a_start))
+                tan_in_y = -sgn * math.cos(a_start)
+                rad_in_x, rad_in_y = math.cos(a_start), math.sin(a_start)
+                src_h = self._place_outer_species_at_tip(
+                    src,
+                    q_in,
+                    (0.72 * tan_in_x + 0.28 * rad_in_x, 0.72 * tan_in_y + 0.28 * rad_in_y),
+                    pad=pad,
+                    color=eff_col,
+                    tags=tags,
+                )
+                members.append(src_h)
+
+        if dst is not None:
+            if self._is_existing_endpoint(dst):
+                dst_h = self.resolve(dst)
+                members.append(dst_h)
+            else:
+                tan_out_x = sgn * (-math.sin(a_end))
+                tan_out_y = sgn * math.cos(a_end)
+                rad_out_x, rad_out_y = math.cos(a_end), math.sin(a_end)
+                dst_h = self._place_outer_species_at_tip(
+                    dst,
+                    q_out,
+                    (0.75 * tan_out_x + 0.25 * rad_out_x, 0.75 * tan_out_y + 0.25 * rad_out_y),
+                    pad=pad,
+                    color=eff_col,
+                    tags=tags,
+                )
+                members.append(dst_h)
+
+        gh = self.group(members, name=name)
+        gh.arc = arc_h  # type: ignore[attr-defined]
+        gh.src_handle = src_h if src is not None else None  # type: ignore[attr-defined]
+        gh.dst_handle = dst_h if dst is not None else None  # type: ignore[attr-defined]
+        gh.in_pt = q_in  # type: ignore[attr-defined]
+        gh.out_pt = q_out  # type: ignore[attr-defined]
+        gh.kiss_pt = (px, py)  # type: ignore[attr-defined]
+        if name:
+            self._named[f"{name}.arc"] = arc_h
+            if src is not None:
+                self._named[f"{name}.src"] = src_h
+            if dst is not None:
+                self._named[f"{name}.dst"] = dst_h
+        return gh
 
     branch_from = branch_at
 
@@ -3280,13 +5658,13 @@ class Canvas:
                 return self._named[s_val]
             if s_val in self._by_id:
                 return self._by_id[s_val]
-            sz = self._default_text_size()
+            sz = max(10.0, self._default_text_size() * 0.94)
             return self.text(
                 s_val,
                 at=(px, py + 0.34 * sz),
                 just="Center",
                 size=sz,
-                bold=True,
+                bold=False,
                 color=default_color,
                 font=font,
                 semantic_role="cycle_node",
@@ -3298,8 +5676,8 @@ class Canvas:
             n_name = spec.get("name") or spec.get("as")
             n_col = str(spec.get("color", default_color))
             n_font = spec.get("font") or font
-            n_sz = float(spec["size"]) if spec.get("size") is not None else self._default_text_size()
-            n_bold = bool(spec.get("bold", True))
+            n_sz = float(spec["size"]) if spec.get("size") is not None else max(10.0, self._default_text_size() * 0.94)
+            n_bold = bool(spec.get("bold", False))
             if spec.get("mol") is not None and isinstance(spec["mol"], Mol):
                 hm = self.place(
                     spec["mol"],
@@ -3334,12 +5712,14 @@ class Canvas:
                 return parts[0] if len(parts) == 1 else self.group(parts, name=str(n_name) if n_name else None)
             lbl = str(spec.get("text") or spec.get("label") or "").strip()
             if spec.get("sphere"):
-                return self.sphere(
+                sp_h = self.sphere(
                     at=(px, py),
                     label=lbl or None,
                     radius=float(spec["radius"]) if spec.get("radius") is not None else None,
                     color=str(spec.get("fill") or spec.get("sphere_color") or "#E6D5F7"),
                     border=spec.get("border"),
+                    line_width=float(spec.get("line_width", 0.0 if spec.get("flat") else 1.0)),
+                    orbital_type=str(spec.get("orbital_type") or ("flat" if spec.get("flat") else "sShaded")),
                     label_color=str(spec.get("label_color", n_col)),
                     label_size=n_sz,
                     label_bold=n_bold,
@@ -3347,6 +5727,91 @@ class Canvas:
                     semantic_role="cycle_node",
                     tags=tags,
                 )
+                # Native sphere-node ligands (e.g. N3—Fe^III*, S—(H)): anchored cleanly to sphere rim
+                # while returning the sphere itself as the cycle node so cycle arcs stay strictly concentric!
+                lig_specs = spec.get("ligands") or ()
+                if isinstance(lig_specs, dict):
+                    lig_specs = [lig_specs]
+                bl_l = max(8.0, float(self.bond_length or 25.2))
+                r_sp_n = float(sp_h._item.radius)
+                dir_vec_map = {
+                    "left": (-1.0, 0.0), "w": (-1.0, 0.0),
+                    "right": (1.0, 0.0), "e": (1.0, 0.0),
+                    "up": (0.0, -1.0), "top": (0.0, -1.0), "n": (0.0, -1.0),
+                    "down": (0.0, 1.0), "bottom": (0.0, 1.0), "s": (0.0, 1.0),
+                }
+                for l_idx, lg in enumerate(lig_specs):
+                    if not isinstance(lg, dict):
+                        continue
+                    d_raw = lg.get("dir", "left")
+                    if isinstance(d_raw, (int, float)):
+                        ang_l = math.radians(float(d_raw))
+                        ux_l, uy_l = math.cos(ang_l), math.sin(ang_l)
+                    else:
+                        ux_l, uy_l = dir_vec_map.get(str(d_raw).strip().lower(), (-1.0, 0.0))
+                    stem_pt = float(lg.get("bond_len_bl", 0.44)) * bl_l
+                    b_col_l = normalize_hex_color(str(lg.get("bond_color") or "#000000"))
+                    b_lw_l = float(lg.get("line_width", max(1.15, float(self.line_width or 1.25) * 0.85)))
+                    x0_b = px + ux_l * (r_sp_n - 0.5)
+                    y0_b = py + uy_l * (r_sp_n - 0.5)
+                    x1_b = px + ux_l * (r_sp_n + stem_pt)
+                    y1_b = py + uy_l * (r_sp_n + stem_pt)
+                    lg_txt = str(lg.get("text") or lg.get("label") or "").strip()
+                    lg_sz = float(lg.get("size") or lg.get("label_size") or max(10.0, n_sz * 0.92))
+                    lg_col = normalize_hex_color(str(lg.get("color") or lg.get("label_color") or "#000000"))
+                    lg_bold = bool(lg.get("bold", False))
+                    b_item_l = _VectorDrawingItem(
+                        lines=[{"x0": x0_b, "y0": y0_b, "x1": x1_b, "y1": y1_b, "color": b_col_l, "line_width": b_lw_l}],
+                        name=f"{sp_h.name}_ligb_{l_idx + 1}",
+                        semantic_role="cycle_node_ligand_bond",
+                        tags=tags,
+                    )
+                    self._items.append(b_item_l)
+                    self._register_handle(ItemHandle(b_item_l, self), b_item_l.name)
+                    if lg.get("halo") or lg.get("sphere"):
+                        r_h = float(lg.get("radius_bl", 0.42)) * bl_l
+                        hx_l = x1_b + ux_l * r_h
+                        hy_l = y1_b + uy_l * r_h
+                        self.sphere(
+                            at=(hx_l, hy_l),
+                            label=lg_txt or None,
+                            radius=r_h,
+                            color=str(lg.get("fill") or "#DCE3FF"),
+                            border=lg.get("border"),
+                            line_width=float(lg.get("border_width", 1.0)),
+                            flat=bool(lg.get("flat", True)),
+                            label_color=lg_col,
+                            label_size=lg_sz,
+                            label_bold=lg_bold,
+                            name=str(lg.get("name") or f"{sp_h.name}_lig_{l_idx + 1}"),
+                            semantic_role="cycle_node_ligand",
+                            tags=tags,
+                        )
+                    elif lg_txt:
+                        just_l = "Right" if ux_l < -0.4 else ("Left" if ux_l > 0.4 else "Center")
+                        gap_t = 2.4 if abs(ux_l) > 0.4 else (0.55 * lg_sz + 2.2)
+                        tx_l = x1_b + ux_l * gap_t
+                        has_sub_l = any(ch.isdigit() for ch in lg_txt) or ("_" in lg_txt)
+                        v_off_l = (0.26 if has_sub_l else 0.33) * lg_sz
+                        ty_l = y1_b + uy_l * gap_t + (v_off_l if abs(ux_l) > 0.4 else (0.34 * lg_sz if uy_l > 0 else 0.0))
+                        t_lg_h = self.text(
+                            lg_txt,
+                            at=(tx_l, ty_l),
+                            just=just_l,
+                            size=lg_sz,
+                            bold=lg_bold,
+                            color=lg_col,
+                            font=n_font,
+                            name=str(lg.get("name") or f"{sp_h.name}_lig_{l_idx + 1}"),
+                            semantic_role="cycle_node_ligand",
+                            tags=tags,
+                        )
+                        lig_recs = getattr(sp_h._item, "_ligand_records", None)
+                        if lig_recs is None:
+                            lig_recs = []
+                            setattr(sp_h._item, "_ligand_records", lig_recs)
+                        lig_recs.append((ux_l, uy_l, t_lg_h.bbox))
+                return sp_h
             if spec.get("box") or spec.get("fill") is not None or spec.get("border") is not None:
                 return self.box(
                     at=(px, py),
@@ -3358,6 +5823,7 @@ class Canvas:
                     border=spec.get("border", "#334155"),
                     line_width=float(spec.get("line_width", 1.25)),
                     rounded=bool(spec.get("rounded", True)),
+                    corner_radius=int(spec.get("corner_radius", 280)),
                     layer="foreground",
                     label=lbl or None,
                     label_pos="center",
@@ -3395,18 +5861,20 @@ class Canvas:
         cw: bool = True,
         steps: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
         title: Optional[str] = None,
-        title_color: str = "black",
+        title_color: str = "#334155",
         title_size: Optional[float] = None,
-        title_bold: bool = True,
+        title_bold: bool = False,
         bg_fill: Optional[str] = None,
         bg_opacity: float = 0.14,
         bg_border: Optional[str] = None,
         bg_dashed: bool = False,
         bg_scale: float = 0.90,
         color: str = "black",
-        line_width: float = 1.55,
-        head_size: int = 850,
-        pad: float = 10.0,
+        line_width: float = 1.05,
+        head_size: int = 680,
+        head_width: int = 300,
+        head_center_size: int = 750,
+        pad: float = 7.5,
         font: Optional[str] = None,
         name: Optional[str] = None,
         semantic_role: Optional[str] = "catalytic_cycle",
@@ -3479,59 +5947,233 @@ class Canvas:
                 mid_a = math.radians(a1 - 0.5 * sweep_d)
             p_mid = (cx + r_x * math.cos(mid_a), cy + r_y * math.sin(mid_a))
 
-            # Trim source/destination endpoints along the outward chord toward orbital midpoint p_mid
-            ep_pad = float(st_cfg.get("pad", pad))
-            p1 = self._resolve_arc_endpoint(h_src, p_mid, ep_pad)
-            p2 = self._resolve_arc_endpoint(h_dst, p_mid, ep_pad)
-            chord_dx, chord_dy = p2[0] - p1[0], p2[1] - p1[1]
-            chord_L = math.hypot(chord_dx, chord_dy)
-            if chord_L < 4.0:
-                continue
-            mx_c, my_c = 0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])
-            # Outward unit normal for screen y-down arc sweeping cw vs ccw
-            if cw:
-                onx, ony = chord_dy / chord_L, -chord_dx / chord_L
-            else:
-                onx, ony = -chord_dy / chord_L, chord_dx / chord_L
-            proj_sag = (p_mid[0] - mx_c) * onx + (p_mid[1] - my_c) * ony
-            eff_sag = float(st_cfg["sagitta"]) if st_cfg.get("sagitta") is not None else max(6.0, proj_sag)
-            eff_bulge = float(st_cfg["bulge"]) if st_cfg.get("bulge") is not None else None
-            if eff_bulge is not None:
-                eff_sag = None  # let explicit bulge win
+            # Exact analytic concentric-circle arc geometry:
+            # Every arc segment lies 100.00% on the exact parent circle (cx, cy, R) with angular clearance
+            # computed directly along the circumference (never cutting along an inner chord!).
+            ep_pad_s = float(st_cfg.get("pad_start", st_cfg.get("pad", pad)))
+            ep_pad_e = float(st_cfg.get("pad_end", st_cfg.get("pad", pad)))
+            has_explicit_curve = (st_cfg.get("sagitta") is not None) or (st_cfg.get("bulge") is not None)
+            is_true_circle = abs(r_x - r_y) < 1e-3
 
-            arc_h = self.arc_arrow(
-                p1,
-                p2,
-                sagitta=eff_sag,
-                bulge=eff_bulge,
-                cw=bool(st_cfg.get("cw", cw)),
-                style=str(st_cfg.get("style", "full")),
-                arrowhead=st_cfg.get("arrowhead"),
-                tail_head=str(st_cfg.get("tail_head", "")),
-                dashed=bool(st_cfg.get("dashed", False)),
-                color=str(st_cfg.get("color", color)),
-                line_width=float(st_cfg.get("line_width", line_width)),
-                head_size=int(st_cfg.get("head_size", head_size)),
-                pad=0.0,
-                label=st_cfg.get("label"),
-                label_t=float(st_cfg.get("label_t", 0.5)),
-                label_offset=float(st_cfg.get("label_offset", 14.0)),
-                label_side=str(st_cfg.get("label_side", "outside")),
-                label_color=st_cfg.get("label_color"),
-                label_size=float(st_cfg["label_size"]) if st_cfg.get("label_size") is not None else None,
-                label_bold=bool(st_cfg.get("label_bold", False)),
-                badge=st_cfg.get("badge"),
-                badge_t=float(st_cfg.get("badge_t", 0.5)),
-                badge_style=str(st_cfg.get("badge_style", "circle")),
-                badge_fill=str(st_cfg.get("badge_fill", "#111827")),
-                badge_color=str(st_cfg.get("badge_color", "#FFFFFF")),
-                badge_border=st_cfg.get("badge_border"),
-                badge_size=float(st_cfg.get("badge_size", 9.5)),
-                badge_offset=float(st_cfg.get("badge_offset", 0.0)),
-                name=st_cfg.get("name"),
-                semantic_role="cycle_arc",
-                tags=tags,
-            )
+            def _circle_clear_angle(node_h: HandleLike, base_ang_rad: float, dir_sgn: float, pad_pt: float, max_ang: float) -> float:
+                raw_n = getattr(node_h, "_item", None)
+                R_c = max(1.0, r_x)
+                # 1) Base node clearance strictly along parent circle circumference
+                if isinstance(raw_n, _SphereItem):
+                    chord_req = float(raw_n.radius) + float(pad_pt)
+                    d_ang = 2.0 * math.asin(min(0.92, max(0.0, chord_req / (2.0 * R_c))))
+                else:
+                    bx0, by0, bx1, by1 = node_h.bbox
+                    ex0, ey0, ex1, ey1 = bx0 - pad_pt, by0 - pad_pt, bx1 + pad_pt, by1 + pad_pt
+
+                    def _inside_ext(a_rad: float) -> bool:
+                        px_c = cx + R_c * math.cos(a_rad)
+                        py_c = cy + R_c * math.sin(a_rad)
+                        return (ex0 <= px_c <= ex1) and (ey0 <= py_c <= ey1)
+
+                    step_a = 0.015
+                    a_hi = 0.0
+                    while a_hi < max_ang and _inside_ext(base_ang_rad + dir_sgn * a_hi):
+                        a_hi += step_a
+                    a_lo = max(0.0, a_hi - step_a)
+                    for _ in range(14):
+                        a_md = 0.5 * (a_lo + a_hi)
+                        if _inside_ext(base_ang_rad + dir_sgn * a_md):
+                            a_lo = a_md
+                        else:
+                            a_hi = a_md
+                    d_ang = a_hi
+
+                # 2) Concentric ligand clearance (e.g. N3—FeIII): slide purely along the same circle circumference!
+                lig_recs = getattr(raw_n, "_ligand_records", None) if raw_n is not None else None
+                if lig_recs:
+                    for _lux, _luy, lbb in lig_recs:
+                        lx0, ly0, lx1, ly1 = lbb[0] - 4.5, lbb[1] - 4.5, lbb[2] + 4.5, lbb[3] + 4.5
+                        scan_max = min(max_ang, max(d_ang + 0.85, 1.05))
+                        last_hit: Optional[float] = None
+                        for sk in range(1, 60):
+                            a_test = (sk / 60.0) * scan_max
+                            px_t = cx + R_c * math.cos(base_ang_rad + dir_sgn * a_test)
+                            py_t = cy + R_c * math.sin(base_ang_rad + dir_sgn * a_test)
+                            if (lx0 <= px_t <= lx1) and (ly0 <= py_t <= ly1):
+                                last_hit = a_test
+                        if last_hit is not None and last_hit + 0.035 > d_ang:
+                            d_ang = min(max_ang, last_hit + 0.045)
+                return min(max_ang, max(0.0, d_ang))
+
+            if is_true_circle and not has_explicit_curve:
+                R_c = max(1.0, r_x)
+                dir_sgn = 1.0 if cw else -1.0
+                a1_r = math.radians(a1)
+                a2_r = math.radians(a2)
+                sweep_tot_r = math.radians(sweep_d)
+                max_trim = 0.44 * sweep_tot_r
+                da_s = _circle_clear_angle(h_src, a1_r, dir_sgn, ep_pad_s, max_trim)
+                da_e = _circle_clear_angle(h_dst, a2_r, -dir_sgn, ep_pad_e, max_trim)
+                ang_s = a1_r + dir_sgn * da_s
+                ang_e = a2_r - dir_sgn * da_e
+                rem_sweep_r = sweep_tot_r - da_s - da_e
+                if rem_sweep_r < math.radians(4.0):
+                    continue
+                p1 = (cx + R_c * math.cos(ang_s), cy + R_c * math.sin(ang_s))
+                p2 = (cx + R_c * math.cos(ang_e), cy + R_c * math.sin(ang_e))
+                cd_ang_c = -math.degrees(rem_sweep_r) if cw else math.degrees(rem_sweep_r)
+
+                st_s = str(st_cfg.get("style", "full") or "full").strip().lower()
+                ah_cfg = st_cfg.get("arrowhead")
+                if ah_cfg is not None:
+                    ah_l = str(ah_cfg).strip().lower()
+                    htype_c = "None" if ah_l in ("", "none", "off", "false") else (
+                        "HalfLeft" if ah_l in ("halfleft", "half_left", "fishhook_left") else (
+                            "HalfRight" if ah_l in ("halfright", "half_right", "fishhook_right") else "Full"
+                        )
+                    )
+                elif st_s in ("none", "plain", "no_head"):
+                    htype_c = "None"
+                elif st_s in ("fishhook", "half", "1e"):
+                    htype_c = "HalfLeft" if cd_ang_c < 0.0 else "HalfRight"
+                else:
+                    htype_c = "Full"
+
+                arc_nm = st_cfg.get("name") or (f"{name}_arc_{i + 1}" if name else None)
+                item_id_c = self._alloc_item_id("arc_arrow", arc_nm)
+                c_item = _CurvedArrowItem(
+                    tail=p1,
+                    head=p2,
+                    center=(cx, cy),
+                    radius=R_c,
+                    angular_size=cd_ang_c,
+                    head_type=htype_c,
+                    tail_type=str(st_cfg.get("tail_head", "") or ""),
+                    dashed=bool(st_cfg.get("dashed", False)) or ("dash" in st_s),
+                    color=str(st_cfg.get("color", color)),
+                    line_width=float(st_cfg.get("line_width", line_width)),
+                    head_size=int(st_cfg.get("head_size", head_size)),
+                    head_width=int(st_cfg.get("head_width", head_width)),
+                    head_center_size=int(st_cfg.get("head_center_size", head_center_size)),
+                    name=arc_nm,
+                    item_id=item_id_c,
+                    semantic_role="cycle_arc",
+                    tags=tags,
+                )
+                named_bd_c: List[Dict[str, Any]] = []
+                if st_cfg.get("badge") is not None:
+                    built_b_c = _make_badge_specs(
+                        st_cfg.get("badge"),
+                        default_t=float(st_cfg.get("badge_t", 0.5)),
+                        default_style=str(st_cfg.get("badge_style", "circle")),
+                        default_fill=str(st_cfg.get("badge_fill", "#111827")),
+                        default_color=str(st_cfg.get("badge_color", "#FFFFFF")),
+                        default_border=st_cfg.get("badge_border"),
+                        default_size=float(st_cfg.get("badge_size", 9.5)),
+                        default_offset=float(st_cfg.get("badge_offset", 0.0)),
+                        point_fn=c_item.point,
+                        normal_fn=c_item.normal,
+                    )
+                    for bsp_c in built_b_c:
+                        if bsp_c.get("name"):
+                            named_bd_c.append(bsp_c)
+                        else:
+                            c_item.badges.append(bsp_c)
+                if st_cfg.get("label") and str(st_cfg.get("label")).strip():
+                    lt_c = float(st_cfg.get("label_t", 0.5))
+                    lx_c, ly_c = c_item.offset_point(lt_c, dist=float(st_cfg.get("label_offset", 14.0)), side=str(st_cfg.get("label_side", "outside")))
+                    lsz_c = float(st_cfg["label_size"]) if st_cfg.get("label_size") is not None else max(8.5, self._default_text_size() * 0.85)
+                    lcol_c = normalize_hex_color(str(st_cfg.get("label_color") or st_cfg.get("color", color)))
+                    c_item.labels.append(
+                        _TextItem(
+                            parse_workbench_text(str(st_cfg["label"]).strip(), default_color=lcol_c, default_size=lsz_c, default_bold=bool(st_cfg.get("label_bold", False)), auto_chem=True),
+                            lx_c,
+                            ly_c + 0.34 * lsz_c,
+                            just="Center",
+                            size=lsz_c,
+                            semantic_role="arc_label",
+                            tags=tags,
+                        )
+                    )
+                self._items.append(c_item)
+                arc_h = ItemHandle(c_item, self)
+                self._register_handle(arc_h, arc_nm)
+                for bsp_c in named_bd_c:
+                    b_st = str(bsp_c.get("style", "round_square")).lower()
+                    b_is_circle = b_st == "circle"
+                    b_rx = float(bsp_c.get("rx", 9.5))
+                    b_ry = float(bsp_c.get("ry", 10.5))
+                    b_cr = 280 if b_st in ("round_square", "round_rect", "square_round") else (420 if b_st == "pill" else 0)
+                    bd_h = self.box(
+                        at=(float(bsp_c["x"]), float(bsp_c["y"])),
+                        width=2.0 * b_rx,
+                        height=2.0 * b_ry,
+                        shape="oval" if b_is_circle else "rect",
+                        fill=str(bsp_c.get("fill", "#111827")),
+                        border=bsp_c.get("border"),
+                        line_width=1.0 if bsp_c.get("border") else 0.0,
+                        rounded=b_cr > 0,
+                        corner_radius=b_cr,
+                        layer="foreground",
+                        label=str(bsp_c.get("text", "")),
+                        label_pos="center",
+                        label_color=str(bsp_c.get("color", "#FFFFFF")),
+                        label_size=float(bsp_c.get("size", 11.0)),
+                        label_bold=bool(bsp_c.get("bold", False)),
+                        name=str(bsp_c["name"]),
+                        semantic_role="cycle_badge",
+                        tags=tags,
+                    )
+                    members.append(bd_h)
+            else:
+                p1 = self._resolve_arc_endpoint(h_src, p_mid, ep_pad_s)
+                p2 = self._resolve_arc_endpoint(h_dst, p_mid, ep_pad_e)
+                chord_dx, chord_dy = p2[0] - p1[0], p2[1] - p1[1]
+                chord_L = math.hypot(chord_dx, chord_dy)
+                if chord_L < 4.0:
+                    continue
+                mx_c, my_c = 0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1])
+                if cw:
+                    onx, ony = chord_dy / chord_L, -chord_dx / chord_L
+                else:
+                    onx, ony = -chord_dy / chord_L, chord_dx / chord_L
+                proj_sag = (p_mid[0] - mx_c) * onx + (p_mid[1] - my_c) * ony
+                eff_sag = float(st_cfg["sagitta"]) if st_cfg.get("sagitta") is not None else max(6.0, proj_sag)
+                eff_bulge = float(st_cfg["bulge"]) if st_cfg.get("bulge") is not None else None
+                if eff_bulge is not None:
+                    eff_sag = None
+
+                arc_h = self.arc_arrow(
+                    p1,
+                    p2,
+                    sagitta=eff_sag,
+                    bulge=eff_bulge,
+                    cw=bool(st_cfg.get("cw", cw)),
+                    style=str(st_cfg.get("style", "full")),
+                    arrowhead=st_cfg.get("arrowhead"),
+                    tail_head=str(st_cfg.get("tail_head", "")),
+                    dashed=bool(st_cfg.get("dashed", False)),
+                    color=str(st_cfg.get("color", color)),
+                    line_width=float(st_cfg.get("line_width", line_width)),
+                    head_size=int(st_cfg.get("head_size", head_size)),
+                    head_width=int(st_cfg.get("head_width", head_width)),
+                    head_center_size=int(st_cfg.get("head_center_size", head_center_size)),
+                    pad=0.0,
+                    label=st_cfg.get("label"),
+                    label_t=float(st_cfg.get("label_t", 0.5)),
+                    label_offset=float(st_cfg.get("label_offset", 14.0)),
+                    label_side=str(st_cfg.get("label_side", "outside")),
+                    label_color=st_cfg.get("label_color"),
+                    label_size=float(st_cfg["label_size"]) if st_cfg.get("label_size") is not None else None,
+                    label_bold=bool(st_cfg.get("label_bold", False)),
+                    badge=st_cfg.get("badge"),
+                    badge_t=float(st_cfg.get("badge_t", 0.5)),
+                    badge_style=str(st_cfg.get("badge_style", "circle")),
+                    badge_fill=str(st_cfg.get("badge_fill", "#111827")),
+                    badge_color=str(st_cfg.get("badge_color", "#FFFFFF")),
+                    badge_border=st_cfg.get("badge_border"),
+                    badge_size=float(st_cfg.get("badge_size", 9.5)),
+                    badge_offset=float(st_cfg.get("badge_offset", 0.0)),
+                    name=st_cfg.get("name") or (f"{name}_arc_{i + 1}" if name else None),
+                    semantic_role="cycle_arc",
+                    tags=tags,
+                )
             arc_handles.append(arc_h)
             members.append(arc_h)
 
@@ -3589,10 +6231,14 @@ class Canvas:
                 members.append(br_arc)
 
         if title and str(title).strip():
-            tsz = float(title_size if title_size is not None else max(11.0, self._default_text_size()))
+            title_s = str(title).strip()
+            tsz = float(title_size if title_size is not None else max(9.5, self._default_text_size() * 0.88))
+            n_tlines = max(1, len(title_s.splitlines()))
+            t_lh = tsz * 1.24
+            y_t0 = cy - 0.5 * (n_tlines - 1) * t_lh + 0.34 * tsz
             h_t = self.text(
-                str(title).strip(),
-                at=(cx, cy + 0.34 * tsz),
+                title_s,
+                at=(cx, y_t0),
                 just="Center",
                 size=tsz,
                 bold=title_bold,
@@ -3636,7 +6282,97 @@ class Canvas:
         shared_h: Optional[HandleLike] = None
         bridge_handles: List[ItemHandle] = []
 
-        if m_k == "shared":
+        if m_k in ("figure8_badge", "figure8", "shared_badge", "interlocked"):
+            # True continuous figure-8 dual catalytic cycle: left & right circles kiss tangentially at (cx, cy)
+            # with uninterrupted sweeping arcs passing smoothly through the shared junction under a foreground badge!
+            c_l = (cx - r_l, cy)
+            c_r = (cx + r_r, cy)
+            l_cfg = dict(left)
+            r_cfg = dict(right)
+            l_nodes = list(l_cfg.pop("nodes", []))
+            r_nodes = list(r_cfg.pop("nodes", []))
+            l_cfg.setdefault("center", c_l)
+            l_cfg.setdefault("start_angle", -90.0)
+            l_cfg.setdefault("cw", True)
+            r_cfg.setdefault("center", c_r)
+            r_cfg.setdefault("start_angle", -90.0)
+            r_cfg.setdefault("cw", False)
+            if font and "font" not in l_cfg:
+                l_cfg["font"] = font
+            if font and "font" not in r_cfg:
+                r_cfg["font"] = font
+            gh_l = self.cycle(l_nodes, tags=tags, **l_cfg)
+            gh_r = self.cycle(r_nodes, tags=tags, **r_cfg)
+            members.extend([gh_l, gh_r])
+            if shared is not None:
+                if isinstance(shared, str):
+                    sh_spec: Any = {
+                        "box": True,
+                        "text": shared,
+                        "fill": "#000000",
+                        "border": None,
+                        "line_width": 0.0,
+                        "color": "#FFFFFF",
+                        "label_color": "#FFFFFF",
+                        "bold": True,
+                        "width": 19.0,
+                        "height": 22.0,
+                        "rounded": True,
+                        "name": f"{name or 'dual'}_shared",
+                    }
+                elif isinstance(shared, dict):
+                    sh_spec = dict(shared)
+                    sh_spec.setdefault("box", True)
+                    sh_spec.setdefault("fill", "#000000")
+                    sh_spec.setdefault("border", None)
+                    sh_spec.setdefault("line_width", 0.0)
+                    sh_spec.setdefault("color", "#FFFFFF")
+                    sh_spec.setdefault("label_color", "#FFFFFF")
+                    sh_spec.setdefault("bold", True)
+                    sh_spec.setdefault("rounded", True)
+                else:
+                    sh_spec = shared
+                shared_h = self._place_cycle_node(sh_spec, (cx, cy), default_color="#FFFFFF", font=font, tags=tags)
+                members.append(shared_h)
+                # Optional direct vertical feed bar entering the shared junction badge (e.g. TMS-N3 / H2O -> A)
+                feed_cfg = sh_spec.get("feed") if isinstance(sh_spec, dict) else None
+                if isinstance(feed_cfg, dict):
+                    bl_f = max(8.0, float(self.bond_length or 25.2))
+                    f_dir = str(feed_cfg.get("dir", "top")).strip().lower()
+                    f_len = float(feed_cfg.get("length_bl", 3.6)) * bl_f
+                    f_lw = float(feed_cfg.get("line_width", 2.4))
+                    f_col = normalize_hex_color(str(feed_cfg.get("color") or "#000000"))
+                    sy_sgn = -1.0 if f_dir in ("top", "up", "above", "n") else 1.0
+                    y_edge = float(shared_h.top) if sy_sgn < 0 else float(shared_h.bottom)
+                    y_far = y_edge + sy_sgn * f_len
+                    f_line = self.divider(
+                        orient="v",
+                        x=cx,
+                        y0=min(y_far, y_edge),
+                        y1=max(y_far, y_edge),
+                        color=f_col,
+                        line_width=f_lw,
+                        name=f"{shared_h.name}_feed_line",
+                        tags=tags,
+                    )
+                    members.append(f_line)
+                    f_lbl = str(feed_cfg.get("label") or feed_cfg.get("text") or "").strip()
+                    if f_lbl:
+                        fsz_f = float(feed_cfg.get("size") or max(11.0, self._default_text_size() * 0.96))
+                        f_txt = self.text(
+                            f_lbl,
+                            above=f_line if sy_sgn < 0 else None,
+                            below=f_line if sy_sgn > 0 else None,
+                            gap=float(feed_cfg.get("label_gap", 7.0)),
+                            size=fsz_f,
+                            bold=bool(feed_cfg.get("bold", False)),
+                            color=f_col,
+                            font=font,
+                            name=f"{shared_h.name}_feed_label",
+                            tags=tags,
+                        )
+                        members.append(f_txt)
+        elif m_k == "shared":
             if shared is None:
                 raise ValueError("Canvas.dual_cycle(mode='shared') requires `shared` node.")
             shared_h = self._place_cycle_node(shared, (cx, cy), font=font, tags=tags)
@@ -3761,6 +6497,7 @@ class Canvas:
         name: Optional[str] = None,
         semantic_role: str = "vector_drawing",
         tags: Optional[Sequence[str]] = None,
+        meta: Optional[Dict[str, Any]] = None,
     ) -> ItemHandle:
         """Instantiate and position a `_VectorDrawingItem` from a pure-vector builder spec dict."""
         text_items: List[_TextItem] = []
@@ -3807,6 +6544,7 @@ class Canvas:
             arrows=spec.get("arrows") or [],
             texts=text_items,
             mols=spec.get("mols") or [],
+            meta=meta,
             name=name,
             item_id=item_id,
             semantic_role=semantic_role,
@@ -3869,6 +6607,31 @@ class Canvas:
         self._register_handle(h, name)
         return h
 
+    def _resolve_site_pair(self, ref: Any) -> Optional[Tuple[Mol, str]]:
+        """Detect semantic `(mol_handle_or_name, site_str)` endpoint references for glyph-box clearance."""
+        if isinstance(ref, (tuple, list)) and len(ref) == 2 and isinstance(ref[1], str):
+            first = ref[0]
+            try:
+                if isinstance(first, Mol):
+                    return (first, ref[1])
+                h = self.resolve(first) if isinstance(first, (ItemHandle, str)) else None
+                if isinstance(h, ItemHandle) and isinstance(h._item, _MolItem):
+                    return (h._item.mol, ref[1])
+            except Exception:
+                return None
+        return None
+
+    def _collect_obstacle_ink_boxes(self, *, ignore_boxes: Sequence[Tuple[float, float, float, float]] = ()) -> List[Tuple[float, float, float, float]]:
+        """Collect all atom/label and standalone text ink bounding boxes currently on the canvas."""
+        out: List[Tuple[float, float, float, float]] = []
+        for it in self._items:
+            if isinstance(it, _MolItem):
+                out.extend(it.mol.all_ink_bboxes())
+            elif isinstance(it, _TextItem):
+                if it.semantic_role not in ("card_header", "arrow_label"):
+                    out.append(it.bbox())
+        return out
+
     def noncovalent(
         self,
         src: Any,
@@ -3888,16 +6651,39 @@ class Canvas:
         label_size: float = 9.0,
         label_color: Optional[str] = None,
         font: Optional[str] = None,
+        auto_route: bool = True,
         name: Optional[str] = None,
         semantic_role: Optional[str] = "noncovalent",
         tags: Optional[Sequence[str]] = None,
     ) -> ItemHandle:
-        """Draw H-bond/halogen/TS dashed interaction, red steric-clash zigzag, or ChemDraw-safe cubic-Bezier NOESY/HMBC arc."""
+        """Draw H-bond/halogen/TS dashed interaction, red steric-clash zigzag, or obstacle-aware NOESY/HMBC arc."""
         from .diagrams import build_noncovalent_spec
 
-        p1 = self._resolve_anchor_xy(src)
-        p2 = self._resolve_anchor_xy(dst)
+        site_src = self._resolve_site_pair(src)
+        site_dst = self._resolve_site_pair(dst)
+        raw_p1 = site_src[0].site(site_src[1]) if site_src else self._resolve_anchor_xy(src)
+        raw_p2 = site_dst[0].site(site_dst[1]) if site_dst else self._resolve_anchor_xy(dst)
+
+        ignore_boxes: List[Tuple[float, float, float, float]] = []
+        if site_src is not None:
+            p1 = site_src[0].clearance_point(site_src[1], raw_p2)
+            ignore_boxes.append(site_src[0].atom_ink_bbox(site_src[1]))
+        else:
+            p1 = raw_p1
+        if site_dst is not None:
+            p2 = site_dst[0].clearance_point(site_dst[1], raw_p1)
+            ignore_boxes.append(site_dst[0].atom_ink_bbox(site_dst[1]))
+        else:
+            p2 = raw_p2
+
+        eff_trim = 0.6 if (site_src is not None and site_dst is not None) else float(trim)
         eff_bend = bend if bend is not None else bow
+        k_low = str(kind or "hbond").strip().lower().replace("-", "_")
+        if eff_bend is None and auto_route and k_low in ("noe", "noesy", "roesy", "hmbc", "cosy", "curved_double"):
+            obs = self._collect_obstacle_ink_boxes(ignore_boxes=ignore_boxes)
+            if obs:
+                eff_bend = choose_obstacle_free_bend(p1, p2, obs, ignore_boxes=ignore_boxes)
+
         spec = build_noncovalent_spec(
             p1,
             p2,
@@ -3908,18 +6694,38 @@ class Canvas:
             dashed=dashed,
             double_headed=double_headed,
             head_size=head_size,
-            trim=trim,
+            trim=eff_trim,
             label=label,
             label_offset=label_offset,
             label_size=label_size,
             label_color=label_color,
             font_family=font,
         )
+        nc_meta = {
+            "noncovalent": {
+                "kind": kind,
+                "p1": [float(p1[0]), float(p1[1])],
+                "p2": [float(p2[0]), float(p2[1])],
+                "color": color,
+                "line_width": line_width,
+                "bend": eff_bend,
+                "dashed": dashed,
+                "double_headed": double_headed,
+                "head_size": int(head_size),
+                "trim": float(eff_trim),
+                "label": label,
+                "label_offset": float(label_offset),
+                "label_size": float(label_size),
+                "label_color": label_color,
+                "font": font,
+            }
+        }
         return self._spec_to_vector_drawing(
             spec,
             name=name,
             semantic_role=semantic_role or "noncovalent",
             tags=tags,
+            meta=nc_meta,
         )
 
     def noe_arc(
@@ -4020,7 +6826,11 @@ class Canvas:
             going_right = avg_cx >= h_src.cx
             x_start = (h_src.right + float(gap)) if going_right else (h_src.left - float(gap))
             x_edge = (min(t.left for t in h_tgts) - float(gap)) if going_right else (max(t.right for t in h_tgts) + float(gap))
-            x_bus = x_start + float(stub_ratio) * (x_edge - x_start)
+            eff_stub = float(stub_ratio)
+            if lbl_list and abs(x_edge - x_start) > 1e-3:
+                # Give labeled horizontal branches extra runway so condition text clears the vertical bus stem cleanly
+                eff_stub = min(eff_stub, 0.20)
+            x_bus = x_start + eff_stub * (x_edge - x_start)
             ys = [t.ring_cy for t in h_tgts]
             y_src = h_src.ring_cy
             y_min, y_max = min(min(ys), y_src), max(max(ys), y_src)
@@ -4343,6 +7153,7 @@ class Canvas:
         value_fmt: str = "{:.1f}",
         show_zero_line: bool = True,
         step_width: Optional[float] = None,
+        style: str = "step",
         callouts: Optional[Sequence[Dict[str, Any]]] = None,
         font_size: float = 9.5,
         font: Optional[str] = None,
@@ -4365,6 +7176,7 @@ class Canvas:
             value_fmt=value_fmt,
             show_zero_line=show_zero_line,
             step_width=step_width,
+            style=style,
             callouts=callouts,
             font_size=font_size,
             font_family=font,
@@ -4600,11 +7412,18 @@ class Canvas:
         tags: Optional[Sequence[str]] = None,
         auto_chem: bool = True,
         literal: bool = False,
+        plain_text: bool = False,
     ) -> ItemHandle:
-        """Place formatted chemistry rich text using relative handles or explicit coordinates."""
+        """Place formatted chemistry rich text using relative handles or explicit coordinates.
+
+        Set ``plain_text=True`` (or ``literal=True``) to preserve inventory codes, catalog numbers,
+        and sample IDs (e.g. ``C7B-0017``) verbatim without chemical subscript formatting.
+        """
         explicit_sz = size is not None
         size = float(self._default_text_size() if size is None else size)
         eff_font = normalize_font_name(font_family if font_family is not None else font)
+        eff_literal = bool(literal or plain_text)
+        eff_auto_chem = False if eff_literal else bool(auto_chem)
         spans = parse_workbench_text(
             content,
             default_color=color,
@@ -4612,8 +7431,8 @@ class Canvas:
             default_italic=italic,
             default_size=float(size),
             default_font=eff_font,
-            auto_chem=auto_chem,
-            literal=literal,
+            auto_chem=eff_auto_chem,
+            literal=eff_literal,
         )
         lines = split_rich_lines(spans)
         n_lines = max(1, len(lines))
@@ -4648,8 +7467,20 @@ class Canvas:
                 tx = 0.5 * (h1.right + h2.left)
             elif right_of is not None:
                 tx = right_of.right + float(gap)
+                if eff_just == "Center":
+                    bx0_m, _, bx1_m, _ = measure_rich_bbox(spans, 0.0, 0.0, just="Center", default_size=float(size))
+                    tx += 0.5 * (bx1_m - bx0_m)
+                elif eff_just == "Right":
+                    bx0_m, _, bx1_m, _ = measure_rich_bbox(spans, 0.0, 0.0, just="Right", default_size=float(size))
+                    tx += (bx1_m - bx0_m)
             elif left_of is not None:
                 tx = left_of.left - float(gap)
+                if eff_just == "Center":
+                    bx0_m, _, bx1_m, _ = measure_rich_bbox(spans, 0.0, 0.0, just="Center", default_size=float(size))
+                    tx -= 0.5 * (bx1_m - bx0_m)
+                elif eff_just == "Left":
+                    bx0_m, _, bx1_m, _ = measure_rich_bbox(spans, 0.0, 0.0, just="Left", default_size=float(size))
+                    tx -= (bx1_m - bx0_m)
             elif align_left is not None:
                 tx = align_left.left if _is_handle(align_left) else float(align_left)
             elif align_right is not None:
@@ -5118,7 +7949,14 @@ class Canvas:
             else:
                 c_txt = str(raw_c)
             spans = (
-                parse_workbench_text(c_txt, default_color=c_col, default_bold=c_bold, default_size=def_size, default_font=eff_font)
+                parse_workbench_text(
+                    c_txt,
+                    default_color=c_col,
+                    default_bold=c_bold,
+                    default_size=def_size,
+                    default_font=eff_font,
+                    auto_chem=True,
+                )
                 if c_txt
                 else []
             )
@@ -5166,7 +8004,7 @@ class Canvas:
                 sec_bg = normalize_hex_color(str(raw_r.get("bg", "#F1F5F9"))) if (not monochrome and raw_r.get("bg", "#F1F5F9")) else ""
                 sec_bold = bool(raw_r.get("bold", True))
                 sec_align = str(raw_r.get("align", "Left")).strip().capitalize()
-                sec_spans = parse_workbench_text(sec_txt, default_color=sec_col, default_bold=sec_bold, default_size=base_sz, default_font=eff_font)
+                sec_spans = parse_workbench_text(sec_txt, default_color=sec_col, default_bold=sec_bold, default_size=base_sz, default_font=eff_font, auto_chem=True)
                 sw, sh = measure_rich_spans(sec_spans, default_size=base_sz)
                 norm_rows.append(
                     {
@@ -5547,7 +8385,7 @@ class Canvas:
                 wrapped_all.extend(self._wrap_table_footnote(f_raw, total_w, fn_sz))
             if wrapped_all:
                 fn_joined = "\n".join(wrapped_all)
-                fn_spans = parse_workbench_text(fn_joined, default_color=col_hex, default_size=fn_sz, default_font=eff_font)
+                fn_spans = parse_workbench_text(fn_joined, default_color=col_hex, default_size=fn_sz, default_font=eff_font, auto_chem=True)
                 fn_y = y_bot_rule + 5.5 + 0.78 * fn_sz
                 fn_ti = _TextItem(
                     fn_spans,
@@ -5654,7 +8492,7 @@ class Canvas:
         fill_gradient: Optional[Sequence[str]] = None,
         gradient_orient: str = "v",
         border: Optional[str] = "#94A3B8",
-        line_width: float = 1.2,
+        line_width: Optional[float] = None,
         dashed: bool = False,
         rounded: bool = True,
         corner_radius: float = 600.0,
@@ -5683,6 +8521,8 @@ class Canvas:
         """Draw a rounded/plain card, oval backdrop, gradient panel, or header-bar card."""
         px = float(padding if pad_x is None else pad_x)
         py = float(padding if pad_y is None else pad_y)
+        if line_width is None:
+            line_width = 1.2 if float(self.line_width or 1.59) >= 1.3 else max(0.65, round(float(self.line_width or 0.8) * 1.05, 2))
         norm_layer = str(layer or "background").strip().lower()
         if norm_layer in ("bg", "back", "card"):
             norm_layer = "background"
@@ -5690,7 +8530,7 @@ class Canvas:
             norm_layer = "foreground"
 
         eff_font = normalize_font_name(font_family if font_family is not None else font)
-        lbl_sz = float(label_size if label_size is not None else (self.caption_size if norm_layer == "mask" else max(11.0, self.caption_size - 1.0)))
+        lbl_sz = float(label_size if label_size is not None else (self.caption_size if norm_layer == "mask" else max(7.2, self.caption_size - 1.0)))
         lbl_col = normalize_hex_color(label_color)
         lbl_spans = (
             parse_workbench_text(
@@ -5736,14 +8576,22 @@ class Canvas:
             bx0, by0, bx1, by1 = measure_rich_bbox(lbl_spans, 0.0, 0.0, just="Left", default_size=lbl_sz)
             lbl_tw, lbl_th = bx1 - bx0, by1 - by0
 
+        resolved_target_ids: List[str] = []
         if bounds is not None:
             x0, y0, x1, y1 = float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3])
         elif targets is not None:
             t_list = [targets] if isinstance(targets, (ItemHandle, GroupHandle, str)) else list(targets)
             if not t_list:
                 raise ValueError("Canvas.box(targets=...) requires at least one handle.")
-            bbs = [self.resolve(t).bbox for t in t_list]
-            header_extra = hb_bar_h if hb_spans is not None else ((lbl_th + 10.0) if (lbl_spans is not None and eff_lpos in ("top_left", "top_center")) else 0.0)
+            resolved_hs = [self.resolve(t) for t in t_list]
+            for rh in resolved_hs:
+                if isinstance(rh, GroupHandle):
+                    resolved_target_ids.extend([m.id for m in rh.leaf_items()])
+                elif isinstance(rh, ItemHandle):
+                    resolved_target_ids.append(rh.id)
+            bbs = [rh.bbox for rh in resolved_hs]
+            is_broken = str(shape or "").strip().lower() in ("broken_frame", "broken", "inline_title")
+            header_extra = hb_bar_h if hb_spans is not None else (0.0 if is_broken else ((lbl_th + 10.0) if (lbl_spans is not None and eff_lpos in ("top_left", "top_center")) else 0.0))
             x0 = min(b[0] for b in bbs) - px
             y0 = min(b[1] for b in bbs) - py - header_extra
             x1 = max(b[2] for b in bbs) + px
@@ -5767,9 +8615,20 @@ class Canvas:
             raise ValueError("Canvas.box requires targets=..., bounds=(x0,y0,x1,y1), or at=(cx,cy).")
 
         lbl_item: Optional[_TextItem] = None
+        is_broken_shape = str(shape or "").strip().lower() in ("broken_frame", "broken", "inline_title")
         if lbl_spans is not None:
             y_body0 = y0 + hb_bar_h
-            if eff_lpos == "center":
+            if is_broken_shape:
+                # True journal broken_frame: title breaks directly through the top border line
+                if eff_lpos == "top_center":
+                    lx = 0.5 * (x0 + x1)
+                    l_just = "Center"
+                else:
+                    lx = x0 + max(10.0, 0.7 * float(self.bond_length or 14.4))
+                    l_just = "Left"
+                ly = y0 + 0.34 * lbl_sz
+                lbl_item = _TextItem(lbl_spans, lx, ly, just=l_just, size=lbl_sz, font_family=eff_font)
+            elif eff_lpos == "center":
                 lx = 0.5 * (x0 + x1)
                 ly = 0.5 * (y_body0 + y1) + 0.34 * lbl_sz
                 lbl_item = _TextItem(lbl_spans, lx, ly, just="Center", size=lbl_sz, font_family=eff_font)
@@ -5830,6 +8689,9 @@ class Canvas:
             layer=norm_layer,
             label_item=lbl_item,
             header_bar=hb_obj,
+            target_ids=resolved_target_ids,
+            pad_x=px,
+            pad_y=py,
             name=name,
             item_id=item_id,
             semantic_role=semantic_role,
@@ -5850,6 +8712,7 @@ class Canvas:
         border: Optional[str] = None,
         line_width: float = 1.0,
         orbital_type: str = "sShaded",
+        flat: bool = False,
         label_color: str = "black",
         label_size: Optional[float] = None,
         label_bold: bool = True,
@@ -5916,7 +8779,7 @@ class Canvas:
             color=color,
             border=border,
             line_width=line_width,
-            orbital_type=orbital_type,
+            orbital_type="flat" if flat else orbital_type,
             layer=layer,
             label_item=lbl_item,
             name=name,
@@ -6140,18 +9003,19 @@ class Canvas:
                     mid = f"mol_data_{mol_seq}"
                 mols_out[mid] = it.mol.to_doc()
                 bx0, by0, bx1, by1 = it.bbox()
-                objects_out.append(
-                    {
-                        "id": it.item_id,
-                        "type": "mol",
-                        "name": it.name,
-                        "mol_id": mid,
-                        "semantic_role": it.semantic_role,
-                        "tags": list(it.tags),
-                        "pos": [round(float(bx0), 4), round(float(it.ring_cy()), 4)],
-                        "bbox": [round(float(bx0), 4), round(float(by0), 4), round(float(bx1), 4), round(float(by1), 4)],
-                    }
-                )
+                m_obj_out: Dict[str, Any] = {
+                    "id": it.item_id,
+                    "type": "mol",
+                    "name": it.name,
+                    "mol_id": mid,
+                    "semantic_role": it.semantic_role,
+                    "tags": list(it.tags),
+                    "pos": [round(float(bx0), 4), round(float(it.ring_cy()), 4)],
+                    "bbox": [round(float(bx0), 4), round(float(by0), 4), round(float(bx1), 4), round(float(by1), 4)],
+                }
+                if getattr(it, "stoich", None):
+                    m_obj_out["stoich"] = copy.deepcopy(it.stoich)
+                objects_out.append(m_obj_out)
             elif isinstance(it, _TextItem):
                 objects_out.append(it.to_dict())
             elif isinstance(it, _BracketItem):
@@ -6197,6 +9061,8 @@ class Canvas:
                         "explicit_label_size": bool(it.explicit_label_size),
                         "line_width": float(it.line_width),
                         "head_size": int(it.head_size),
+                        "head_width": int(getattr(it, "head_width", 300)),
+                        "head_center_size": int(getattr(it, "head_center_size", 750)),
                         "line_gap": float(it.line_gap),
                         "parallel_sep": float(it.parallel_sep),
                         "above": it.above_text,
@@ -6235,6 +9101,29 @@ class Canvas:
                         "color": it.color,
                         "line_width": float(it.line_width),
                         "head_size": int(it.head_size),
+                        "head_width": int(getattr(it, "head_width", 300)),
+                        "head_center_size": int(getattr(it, "head_center_size", 750)),
+                    }
+                )
+            elif isinstance(it, _SplineArrowItem):
+                objects_out.append(
+                    {
+                        "id": it.item_id,
+                        "type": "spline_arrow",
+                        "name": it.name,
+                        "semantic_role": it.semantic_role,
+                        "tags": list(it.tags),
+                        "segments": [[[float(p[0]), float(p[1])] for p in seg] for seg in it.segments],
+                        "head_type": it.head_type,
+                        "tail_type": it.tail_type,
+                        "dashed": bool(it.dashed),
+                        "labels": [lb.to_dict() for lb in it.labels],
+                        "badges": [copy.deepcopy(bd) for bd in it.badges],
+                        "color": it.color,
+                        "line_width": float(it.line_width),
+                        "head_size": int(it.head_size),
+                        "head_width": int(getattr(it, "head_width", 300)),
+                        "head_center_size": int(getattr(it, "head_center_size", 750)),
                     }
                 )
             elif isinstance(it, _DividerItem):
@@ -6278,6 +9167,18 @@ class Canvas:
             elif isinstance(it, _VectorDrawingItem):
                 objects_out.append(it.to_dict())
 
+            # Persist universal object flags (freeze lock, presentation frame step, local style override)
+            if objects_out:
+                last_o = objects_out[-1]
+                if bool(getattr(it, "locked", False)):
+                    last_o["locked"] = True
+                fstep = getattr(it, "frame_step", None)
+                if fstep is not None:
+                    last_o["frame_step"] = int(fstep)
+                so = getattr(it, "style_override", None)
+                if isinstance(so, dict) and so:
+                    last_o["style_override"] = copy.deepcopy(so)
+
         groups_out: List[Dict[str, Any]] = []
         for gname, h in self._named.items():
             if isinstance(h, GroupHandle):
@@ -6312,6 +9213,8 @@ class Canvas:
             "mols": mols_out,
             "objects": objects_out,
             "groups": groups_out,
+            "review_notes": copy.deepcopy(self.review_notes),
+            "reference_image": copy.deepcopy(self.reference_image),
             "metadata": copy.deepcopy(self.metadata),
         }
 
@@ -6341,7 +9244,7 @@ class Canvas:
             caption_size=float(metrics["caption_size"]) if metrics.get("caption_size") is not None else None,
             line_width=float(metrics.get("line_width", 1.59)),
             bold_width=float(metrics.get("bold_width", 3.66)),
-            bond_spacing=float(metrics.get("bond_spacing", 16.0)),
+            bond_spacing=float(metrics.get("bond_spacing", 18.0)),
             hash_spacing=float(metrics.get("hash_spacing", 5.05)),
             margin_width=float(metrics.get("margin_width", 2.01)),
             frame_width_pt=float(frame["frame_width_pt"]) if frame.get("frame_width_pt") is not None else None,
@@ -6377,7 +9280,14 @@ class Canvas:
                     raise KeyError(f"Object {oid!r} references missing mol_id {mid!r}.")
                 mol = Mol.from_doc(raw_mols[mid])
                 item_id = oid or cv._alloc_item_id("mol", oname)
-                m_item = _MolItem(mol, name=oname, item_id=item_id, semantic_role=orole, tags=otags)
+                m_item = _MolItem(
+                    mol,
+                    name=oname,
+                    item_id=item_id,
+                    semantic_role=orole,
+                    tags=otags,
+                    stoich=obj.get("stoich") if isinstance(obj.get("stoich"), dict) else None,
+                )
                 mol_items_by_id[item_id] = m_item
                 item = m_item
             elif otype == "text":
@@ -6435,6 +9345,8 @@ class Canvas:
                     explicit_label_size=bool(obj.get("explicit_label_size", True)),
                     line_width=float(obj.get("line_width", 1.4)),
                     head_size=int(obj.get("head_size", 850)),
+                    head_width=int(obj.get("head_width", 300)),
+                    head_center_size=int(obj.get("head_center_size", 750)),
                     line_gap=float(obj.get("line_gap", 14.5)),
                     parallel_sep=float(obj.get("parallel_sep", 13.5)),
                     above_text=obj.get("above"),
@@ -6462,6 +9374,32 @@ class Canvas:
                     color=str(obj.get("color", "#000000")),
                     line_width=float(obj.get("line_width", 1.35)),
                     head_size=int(obj.get("head_size", 800)),
+                    head_width=int(obj.get("head_width", 300)),
+                    head_center_size=int(obj.get("head_center_size", 750)),
+                    name=oname,
+                    item_id=item_id,
+                    semantic_role=orole,
+                    tags=otags,
+                )
+            elif otype == "spline_arrow":
+                item_id = oid or cv._alloc_item_id("spline_arrow", oname)
+                segs_in = [
+                    tuple((float(p[0]), float(p[1])) for p in seg[:4])
+                    for seg in (obj.get("segments") or [])
+                    if len(seg) >= 4
+                ]
+                item = _SplineArrowItem(
+                    segs_in,  # type: ignore[arg-type]
+                    head_type=str(obj.get("head_type", "Full")),
+                    tail_type=str(obj.get("tail_type", "")),
+                    dashed=bool(obj.get("dashed", False)),
+                    labels=[_TextItem.from_dict(ld) for ld in (obj.get("labels") or [])],
+                    badges=obj.get("badges"),
+                    color=str(obj.get("color", "#000000")),
+                    line_width=float(obj.get("line_width", 1.25)),
+                    head_size=int(obj.get("head_size", 800)),
+                    head_width=int(obj.get("head_width", 300)),
+                    head_center_size=int(obj.get("head_center_size", 750)),
                     name=oname,
                     item_id=item_id,
                     semantic_role=orole,
@@ -6513,6 +9451,15 @@ class Canvas:
             else:
                 raise ValueError(f"Unsupported canvas document object type {otype!r}.")
 
+            item.locked = bool(obj.get("locked", False))
+            if obj.get("frame_step") is not None:
+                try:
+                    item.frame_step = int(obj["frame_step"])
+                except Exception:
+                    item.frame_step = None
+            if isinstance(obj.get("style_override"), dict):
+                item.style_override = copy.deepcopy(obj["style_override"])
+
             cv._items.append(item)
             handle = ItemHandle(item, cv)
             cv._register_handle(handle, oname)
@@ -6526,6 +9473,13 @@ class Canvas:
             m_ids = [str(mid) for mid in (grp.get("members") or []) if str(mid) in cv._by_id]
             if gid and m_ids:
                 cv.group([cv._by_id[mid] for mid in m_ids], name=gid)
+
+        raw_notes = doc.get("review_notes")
+        if isinstance(raw_notes, list):
+            cv.review_notes = [copy.deepcopy(n) for n in raw_notes if isinstance(n, dict)]
+        raw_ref = doc.get("reference_image")
+        if isinstance(raw_ref, dict) and raw_ref.get("path"):
+            cv.reference_image = copy.deepcopy(raw_ref)
 
         return cv
 
@@ -6545,8 +9499,13 @@ class Canvas:
             xml_text = raw_str
         else:
             p = Path(cdxml_path_or_text).expanduser()
-            xml_text = p.read_text(encoding="utf-8")
             doc_id_default = p.stem
+            if p.suffix.lower() == ".cdx":
+                from ..io.normalizer import cdx_bytes_to_cdxml_text
+
+                xml_text = cdx_bytes_to_cdxml_text(p.read_bytes())
+            else:
+                xml_text = p.read_text(encoding="utf-8")
 
         root = ET.fromstring(xml_text)
         ct: Dict[int, str] = {2: "#FFFFFF", 3: "#000000"}
@@ -6630,6 +9589,8 @@ class Canvas:
                         radius=rad_a,
                         angular_size=float(el.attrib.get("AngularSize", "90.0") or "90.0"),
                         head_type=str(el.attrib.get("ArrowheadHead", "Full") or "Full"),
+                        tail_type=str(el.attrib.get("ArrowheadTail", "") or ""),
+                        dashed=("dashed" in str(el.attrib.get("LineType", "")).lower()),
                         color=c_hex,
                         line_width=lw_a,
                         head_size=hsz_a,
@@ -6728,18 +9689,168 @@ class Canvas:
                     )
                     cv._items.append(item)
                     cv._register_handle(ItemHandle(item, cv), iid)
-                elif gtype == "Line":
-                    orient_g = "v" if abs(x1 - x0) < abs(y1 - y0) else "h"
-                    iid = cv._alloc_item_id("divider", None)
-                    item = _DividerItem(
+                elif gtype == "Oval":
+                    ft = str(el.attrib.get("FillType", "")).lower()
+                    ot = str(el.attrib.get("OvalType", "")).lower()
+                    fill_s = ("solid" in ft) or ("filled" in ot) or ("shaded" in ot)
+                    iid = cv._alloc_item_id("box", None)
+                    item = _BoxItem(
                         x0,
                         y0,
                         x1,
                         y1,
-                        orient=orient_g,
-                        color=c_hex,
+                        fill=c_hex if fill_s else None,
+                        border=c_hex if (not fill_s and lw_g > 0) else None,
                         line_width=lw_g,
                         dashed=dashed_g,
+                        shape="oval",
+                        layer="background",
+                        name=iid,
+                        item_id=iid,
+                    )
+                    cv._items.append(item)
+                    cv._register_handle(ItemHandle(item, cv), iid)
+                elif gtype == "Arc":
+                    # Legacy ChemDraw curved arrows stored as <graphic GraphicType="Arc" AngularSize="..." ArrowType="...">
+                    ang_sz = float(el.attrib.get("AngularSize", "90.0") or "90.0")
+                    cx_g, cy_g = _xy(el.attrib.get("Center3D"))
+                    maj_x, maj_y = _xy(el.attrib.get("MajorAxisEnd3D"))
+                    if cx_g == 0.0 and cy_g == 0.0 and (x1 > x0 or y1 > y0):
+                        cx_g, cy_g = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+                        rad_g = max(abs(x1 - x0), abs(y1 - y0), 16.0) * 0.5
+                    else:
+                        rad_g = math.hypot(maj_x - cx_g, maj_y - cy_g) or max(abs(x1 - x0), abs(y1 - y0), 16.0) * 0.5
+                    a_type = str(el.attrib.get("ArrowType", "FullHead") or "FullHead").lower()
+                    htype = "HalfLeft" if "half" in a_type else ("Full" if "head" in a_type or "full" in a_type else "")
+                    iid = cv._alloc_item_id("curved_arrow", None)
+                    item = _CurvedArrowItem(
+                        tail=(x0, y0),
+                        head=(x1, y1),
+                        center=(cx_g, cy_g),
+                        radius=rad_g,
+                        angular_size=ang_sz,
+                        head_type=htype or "Full",
+                        dashed=dashed_g,
+                        color=c_hex,
+                        line_width=lw_g,
+                        head_size=int(float(el.attrib.get("HeadSize", "800") or "800")),
+                        name=iid,
+                        item_id=iid,
+                    )
+                    cv._items.append(item)
+                    cv._register_handle(ItemHandle(item, cv), iid)
+                elif gtype == "Bracket":
+                    iid = cv._alloc_item_id("bracket", None)
+                    item = _BracketItem(
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        color=c_hex,
+                        line_width=lw_g,
+                        name=iid,
+                        item_id=iid,
+                    )
+                    cv._items.append(item)
+                    cv._register_handle(ItemHandle(item, cv), iid)
+                elif gtype == "Orbital":
+                    # Preserve standalone ChemDraw orbitals cleanly in canvas metadata + visual oval proxy
+                    orb_type = str(el.attrib.get("OrbitalType", "pFilled") or "pFilled")
+                    cx_o, cy_o = _xy(el.attrib.get("Center3D"))
+                    if cx_o == 0.0 and cy_o == 0.0:
+                        cx_o, cy_o = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+                    orbs = cv.metadata.setdefault("preserved_orbitals", [])
+                    orbs.append(
+                        {
+                            "orbital_type": orb_type,
+                            "bbox": [x0, y0, x1, y1],
+                            "center": [cx_o, cy_o],
+                            "color": c_hex,
+                            "line_width": lw_g,
+                        }
+                    )
+                    # Also emit a clean editable translucent orbital proxy box so it renders & moves on canvas
+                    iid = cv._alloc_item_id("box", None)
+                    item = _BoxItem(
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        fill=c_hex if "filled" in orb_type.lower() or "shaded" in orb_type.lower() else None,
+                        fill_opacity=0.22 if ("filled" in orb_type.lower() or "shaded" in orb_type.lower()) else 1.0,
+                        border=c_hex,
+                        line_width=lw_g,
+                        shape="oval",
+                        layer="background",
+                        name=iid,
+                        item_id=iid,
+                        semantic_role="orbital",
+                    )
+                    cv._items.append(item)
+                    cv._register_handle(ItemHandle(item, cv), iid)
+                elif gtype == "Line":
+                    a_type = str(el.attrib.get("ArrowType", "") or "").strip()
+                    if a_type:
+                        # Legacy ChemDraw straight reaction arrow encoded as <graphic GraphicType="Line" ArrowType="...">
+                        h_x, h_y = _xy(el.attrib.get("Head3D"))
+                        t_x, t_y = _xy(el.attrib.get("Tail3D"))
+                        if h_x == 0.0 and h_y == 0.0 and t_x == 0.0 and t_y == 0.0:
+                            t_x, t_y, h_x, h_y = x0, 0.5 * (y0 + y1), x1, 0.5 * (y0 + y1)
+                        iid = cv._alloc_item_id("arrow", None)
+                        sh = {
+                            "tail": (t_x, t_y),
+                            "head": (h_x, h_y),
+                            "head_type": "HalfLeft" if "half" in a_type.lower() else "Full",
+                            "tail_type": "Full" if "double" in a_type.lower() or "equil" in a_type.lower() else "",
+                            "arrow_style": "Solid",
+                            "line_type": str(el.attrib.get("LineType", "") or ""),
+                            "color": c_hex,
+                            "line_width": lw_g,
+                            "head_size": int(float(el.attrib.get("HeadSize", "850") or "850")),
+                        }
+                        item = _ArrowItem(shafts=[sh], labels=[], name=iid, item_id=iid)
+                    else:
+                        orient_g = "v" if abs(x1 - x0) < abs(y1 - y0) else "h"
+                        iid = cv._alloc_item_id("divider", None)
+                        item = _DividerItem(
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            orient=orient_g,
+                            color=c_hex,
+                            line_width=lw_g,
+                            dashed=dashed_g,
+                            name=iid,
+                            item_id=iid,
+                        )
+                    cv._items.append(item)
+                    cv._register_handle(ItemHandle(item, cv), iid)
+            elif el.tag == "bracketedgroup":
+                # Polymer / repeat / TS bracketed group
+                bx0, by0, bx1, by1 = _bb(el.attrib.get("BoundingBox"))
+                if bx1 <= bx0 and by1 <= by0:
+                    # Fallback: derive bbox from child <bracketattachment> graphics or overall canvas
+                    b_pts = []
+                    for ch in el.iter():
+                        if "BoundingBox" in ch.attrib:
+                            b_pts.append(_bb(ch.attrib["BoundingBox"]))
+                    if b_pts:
+                        bx0 = min(b[0] for b in b_pts)
+                        by0 = min(b[1] for b in b_pts)
+                        bx1 = max(b[2] for b in b_pts)
+                        by1 = max(b[3] for b in b_pts)
+                if bx1 > bx0 or by1 > by0:
+                    rep_cnt = str(el.attrib.get("RepeatCount") or el.attrib.get("PolymerRepeatPattern") or "")
+                    iid = cv._alloc_item_id("bracket", None)
+                    item = _BracketItem(
+                        bx0,
+                        by0,
+                        bx1,
+                        by1,
+                        charge=rep_cnt,
+                        color=c_hex,
+                        line_width=lw,
                         name=iid,
                         item_id=iid,
                     )
@@ -6748,8 +9859,17 @@ class Canvas:
 
         return cv
 
-    def save_doc(self, out_path: Union[str, Path], *, doc_id: Optional[str] = None) -> Path:
-        """Write reversible `.csmith.json` document to disk."""
+    def save_doc(
+        self,
+        out_path: Union[str, Path],
+        *,
+        doc_id: Optional[str] = None,
+        notify_live: bool = True,
+    ) -> Path:
+        """Write reversible `.csmith.json` document to disk and notify any live desktop workstation."""
+        import os
+        import tempfile
+
         dst = Path(out_path).expanduser()
         if not dst.name.lower().endswith(".csmith.json") and dst.suffix.lower() != ".json":
             dst = dst.with_name(f"{dst.stem}.csmith.json")
@@ -6757,6 +9877,20 @@ class Canvas:
         eff_id = doc_id if doc_id is not None else (self.doc_id or dst.name.replace(".csmith.json", "").replace(".json", ""))
         payload = self.to_doc(doc_id=eff_id)
         dst.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        # Single-truth projection hook: register every real user/agent save so desktop session switcher sees it immediately
+        if notify_live and os.environ.get("CHEMSMITH_NO_LIVE_PUSH", "").strip() not in ("1", "true", "yes"):
+            try:
+                resolved = dst.resolve()
+                tmp_root = Path(tempfile.gettempdir()).resolve()
+                if tmp_root not in resolved.parents:
+                    from ..desktop_ipc import register_live_doc, send_ipc_command
+
+                    open_cnt = len(self.list_review_notes(status="open"))
+                    register_live_doc(resolved, source="AI 会话", open_review_count=open_cnt)
+                    send_ipc_command("doc_saved", {"doc_path": str(resolved)}, timeout=0.45)
+            except Exception:
+                pass
         return dst
 
     @classmethod
@@ -6923,9 +10057,17 @@ class Canvas:
                 "LabelJustification": ti.just,
             }
             if ti.line_height is not None:
-                attrs["LineHeight"] = f"{ti.line_height:.1f}"
+                attrs["LineHeight"] = f"{ti.line_height:.2f}"
             elif any("\n" in sp.text for sp in ti.spans):
                 attrs["LineHeight"] = "auto"
+            if abs(float(getattr(ti, "rotation", 0.0) or 0.0)) > 1e-3:
+                attrs["RotationAngle"] = f"{float(ti.rotation):.2f}"
+            if float(getattr(ti, "opacity", 1.0)) < 0.999:
+                attrs["Opacity"] = f"{float(ti.opacity):.3f}"
+            if getattr(ti, "bg_color", None):
+                attrs["BgColor"] = str(ti.bg_color)
+            if getattr(ti, "bg_border", None):
+                attrs["BgBorder"] = str(ti.bg_border)
             t_el = ET.Element("t", attrs)
             spans_to_s_elements(t_el, ti.spans, color_table, default_size=ti.size, font_table=font_table)
             return t_el
@@ -6941,6 +10083,9 @@ class Canvas:
             dashed: bool = False,
             wavy: bool = False,
             layer: Optional[str] = None,
+            dash_pattern: Optional[Sequence[float]] = None,
+            stroke_opacity: Optional[float] = None,
+            line_cap: Optional[str] = None,
         ) -> ET.Element:
             cidx = color_table.register(color_hex)
             attrs: Dict[str, str] = {
@@ -6955,6 +10100,12 @@ class Canvas:
                 attrs["LineType"] = "Wavy"
             elif dashed:
                 attrs["LineType"] = "Dashed"
+            if dash_pattern:
+                attrs["DashPattern"] = ",".join(f"{float(v):.1f}" for v in dash_pattern) if isinstance(dash_pattern, (list, tuple)) else str(dash_pattern)
+            if stroke_opacity is not None and float(stroke_opacity) < 0.999:
+                attrs["StrokeOpacity"] = f"{float(stroke_opacity):.3f}"
+            if line_cap:
+                attrs["LineCap"] = str(line_cap)
             if layer:
                 attrs["ChemSmithLayer"] = str(layer)
             return ET.Element("graphic", attrs)
@@ -6964,8 +10115,10 @@ class Canvas:
                 bx, by = float(bd["x"]) + dx, float(bd["y"]) + dy
                 rx_b, ry_b = float(bd["rx"]), float(bd["ry"])
                 f_idx = color_table.register(str(bd.get("fill", "#111827")))
-                if str(bd.get("style", "circle")) == "pill":
+                st_bd = str(bd.get("style", "circle"))
+                if st_bd in ("pill", "round_square"):
                     bb_b = f"{bx - rx_b:.2f} {by - ry_b:.2f} {bx + rx_b:.2f} {by + ry_b:.2f}"
+                    cr_val = "280" if st_bd == "round_square" else "900"
                     page_fg.append(
                         ET.Element(
                             "graphic",
@@ -6975,7 +10128,7 @@ class Canvas:
                                 "GraphicType": "Rectangle",
                                 "RectangleType": "RoundEdge Filled",
                                 "FillType": "Solid",
-                                "CornerRadius": "900",
+                                "CornerRadius": cr_val,
                                 "BoundingBox": bb_b,
                                 "color": str(f_idx),
                                 "LineWidth": "0.00",
@@ -6993,7 +10146,7 @@ class Canvas:
                                     "Z": alloc_z(),
                                     "GraphicType": "Rectangle",
                                     "RectangleType": "RoundEdge",
-                                    "CornerRadius": "900",
+                                    "CornerRadius": cr_val,
                                     "BoundingBox": bb_b,
                                     "color": str(b_idx),
                                     "LineWidth": f"{float(bd.get('line_width', 1.0)):.2f}",
@@ -7199,9 +10352,9 @@ class Canvas:
                             "Head3D": f"{hx + dx:.2f} {hy + dy:.2f} 0",
                             "ArrowheadHead": sh.get("head_type", "Full"),
                             "ArrowheadType": "Solid",
-                            "HeadSize": str(int(sh.get("head_size", 850))),
-                            "HeadCenterSize": "750",
-                            "HeadWidth": "300",
+                            "HeadSize": str(int(sh.get("head_size", it.head_size))),
+                            "HeadCenterSize": str(int(sh.get("head_center_size", getattr(it, "head_center_size", 750)))),
+                            "HeadWidth": str(int(sh.get("head_width", getattr(it, "head_width", 300)))),
                             "LineWidth": f"{float(sh.get('line_width', 1.4)):.2f}",
                             "color": str(cidx),
                         }
@@ -7214,9 +10367,9 @@ class Canvas:
                         "Head3D": f"{hx + dx:.2f} {hy + dy:.2f} 0",
                         "ArrowheadHead": sh["head_type"],
                         "ArrowheadType": sh["arrow_style"],
-                        "HeadSize": str(int(sh.get("head_size", 850))),
-                        "HeadCenterSize": "750",
-                        "HeadWidth": "300",
+                        "HeadSize": str(int(sh.get("head_size", it.head_size))),
+                        "HeadCenterSize": str(int(sh.get("head_center_size", getattr(it, "head_center_size", 750)))),
+                        "HeadWidth": str(int(sh.get("head_width", getattr(it, "head_width", 300)))),
                         "LineWidth": f"{float(sh.get('line_width', 1.4)):.2f}",
                         "color": str(cidx),
                     }
@@ -7224,6 +10377,11 @@ class Canvas:
                         a_attr["ArrowheadTail"] = sh["tail_type"]
                     if sh.get("line_type"):
                         a_attr["LineType"] = sh["line_type"]
+                    if sh.get("dash_pattern"):
+                        dp_s = sh["dash_pattern"]
+                        a_attr["DashPattern"] = ",".join(f"{float(v):.1f}" for v in dp_s) if isinstance(dp_s, (list, tuple)) else str(dp_s)
+                    if sh.get("stroke_opacity") is not None and float(sh["stroke_opacity"]) < 0.999:
+                        a_attr["StrokeOpacity"] = f"{float(sh['stroke_opacity']):.3f}"
                     if sh.get("shaft_spacing"):
                         a_attr["ArrowShaftSpacing"] = str(int(sh["shaft_spacing"]))
                     page_mid.append(ET.Element("arrow", a_attr))
@@ -7253,6 +10411,8 @@ class Canvas:
                     "ArrowheadHead": it.head_type,
                     "ArrowheadType": "Solid",
                     "HeadSize": str(it.head_size),
+                    "HeadCenterSize": str(int(getattr(it, "head_center_size", 750))),
+                    "HeadWidth": str(int(getattr(it, "head_width", 300))),
                     "LineWidth": f"{it.line_width:.2f}",
                     "color": str(cidx),
                 }
@@ -7260,7 +10420,44 @@ class Canvas:
                     a_attr["ArrowheadTail"] = it.tail_type
                 if it.dashed:
                     a_attr["LineType"] = "Dashed"
+                if getattr(it, "dash_pattern", None):
+                    dp_c = it.dash_pattern
+                    a_attr["DashPattern"] = ",".join(f"{float(v):.1f}" for v in dp_c) if isinstance(dp_c, (list, tuple)) else str(dp_c)
+                if float(getattr(it, "stroke_opacity", 1.0)) < 0.999:
+                    a_attr["StrokeOpacity"] = f"{float(it.stroke_opacity):.3f}"
                 page_mid.append(ET.Element("arrow", a_attr))
+                if it.badges:
+                    emit_badge_elems(it.badges)
+                for lb in it.labels:
+                    page_fg.append(emit_text_elem(lb))
+            elif isinstance(it, _SplineArrowItem):
+                cidx = color_table.register(it.color)
+                cpts_sp = it.to_cdx_curve_points_str(dx=dx, dy=dy)
+                sbb = it.bbox()
+                sp_attr: Dict[str, str] = {
+                    "id": alloc_id(),
+                    "Z": alloc_z(),
+                    "FillType": "None",
+                    "CurvePoints": cpts_sp,
+                    "BoundingBox": f"{sbb[0] + dx:.2f} {sbb[1] + dy:.2f} {sbb[2] + dx:.2f} {sbb[3] + dy:.2f}",
+                    "LineWidth": f"{it.line_width:.2f}",
+                    "color": str(cidx),
+                    "ChemSmithLayer": "arrow",
+                }
+                if it.head_type and it.head_type.lower() not in ("none", "unspecified"):
+                    sp_attr["ArrowheadHead"] = it.head_type
+                    sp_attr["ArrowheadType"] = "Solid"
+                    sp_attr["HeadSize"] = str(it.head_size)
+                    sp_attr["HeadCenterSize"] = str(int(getattr(it, "head_center_size", 750)))
+                    sp_attr["HeadWidth"] = str(int(getattr(it, "head_width", 300)))
+                    sp_attr["CurveType"] = "10" if it.dashed else "8"
+                else:
+                    sp_attr["CurveType"] = "2" if it.dashed else "0"
+                if it.tail_type and it.tail_type.lower() not in ("none", "unspecified"):
+                    sp_attr["ArrowheadTail"] = it.tail_type
+                if it.dashed:
+                    sp_attr["LineType"] = "Dashed"
+                page_mid.append(ET.Element("curve", sp_attr))
                 if it.badges:
                     emit_badge_elems(it.badges)
                 for lb in it.labels:
@@ -7380,25 +10577,58 @@ class Canvas:
                             )
                         if isinstance(it.header_bar.get("text_item"), _TextItem):
                             page_fg.append(emit_text_elem(it.header_bar["text_item"]))
+                    is_broken_notched = (
+                        it.label_item is not None
+                        and str(getattr(it, "shape", "") or "").strip().lower() in ("broken_frame", "broken", "inline_title")
+                    )
                     if it.border and it.line_width > 0.0:
                         bcidx = color_table.register(it.border)
-                        b_attr: Dict[str, str] = {
-                            "id": alloc_id(),
-                            "Z": alloc_z(),
-                            "GraphicType": "Rectangle",
-                            "BoundingBox": bb_str,
-                            "color": str(bcidx),
-                            "LineWidth": f"{it.line_width:.2f}",
-                            "ChemSmithLayer": layer_tag,
-                        }
-                        if it.rounded:
-                            b_attr["RectangleType"] = "RoundEdge"
-                            b_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
-                        elif it.shadow:
-                            b_attr["RectangleType"] = "Shadow"
-                        if it.dashed:
-                            b_attr["LineType"] = "Dashed"
-                        target_bucket.append(ET.Element("graphic", b_attr))
+                        if is_broken_notched:
+                            # True physical gap in the top border around the title (works on transparent/colored backgrounds too!)
+                            bx0, by0, bx1, by1 = it.x0 + dx, it.y0 + dy, it.x1 + dx, it.y1 + dy
+                            t_bb = it.label_item.bbox()
+                            gx0 = max(bx0 + 4.0, t_bb[0] + dx - 4.0)
+                            gx1 = min(bx1 - 4.0, t_bb[2] + dx + 4.0)
+                            segs = [
+                                (bx0, by0, bx0, by1),
+                                (bx0, by1, bx1, by1),
+                                (bx1, by1, bx1, by0),
+                            ]
+                            if gx0 > bx0 + 2.0:
+                                segs.append((bx0, by0, gx0, by0))
+                            if bx1 > gx1 + 2.0:
+                                segs.append((gx1, by0, bx1, by0))
+                            for sx0, sy0, sx1, sy1 in segs:
+                                l_attr: Dict[str, str] = {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Line",
+                                    "BoundingBox": f"{sx0:.2f} {sy0:.2f} {sx1:.2f} {sy1:.2f}",
+                                    "color": str(bcidx),
+                                    "LineWidth": f"{it.line_width:.2f}",
+                                    "ChemSmithLayer": layer_tag,
+                                }
+                                if it.dashed:
+                                    l_attr["LineType"] = "Dashed"
+                                target_bucket.append(ET.Element("graphic", l_attr))
+                        else:
+                            b_attr: Dict[str, str] = {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Rectangle",
+                                "BoundingBox": bb_str,
+                                "color": str(bcidx),
+                                "LineWidth": f"{it.line_width:.2f}",
+                                "ChemSmithLayer": layer_tag,
+                            }
+                            if it.rounded:
+                                b_attr["RectangleType"] = "RoundEdge"
+                                b_attr["CornerRadius"] = f"{int(round(it.corner_radius))}"
+                            elif it.shadow:
+                                b_attr["RectangleType"] = "Shadow"
+                            if it.dashed:
+                                b_attr["LineType"] = "Dashed"
+                            target_bucket.append(ET.Element("graphic", b_attr))
                 if it.label_item is not None:
                     page_fg.append(emit_text_elem(it.label_item))
             elif isinstance(it, _SphereItem):
@@ -7407,26 +10637,51 @@ class Canvas:
                 scidx = color_table.register(it.color)
                 ot_s = it.orbital_type
                 ot_s_low = ot_s.lower()
-                sp_bucket.append(
-                    ET.Element(
-                        "graphic",
-                        {
-                            "id": alloc_id(),
-                            "Z": alloc_z(),
-                            "GraphicType": "Orbital",
-                            "OvalType": "Circle Shaded" if "shaded" in ot_s_low else "Circle Filled",
-                            "OrbitalType": ot_s,
-                            "Center3D": f"{cx_s:.2f} {cy_s:.2f} 0",
-                            "MajorAxisEnd3D": f"{cx_s + r_s:.2f} {cy_s:.2f} 0",
-                            "MinorAxisEnd3D": f"{cx_s:.2f} {cy_s + r_s:.2f} 0",
-                            "BoundingBox": f"{cx_s - r_s:.2f} {cy_s - r_s:.2f} {cx_s + r_s:.2f} {cy_s + r_s:.2f}",
-                            "LineWidth": f"{it.line_width:.2f}",
-                            "color": str(scidx),
-                        },
+                sp_layer_attr = str(getattr(it, "layer", None) or "foreground")
+                if ot_s_low in ("flat", "solid", "circle", "dot", "plain"):
+                    sp_bucket.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Oval",
+                                "OvalType": "Circle Filled",
+                                "FillType": "Solid",
+                                "FillOpacity": "1.00",
+                                "ChemSmithLayer": sp_layer_attr,
+                                "Center3D": f"{cx_s:.2f} {cy_s:.2f} 0",
+                                "MajorAxisEnd3D": f"{cx_s + r_s:.2f} {cy_s:.2f} 0",
+                                "MinorAxisEnd3D": f"{cx_s:.2f} {cy_s + r_s:.2f} 0",
+                                "BoundingBox": f"{cx_s - r_s:.2f} {cy_s - r_s:.2f} {cx_s + r_s:.2f} {cy_s + r_s:.2f}",
+                                "LineWidth": "0.00",
+                                "color": str(scidx),
+                            },
+                        )
                     )
-                )
+                else:
+                    sp_bucket.append(
+                        ET.Element(
+                            "graphic",
+                            {
+                                "id": alloc_id(),
+                                "Z": alloc_z(),
+                                "GraphicType": "Orbital",
+                                "OvalType": "Circle Shaded" if "shaded" in ot_s_low else "Circle Filled",
+                                "OrbitalType": ot_s,
+                                "ChemSmithLayer": sp_layer_attr,
+                                "Center3D": f"{cx_s:.2f} {cy_s:.2f} 0",
+                                "MajorAxisEnd3D": f"{cx_s + r_s:.2f} {cy_s:.2f} 0",
+                                "MinorAxisEnd3D": f"{cx_s:.2f} {cy_s + r_s:.2f} 0",
+                                "BoundingBox": f"{cx_s - r_s:.2f} {cy_s - r_s:.2f} {cx_s + r_s:.2f} {cy_s + r_s:.2f}",
+                                "LineWidth": f"{it.line_width:.2f}",
+                                "color": str(scidx),
+                            },
+                        )
+                    )
                 if it.border:
                     bcidx_s = color_table.register(it.border)
+                    b_lw_s = max(0.85, float(it.line_width or 0.0))
                     sp_bucket.append(
                         ET.Element(
                             "graphic",
@@ -7435,16 +10690,38 @@ class Canvas:
                                 "Z": alloc_z(),
                                 "GraphicType": "Oval",
                                 "OvalType": "Circle",
+                                "FillType": "None",
+                                "ChemSmithLayer": sp_layer_attr,
                                 "Center3D": f"{cx_s:.2f} {cy_s:.2f} 0",
                                 "MajorAxisEnd3D": f"{cx_s + r_s:.2f} {cy_s:.2f} 0",
                                 "MinorAxisEnd3D": f"{cx_s:.2f} {cy_s + r_s:.2f} 0",
                                 "BoundingBox": f"{cx_s - r_s:.2f} {cy_s - r_s:.2f} {cx_s + r_s:.2f} {cy_s + r_s:.2f}",
-                                "LineWidth": f"{it.line_width:.2f}",
+                                "LineWidth": f"{b_lw_s:.2f}",
                                 "color": str(bcidx_s),
                             },
                         )
                     )
                 if it.label_item is not None:
+                    if str(getattr(it, "shape", "") or "").strip().lower() in ("broken_frame", "broken", "inline_title"):
+                        # Crisp white cutout pill masking the top border directly behind the broken-frame title
+                        t_bb = it.label_item.bbox()
+                        w_cidx = color_table.register("#FFFFFF")
+                        mask_bb = f"{t_bb[0] + dx - 4.0:.2f} {t_bb[1] + dy - 1.5:.2f} {t_bb[2] + dx + 4.0:.2f} {t_bb[3] + dy + 1.5:.2f}"
+                        page_fg.append(
+                            ET.Element(
+                                "graphic",
+                                {
+                                    "id": alloc_id(),
+                                    "Z": alloc_z(),
+                                    "GraphicType": "Rectangle",
+                                    "FillType": "Solid",
+                                    "BoundingBox": mask_bb,
+                                    "color": str(w_cidx),
+                                    "LineWidth": "0.00",
+                                    "ChemSmithLayer": "mask",
+                                },
+                            )
+                        )
                     page_fg.append(emit_text_elem(it.label_item))
             elif isinstance(it, _TableItem):
                 for r in it.rects:
@@ -7513,13 +10790,17 @@ class Canvas:
                             triplets.extend([(vx, vy), (vx, vy), (vx, vy)])
                     return " ".join(f"{px_v:.2f} {py_v:.2f}" for px_v, py_v in triplets)
 
+                def _is_valid_color(c_val: Any) -> bool:
+                    s = str(c_val or "").strip().lower()
+                    return bool(s) and s not in ("none", "transparent", "null")
+
                 for r in it.rects:
                     rx0, ry0, rx1, ry1 = float(r["x0"]) + dx, float(r["y0"]) + dy, float(r["x1"]) + dx, float(r["y1"]) + dy
                     bb_r = f"{min(rx0, rx1):.2f} {min(ry0, ry1):.2f} {max(rx0, rx1):.2f} {max(ry0, ry1):.2f}"
-                    rlay = str(r.get("layer", "mid") or "mid").strip().lower()
-                    rbucket = page_fg if rlay == "foreground" else (page_bg if rlay == "bg" else page_mid)
-                    cl_r = rlay if rlay in ("bg", "mid", "foreground", "badge") else "mid"
-                    if r.get("fill") or r.get("fill_gradient"):
+                    rlay = str(r.get("layer", "bg") or "bg").strip().lower()
+                    rbucket = page_fg if rlay == "foreground" else (page_mid if rlay == "mid" else page_bg)
+                    cl_r = rlay if rlay in ("bg", "mid", "foreground", "badge") else "bg"
+                    if _is_valid_color(r.get("fill")) or r.get("fill_gradient"):
                         fc_r = color_table.register(str(r.get("fill") or r["fill_gradient"][0]))
                         ra: Dict[str, str] = {
                             "id": alloc_id(),
@@ -7540,7 +10821,7 @@ class Canvas:
                             ra["RectangleType"] = "RoundEdge Filled"
                             ra["CornerRadius"] = str(int(round(float(r.get("corner_radius", 400)))))
                         rbucket.append(ET.Element("graphic", ra))
-                    if r.get("stroke") and float(r.get("line_width", 1.0)) > 0.0:
+                    if _is_valid_color(r.get("stroke")) and float(r.get("line_width", 1.0)) > 0.0:
                         sc_r = color_table.register(str(r["stroke"]))
                         sa: Dict[str, str] = {
                             "id": alloc_id(),
@@ -7564,7 +10845,7 @@ class Canvas:
                     olay = str(o.get("layer", "foreground") or "foreground").strip().lower()
                     obucket = page_bg if olay == "bg" else (page_mid if olay == "mid" else page_fg)
                     cl_o = olay if olay in ("bg", "mid", "foreground", "badge") else "foreground"
-                    if o.get("fill"):
+                    if _is_valid_color(o.get("fill")):
                         fc_o = color_table.register(str(o["fill"]))
                         is_sh_o = bool(o.get("gradient_sphere", False))
                         oa: Dict[str, str] = {
@@ -7586,7 +10867,7 @@ class Canvas:
                         if float(o.get("fill_opacity", 1.0)) < 0.999:
                             oa["FillOpacity"] = f"{float(o['fill_opacity']):.3f}"
                         obucket.append(ET.Element("graphic", oa))
-                    if o.get("stroke") and float(o.get("line_width", 1.0)) > 0.0:
+                    if _is_valid_color(o.get("stroke")) and float(o.get("line_width", 1.0)) > 0.0:
                         sc_o = color_table.register(str(o["stroke"]))
                         osa: Dict[str, str] = {
                             "id": alloc_id(),
@@ -7615,12 +10896,17 @@ class Canvas:
                         sc_p = str(p.get("stroke") or p.get("color") or "#000000")
                         lw_p = float(p.get("line_width", 1.3))
                         ln_lay = "foreground" if play == "foreground" else None
+                        dp_open = p.get("dash_pattern")
                         for pi_l in range(len(pts_p) - 1):
                             pbucket.append(
                                 emit_line_elem(
                                     float(pts_p[pi_l][0]), float(pts_p[pi_l][1]),
                                     float(pts_p[pi_l + 1][0]), float(pts_p[pi_l + 1][1]),
-                                    color_hex=sc_p, line_width=lw_p, layer=ln_lay,
+                                    color_hex=sc_p, line_width=lw_p,
+                                    dashed=bool(p.get("dashed", False)),
+                                    dash_pattern=dp_open,
+                                    stroke_opacity=p.get("stroke_opacity"),
+                                    layer=ln_lay,
                                 )
                             )
                         continue
@@ -7629,7 +10915,7 @@ class Canvas:
                     ys_p = [float(py_p) + dy for _, py_p in pts_p]
                     bb_p = f"{min(xs_p):.2f} {min(ys_p):.2f} {max(xs_p):.2f} {max(ys_p):.2f}"
                     cl_p = play if play in ("bg", "mid", "foreground", "arrow", "badge") else "foreground"
-                    if p.get("fill"):
+                    if _is_valid_color(p.get("fill")):
                         fc_p = color_table.register(str(p["fill"]))
                         pa: Dict[str, str] = {
                             "id": alloc_id(),
@@ -7646,26 +10932,28 @@ class Canvas:
                             "ChemSmithLayer": cl_p,
                         }
                         pbucket.append(ET.Element("curve", pa))
-                    if p.get("stroke") and float(p.get("line_width", 1.0)) > 0.0:
+                    if _is_valid_color(p.get("stroke")) and float(p.get("line_width", 1.0)) > 0.0:
                         sc_p = color_table.register(str(p["stroke"]))
-                        pbucket.append(
-                            ET.Element(
-                                "curve",
-                                {
-                                    "id": alloc_id(),
-                                    "Z": alloc_z(),
-                                    "Closed": "yes",
-                                    "CurveType": "1",
-                                    "FillType": "None",
-                                    "ArrowheadType": "Solid",
-                                    "CurvePoints": cpts_str,
-                                    "BoundingBox": bb_p,
-                                    "color": str(sc_p),
-                                    "LineWidth": f"{float(p.get('line_width', 1.0)):.2f}",
-                                    "ChemSmithLayer": cl_p,
-                                },
-                            )
-                        )
+                        sa_poly: Dict[str, str] = {
+                            "id": alloc_id(),
+                            "Z": alloc_z(),
+                            "Closed": "yes",
+                            "CurveType": "3" if p.get("dashed") else "1",
+                            "FillType": "None",
+                            "ArrowheadType": "Solid",
+                            "CurvePoints": cpts_str,
+                            "BoundingBox": bb_p,
+                            "color": str(sc_p),
+                            "LineWidth": f"{float(p.get('line_width', 1.0)):.2f}",
+                            "ChemSmithLayer": cl_p,
+                        }
+                        if p.get("dashed") or p.get("dash_pattern"):
+                            sa_poly["LineType"] = "Dashed"
+                        if p.get("dash_pattern"):
+                            sa_poly["DashPattern"] = " ".join(f"{float(v):.2f}" for v in p["dash_pattern"])
+                        if p.get("stroke_opacity") is not None and float(p["stroke_opacity"]) < 0.999:
+                            sa_poly["StrokeOpacity"] = f"{float(p['stroke_opacity']):.3f}"
+                        pbucket.append(ET.Element("curve", sa_poly))
                 for c in it.curves:
                     pts_c = c.get("points") or ()
                     if len(pts_c) >= 4:
@@ -7702,6 +10990,9 @@ class Canvas:
                             dashed=bool(ln.get("dashed", False)),
                             wavy=bool(ln.get("wavy", False)),
                             layer=ln_l or None,
+                            dash_pattern=ln.get("dash_pattern"),
+                            stroke_opacity=ln.get("stroke_opacity"),
+                            line_cap=ln.get("line_cap"),
                         )
                     )
                 for ar in it.arrows:
@@ -7716,8 +11007,8 @@ class Canvas:
                         "ArrowheadHead": str(ar.get("head_type", "Full")),
                         "ArrowheadType": "Solid",
                         "HeadSize": str(int(ar.get("head_size", 650))),
-                        "HeadCenterSize": "750",
-                        "HeadWidth": "300",
+                        "HeadCenterSize": str(int(ar.get("head_center_size", 750))),
+                        "HeadWidth": str(int(ar.get("head_width", 300))),
                         "LineWidth": f"{float(ar.get('line_width', 1.3)):.2f}",
                         "color": str(ac_idx),
                     }
@@ -7837,6 +11128,1023 @@ class Canvas:
         )
         return full_xml, page_w, page_h
 
+    # ------------------------------------------------------------------
+    # 7b. Agent Live Visual Sketchpad, Cross-Session Reuse & Sight Overlay (v0.7.0)
+    # ------------------------------------------------------------------
+
+    def _expand_leaf_ids(self, target: Union[HandleLike, str, Sequence[Union[HandleLike, str]]]) -> List[str]:
+        t_list = [target] if isinstance(target, (ItemHandle, GroupHandle, str)) else list(target)
+        ids: List[str] = []
+        seen: set = set()
+        for t in t_list:
+            h = self.resolve(t)
+            if isinstance(h, GroupHandle):
+                for leaf in h.leaf_items():
+                    if leaf.id not in seen:
+                        ids.append(leaf.id)
+                        seen.add(leaf.id)
+            elif isinstance(h, ItemHandle):
+                if h.id not in seen:
+                    ids.append(h.id)
+                    seen.add(h.id)
+        return ids
+
+    def import_from(
+        self,
+        source: Union[str, Path, Dict[str, Any], "Canvas"],
+        items: Optional[Union[str, Sequence[str]]] = None,
+        *,
+        at: Optional[Any] = None,
+        right_of: Optional[HandleLike] = None,
+        left_of: Optional[HandleLike] = None,
+        below: Optional[HandleLike] = None,
+        above: Optional[HandleLike] = None,
+        align_y: Optional[Union[HandleLike, float, int]] = None,
+        align_ring_y: Optional[Union[HandleLike, float, int]] = None,
+        gap: Optional[float] = None,
+        gap_bl: Optional[float] = None,
+        scale_to_bl: bool = True,
+        prefix: Optional[str] = None,
+        name: Optional[str] = None,
+    ) -> HandleLike:
+        """Import live editable items from another `.csmith.json` document or Canvas without redrawing SMILES.
+
+        Preserves stereochemistry, hand-nudged atoms, colors, box bindings, and non-covalent arcs losslessly,
+        scaling proportionally if ``scale_to_bl=True`` and source/target bond lengths differ.
+        """
+        if isinstance(source, Canvas):
+            src_cv = source
+        elif isinstance(source, dict):
+            src_cv = Canvas.from_doc(source, use_local_prefs=False)
+        else:
+            src_p = Path(source)
+            suf = src_p.suffix.lower()
+            if suf == ".cdxml":
+                src_cv = Canvas.from_cdxml(src_p, use_local_prefs=False)
+            elif suf == ".cdx":
+                from ..io.normalizer import cdx_bytes_to_cdxml_text
+
+                xml_txt = cdx_bytes_to_cdxml_text(src_p.read_bytes())
+                src_cv = Canvas.from_cdxml(xml_txt, use_local_prefs=False)
+            else:
+                src_cv = Canvas.from_doc(src_p, use_local_prefs=False)
+
+        # Select matching source items (preserve original draw order)
+        if items is None:
+            selected_src = list(src_cv._items)
+        else:
+            wanted_raw = [items] if isinstance(items, str) else list(items)
+            wanted_ids: set = set()
+            for token in wanted_raw:
+                tok = str(token).strip()
+                if not tok:
+                    continue
+                if tok in src_cv._named:
+                    h_src = src_cv._named[tok]
+                    if isinstance(h_src, GroupHandle):
+                        wanted_ids.update(lf.id for lf in h_src.leaf_items())
+                    else:
+                        wanted_ids.add(h_src.id)
+                elif tok in src_cv._by_id:
+                    wanted_ids.add(tok)
+                else:
+                    # Fallback: match by tag or item name
+                    matched_any = False
+                    for it_s in src_cv._items:
+                        if it_s.name == tok or tok in (it_s.tags or ()):
+                            wanted_ids.add(it_s.item_id)
+                            matched_any = True
+                    if not matched_any:
+                        raise KeyError(f"import_from: item/tag {tok!r} not found in source canvas.")
+            selected_src = [it_s for it_s in src_cv._items if it_s.item_id in wanted_ids]
+
+        if not selected_src:
+            raise ValueError("import_from selected zero items from source canvas.")
+
+        # Deep-clone items cleanly across all _CanvasItem subclasses with zero shared mutable state
+        id_remap: Dict[str, str] = {}
+        new_items: List[_CanvasItem] = []
+        new_handles: List[ItemHandle] = []
+
+        for src_it in selected_src:
+            itype = str(src_it.kind)
+            raw_name = src_it.name
+            if prefix:
+                new_name = f"{prefix}_{raw_name or src_it.item_id}"
+            elif raw_name and raw_name not in self._named and raw_name not in self._by_id:
+                new_name = str(raw_name)
+            else:
+                new_name = None
+            new_id = self._alloc_item_id(itype, new_name)
+            if isinstance(src_it, _MolItem):
+                cloned: _CanvasItem = _MolItem(
+                    src_it.mol.clone(),
+                    name=new_name,
+                    item_id=new_id,
+                    semantic_role=src_it.semantic_role,
+                    tags=list(src_it.tags),
+                )
+            else:
+                cloned = copy.deepcopy(src_it)
+                cloned.item_id = new_id
+                cloned.name = new_name
+            id_remap[src_it.item_id] = new_id
+            new_items.append(cloned)
+
+        # Remap internal container references (Box.target_ids)
+        for nit in new_items:
+            if isinstance(nit, _BoxItem) and nit.target_ids:
+                nit.target_ids = [id_remap.get(tid, tid) for tid in nit.target_ids if tid in id_remap]
+
+        # Optional proportional scaling to match destination canvas bond_length
+        sf = self.bond_length / max(1e-4, float(src_cv.bond_length))
+        if scale_to_bl and abs(sf - 1.0) > 1e-3:
+            bbs_s = [nit.bbox() for nit in new_items]
+            gx0 = min(b[0] for b in bbs_s)
+            gy0 = min(b[1] for b in bbs_s)
+            for nit in new_items:
+                if isinstance(nit, _MolItem):
+                    for nd in nit.mol._nodes.values():
+                        nd["x"] = gx0 + (float(nd["x"]) - gx0) * sf
+                        nd["y"] = gy0 + (float(nd["y"]) - gy0) * sf
+                        nd["label_size"] = float(nd.get("label_size", nit.mol.label_size)) * sf
+                    nit.mol.bond_length = float(nit.mol.bond_length) * sf
+                    nit.mol.label_size = float(nit.mol.label_size) * sf
+                elif isinstance(nit, _BoxItem):
+                    nit.x0 = gx0 + (nit.x0 - gx0) * sf
+                    nit.y0 = gy0 + (nit.y0 - gy0) * sf
+                    nit.x1 = gx0 + (nit.x1 - gx0) * sf
+                    nit.y1 = gy0 + (nit.y1 - gy0) * sf
+                else:
+                    bb_i = nit.bbox()
+                    icx, icy = 0.5 * (bb_i[0] + bb_i[2]), 0.5 * (bb_i[1] + bb_i[3])
+                    ncx, ncy = gx0 + (icx - gx0) * sf, gy0 + (icy - gy0) * sf
+                    nit.translate(ncx - icx, ncy - icy)
+
+        for nit in new_items:
+            self._items.append(nit)
+            h = ItemHandle(nit, self)
+            self._by_id[nit.item_id] = h
+            if nit.name:
+                self._named[nit.name] = h
+            new_handles.append(h)
+
+        result_h: HandleLike = new_handles[0] if len(new_handles) == 1 else self.group(new_handles, name=name)
+        if len(new_handles) == 1 and name and name not in self._named:
+            self._named[name] = result_h
+
+        # Optional placement / relative alignment
+        eff_gap = float(gap) if gap is not None else (self.metrics.pt(gap_bl) if gap_bl is not None else self.metrics.default_gap("mol"))
+        if any(v is not None for v in (at, right_of, left_of, below, above, align_y, align_ring_y)):
+            dx_m, dy_m = 0.0, 0.0
+            bx0, by0, bx1, by1 = result_h.bbox
+            bcx, bcy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+            if at is not None:
+                ax, ay = self._resolve_anchor_xy(at)
+                dx_m, dy_m = ax - bx0, ay - by0
+            elif right_of is not None:
+                rh = self.resolve(right_of)
+                dx_m = (rh.right + eff_gap) - bx0
+                dy_m = rh.cy - bcy
+            elif left_of is not None:
+                lh = self.resolve(left_of)
+                dx_m = (lh.left - eff_gap) - bx1
+                dy_m = lh.cy - bcy
+            elif below is not None:
+                bh = self.resolve(below)
+                dx_m = bh.left - bx0
+                dy_m = (bh.bottom + eff_gap) - by0
+            elif above is not None:
+                ah = self.resolve(above)
+                dx_m = ah.left - bx0
+                dy_m = (ah.top - eff_gap) - by1
+            if abs(dx_m) > 1e-6 or abs(dy_m) > 1e-6:
+                self.move(result_h, dx=dx_m, dy=dy_m)
+            if align_ring_y is not None:
+                ty = float(align_ring_y) if isinstance(align_ring_y, (int, float)) else self.resolve(align_ring_y).ring_cy
+                self.move(result_h, dx=0.0, dy=ty - result_h.ring_cy)
+            elif align_y is not None:
+                ty = float(align_y) if isinstance(align_y, (int, float)) else self.resolve(align_y).cy
+                self.move(result_h, dx=0.0, dy=ty - result_h.cy)
+
+        return result_h
+
+    def nudge(
+        self,
+        target: Union[HandleLike, str],
+        *,
+        dx_bl: float = 0.0,
+        dy_bl: float = 0.0,
+        dx: Optional[float] = None,
+        dy: Optional[float] = None,
+    ) -> HandleLike:
+        """Translate any canvas item or group by exact bond-length (BL) or point increments."""
+        h = self.resolve(target)
+        off_x = float(dx) if dx is not None else self.metrics.pt(dx_bl)
+        off_y = float(dy) if dy is not None else self.metrics.pt(dy_bl)
+        self.move(h, dx=off_x, dy=off_y)
+        return h
+
+    def nudge_atoms(
+        self,
+        mol_target: Union[ItemHandle, str],
+        sites: Sequence[str],
+        *,
+        dx_bl: float = 0.0,
+        dy_bl: float = 0.0,
+        dx: Optional[float] = None,
+        dy: Optional[float] = None,
+    ) -> ItemHandle:
+        """Arrow-key nudge a subset of atoms inside a placed molecule on the canvas."""
+        h = self.resolve(mol_target)
+        if not isinstance(h, ItemHandle) or not isinstance(h._item, _MolItem):
+            raise TypeError(f"Canvas.nudge_atoms expects a molecule handle, got {mol_target!r}.")
+        if getattr(h._item, "locked", False):
+            self._last_skipped_locked = list(dict.fromkeys(list(getattr(self, "_last_skipped_locked", [])) + [str(h._item.name or h._item.item_id)]))
+            return h
+        h._item.mol.nudge_atoms(sites, dx_bl=dx_bl, dy_bl=dy_bl, dx=dx, dy=dy)
+        return h
+
+    def swing(
+        self,
+        mol_target: Union[ItemHandle, str],
+        site: str,
+        deg: Optional[float] = None,
+        *,
+        auto: bool = False,
+        flip: bool = False,
+        anchor: Optional[str] = None,
+    ) -> ItemHandle:
+        """Rigidly rotate or auto-resolve collisions for an exocyclic substituent on a placed molecule."""
+        h = self.resolve(mol_target)
+        if not isinstance(h, ItemHandle) or not isinstance(h._item, _MolItem):
+            raise TypeError(f"Canvas.swing expects a molecule handle, got {mol_target!r}.")
+        if getattr(h._item, "locked", False):
+            self._last_skipped_locked = list(dict.fromkeys(list(getattr(self, "_last_skipped_locked", [])) + [str(h._item.name or h._item.item_id)]))
+            return h
+        h._item.mol.swing(site, deg=deg, auto=auto, flip=flip, anchor=anchor)
+        return h
+
+    def tweak_arc(
+        self,
+        arc_target: Union[ItemHandle, str],
+        *,
+        bend_bl: Optional[float] = None,
+        bend: Optional[float] = None,
+        flip: bool = False,
+        trim_bl: Optional[float] = None,
+        dashed: Optional[bool] = None,
+        color: Optional[str] = None,
+        line_width: Optional[float] = None,
+        label: Optional[str] = None,
+    ) -> ItemHandle:
+        """Interactively adjust curvature, bend side, dashing, color, or label of an existing NOESY/curved arc."""
+        from .diagrams import build_noncovalent_spec
+
+        h = self.resolve(arc_target)
+        if not isinstance(h, ItemHandle):
+            raise TypeError(f"Canvas.tweak_arc expects an ItemHandle, got {arc_target!r}.")
+        it = h._item
+
+        if isinstance(it, _VectorDrawingItem) and isinstance(it.meta.get("noncovalent"), dict):
+            nc = dict(it.meta["noncovalent"])
+            p1 = (float(nc["p1"][0]), float(nc["p1"][1]))
+            p2 = (float(nc["p2"][0]), float(nc["p2"][1]))
+            L = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            cur_bend = nc.get("bend")
+            if cur_bend is None:
+                cur_bend = max(6.4, 0.44 * L) if L <= 22.0 else max(9.0, min(30.0, 0.36 * L))
+            cur_bend = float(cur_bend)
+            if bend is not None:
+                new_bend = float(bend)
+            elif bend_bl is not None:
+                new_bend = self.metrics.pt(bend_bl)
+            else:
+                new_bend = cur_bend
+            if flip:
+                new_bend = -new_bend
+            nc["bend"] = new_bend
+            if trim_bl is not None:
+                nc["trim"] = self.metrics.pt(trim_bl)
+            if dashed is not None:
+                nc["dashed"] = bool(dashed)
+            if color is not None:
+                nc["color"] = normalize_hex_color(color)
+            if line_width is not None:
+                nc["line_width"] = float(line_width)
+            if label is not None:
+                nc["label"] = label
+
+            spec = build_noncovalent_spec(
+                p1,
+                p2,
+                kind=str(nc.get("kind", "noe")),
+                color=nc.get("color"),
+                line_width=nc.get("line_width"),
+                bend=nc.get("bend"),
+                dashed=nc.get("dashed"),
+                double_headed=nc.get("double_headed"),
+                head_size=int(nc.get("head_size", 620)),
+                trim=float(nc.get("trim", 3.5)),
+                label=nc.get("label"),
+                label_offset=float(nc.get("label_offset", 9.0)),
+                label_size=float(nc.get("label_size", 9.0)),
+                label_color=nc.get("label_color"),
+                font_family=nc.get("font"),
+            )
+            it.rects = copy.deepcopy(spec.get("rects") or [])
+            it.ovals = copy.deepcopy(spec.get("ovals") or [])
+            it.polygons = copy.deepcopy(spec.get("polygons") or [])
+            it.curves = copy.deepcopy(spec.get("curves") or [])
+            it.lines = copy.deepcopy(spec.get("lines") or [])
+            it.arrows = copy.deepcopy(spec.get("arrows") or [])
+            new_texts: List[_TextItem] = []
+            for ts in spec.get("texts") or ():
+                if isinstance(ts, dict):
+                    t_sz = float(ts.get("size", 9.0))
+                    t_col = normalize_hex_color(str(ts.get("color", "#000000")))
+                    t_raw = str(ts.get("content", ""))
+                    spans = parse_workbench_text(t_raw, default_color=t_col, default_size=t_sz, auto_chem=bool(ts.get("auto_chem", True)))
+                    new_texts.append(_TextItem(spans, float(ts["x"]), float(ts["y"]), just=str(ts.get("just", "Center")), size=t_sz, raw_content=t_raw, default_color=t_col))
+            it.texts = new_texts
+            it.meta["noncovalent"] = nc
+            return h
+
+        if isinstance(it, _CurvedArrowItem):
+            if flip:
+                it.cw = not it.cw
+            if bend is not None or bend_bl is not None:
+                sag = abs(float(bend) if bend is not None else self.metrics.pt(bend_bl or 0.5))
+                it.sagitta = max(2.0, sag)
+                if (bend is not None and bend < 0) or (bend_bl is not None and bend_bl < 0):
+                    it.cw = not it.cw
+                # Recompute circular arc center/radius/angular_size from updated sagitta
+                tx, ty = it.tail
+                hx, hy = it.head
+                ch = math.hypot(hx - tx, hy - ty)
+                if ch > 1e-4:
+                    r_new = (ch * ch) / (8.0 * it.sagitta) + 0.5 * it.sagitta
+                    d_c = r_new - it.sagitta
+                    nx_c, ny_c = -(hy - ty) / ch, (hx - tx) / ch
+                    sgn_c = 1.0 if it.cw else -1.0
+                    it.center = (0.5 * (tx + hx) + sgn_c * d_c * nx_c, 0.5 * (ty + hy) + sgn_c * d_c * ny_c)
+                    it.radius = r_new
+                    ang_mag = 2.0 * math.degrees(math.asin(max(-1.0, min(1.0, ch / (2.0 * r_new)))))
+                    it.angular_size = -ang_mag if it.cw else ang_mag
+            if dashed is not None:
+                it.dashed = bool(dashed)
+            if color is not None:
+                it.color = normalize_hex_color(color)
+            if line_width is not None:
+                it.line_width = float(line_width)
+            return h
+
+        raise TypeError(f"Canvas.tweak_arc cannot adjust item of kind {it.kind!r}.")
+
+    def refit(
+        self,
+        box_target: Union[ItemHandle, str],
+        *,
+        pad_bl: Optional[float] = None,
+        padding: Optional[float] = None,
+        pad_x: Optional[float] = None,
+        pad_y: Optional[float] = None,
+        include: Optional[Sequence[Union[HandleLike, str]]] = None,
+    ) -> ItemHandle:
+        """Re-fit a card/box snugly around its live contained items (including header bar clearance)."""
+        h = self.resolve(box_target)
+        if not isinstance(h, ItemHandle) or not isinstance(h._item, _BoxItem):
+            raise TypeError(f"Canvas.refit expects a box handle, got {box_target!r}.")
+        b_it: _BoxItem = h._item
+
+        t_ids: List[str] = [tid for tid in b_it.target_ids if tid in self._by_id and tid != b_it.item_id]
+        if include is not None:
+            for tid in self._expand_leaf_ids(include):
+                if tid != b_it.item_id and tid not in t_ids:
+                    t_ids.append(tid)
+        if not t_ids:
+            # Auto-discover visually enclosed live content if box was created from static bounds
+            for other in self._items:
+                if other.item_id == b_it.item_id or other.kind == "box":
+                    continue
+                ob = other.bbox()
+                ocx, ocy = 0.5 * (ob[0] + ob[2]), 0.5 * (ob[1] + ob[3])
+                if b_it.x0 - 6.0 <= ocx <= b_it.x1 + 6.0 and b_it.y0 - 6.0 <= ocy <= b_it.y1 + 6.0:
+                    t_ids.append(other.item_id)
+        if not t_ids:
+            return h
+        b_it.target_ids = t_ids
+
+        base_pad = (
+            float(padding)
+            if padding is not None
+            else (self.metrics.pt(pad_bl) if pad_bl is not None else None)
+        )
+        px = float(pad_x) if pad_x is not None else (base_pad if base_pad is not None else b_it.pad_x)
+        py = float(pad_y) if pad_y is not None else (base_pad if base_pad is not None else b_it.pad_y)
+        b_it.pad_x, b_it.pad_y = px, py
+
+        bbs = [self._by_id[tid].bbox for tid in t_ids if tid in self._by_id]
+        hb_h = 0.0
+        hb_min_w = 0.0
+        if isinstance(b_it.header_bar, dict):
+            hb_h = max(21.0, float(b_it.header_bar["y1"]) - float(b_it.y0))
+            t_hb = b_it.header_bar.get("text_item")
+            if isinstance(t_hb, _TextItem):
+                tb_h = t_hb.bbox()
+                hb_min_w = (tb_h[2] - tb_h[0]) + 22.0
+
+        lbl_extra = 0.0
+        lbl_min_w = 0.0
+        if b_it.label_item is not None and b_it.header_bar is None:
+            lb_b = b_it.label_item.bbox()
+            lbl_extra = (lb_b[3] - lb_b[1]) + 10.0
+            lbl_min_w = (lb_b[2] - lb_b[0]) + 18.0
+
+        old_x0, old_y0 = b_it.x0, b_it.y0
+        nx0 = min(b[0] for b in bbs) - px
+        ny0 = min(b[1] for b in bbs) - py - (hb_h if hb_h > 0 else lbl_extra)
+        nx1 = max(max(b[2] for b in bbs) + px, nx0 + hb_min_w, nx0 + lbl_min_w)
+        ny1 = max(b[3] for b in bbs) + py
+
+        b_it.x0, b_it.y0, b_it.x1, b_it.y1 = nx0, ny0, nx1, ny1
+        if isinstance(b_it.header_bar, dict):
+            b_it.header_bar["y1"] = ny0 + hb_h
+            t_hb = b_it.header_bar.get("text_item")
+            if isinstance(t_hb, _TextItem):
+                if t_hb.just == "Center":
+                    t_hb.translate(0.5 * (nx0 + nx1) - t_hb.x, (ny0 + 0.5 * hb_h + 0.34 * t_hb.size) - t_hb.y)
+                else:
+                    t_hb.translate((nx0 + 10.0) - t_hb.x, (ny0 + 0.5 * hb_h + 0.34 * t_hb.size) - t_hb.y)
+        if b_it.label_item is not None:
+            b_it.label_item.translate(nx0 - old_x0, ny0 - old_y0)
+        return h
+
+    def snap(
+        self,
+        target: Union[HandleLike, str],
+        *,
+        align: str = "ring_y",
+        to: Union[HandleLike, str, float, int],
+        gap_bl: Optional[float] = None,
+        gap: Optional[float] = None,
+    ) -> HandleLike:
+        """Snap a target handle to another handle or coordinate along a semantic alignment axis."""
+        h = self.resolve(target)
+        al = str(align or "ring_y").strip().lower()
+        eff_gap = float(gap) if gap is not None else (self.metrics.pt(gap_bl) if gap_bl is not None else self.metrics.default_gap("mol"))
+        if isinstance(to, (int, float)):
+            val = float(to)
+            if al in ("ring_y", "ring_cy"):
+                self.move(h, dx=0.0, dy=val - h.ring_cy)
+            elif al in ("cy", "y", "center_y"):
+                self.move(h, dx=0.0, dy=val - h.cy)
+            elif al == "top":
+                self.move(h, dx=0.0, dy=val - h.top)
+            elif al == "bottom":
+                self.move(h, dx=0.0, dy=val - h.bottom)
+            elif al in ("cx", "x", "center_x"):
+                self.move(h, dx=val - h.cx, dy=0.0)
+            elif al == "left":
+                self.move(h, dx=val - h.left, dy=0.0)
+            elif al == "right":
+                self.move(h, dx=val - h.right, dy=0.0)
+            return h
+
+        ref = self.resolve(to)
+        if al in ("ring_y", "ring_cy"):
+            self.move(h, dx=0.0, dy=ref.ring_cy - h.ring_cy)
+        elif al in ("cy", "y", "center_y"):
+            self.move(h, dx=0.0, dy=ref.cy - h.cy)
+        elif al == "top":
+            self.move(h, dx=0.0, dy=ref.top - h.top)
+        elif al == "bottom":
+            self.move(h, dx=0.0, dy=ref.bottom - h.bottom)
+        elif al in ("cx", "x", "center_x"):
+            self.move(h, dx=ref.cx - h.cx, dy=0.0)
+        elif al == "left":
+            self.move(h, dx=ref.left - h.left, dy=0.0)
+        elif al == "right":
+            self.move(h, dx=ref.right - h.right, dy=0.0)
+        elif al == "right_of":
+            self.move(h, dx=(ref.right + eff_gap) - h.left, dy=ref.ring_cy - h.ring_cy)
+        elif al == "left_of":
+            self.move(h, dx=(ref.left - eff_gap) - h.right, dy=ref.ring_cy - h.ring_cy)
+        elif al == "below":
+            self.move(h, dx=ref.cx - h.cx, dy=(ref.bottom + eff_gap) - h.top)
+        elif al == "above":
+            self.move(h, dx=ref.cx - h.cx, dy=(ref.top - eff_gap) - h.bottom)
+        else:
+            raise ValueError(f"Unsupported snap alignment {align!r}.")
+        return h
+
+    def pack_compact(
+        self,
+        targets: Sequence[Union[HandleLike, str]],
+        *,
+        axis: str = "x",
+        gap_bl: float = 0.72,
+        gap: Optional[float] = None,
+        align: str = "ring_y",
+    ) -> List[HandleLike]:
+        """Tightly pack a sequence of items along 'x' or 'y' to eliminate dead whitespace."""
+        hs = [self.resolve(t) for t in targets]
+        if len(hs) < 2:
+            return hs
+        eff_gap = float(gap) if gap is not None else self.metrics.pt(gap_bl)
+        ax = str(axis or "x").strip().lower()
+        anchor = hs[0]
+        prev = anchor
+        for cur in hs[1:]:
+            if ax in ("x", "h", "horizontal", "row"):
+                dx_m = (prev.right + eff_gap) - cur.left
+                dy_m = (
+                    (anchor.ring_cy - cur.ring_cy)
+                    if align == "ring_y"
+                    else ((anchor.cy - cur.cy) if align == "cy" else ((anchor.top - cur.top) if align == "top" else 0.0))
+                )
+            else:
+                dy_m = (prev.bottom + eff_gap) - cur.top
+                dx_m = (
+                    (anchor.cx - cur.cx)
+                    if align in ("cx", "center")
+                    else ((anchor.left - cur.left) if align == "left" else 0.0)
+                )
+            self.move(cur, dx=dx_m, dy=dy_m)
+            prev = cur
+        return hs
+
+    def sketch_curve(
+        self,
+        waypoints_bl: Optional[Sequence[Tuple[float, float]]] = None,
+        *,
+        waypoints_pt: Optional[Sequence[Tuple[float, float]]] = None,
+        kind: str = "noe",
+        color: str = "#000000",
+        dashed: bool = False,
+        double_headed: Optional[bool] = None,
+        line_width: Optional[float] = None,
+        head_size: int = 680,
+        label: Optional[str] = None,
+        label_offset: float = 9.0,
+        label_size: float = 9.0,
+        name: Optional[str] = None,
+        tags: Optional[Sequence[str]] = None,
+    ) -> ItemHandle:
+        """Fit a smooth native ChemDraw 3*N cubic Bezier curve through agent-picked BL (or pt) waypoints."""
+        from .diagrams import _make_swallowtail_arrowhead, _make_text_spec
+
+        if waypoints_pt is not None:
+            pts_pt = [(float(p[0]), float(p[1])) for p in waypoints_pt]
+        elif waypoints_bl is not None:
+            pts_pt = [(self.metrics.pt(p[0]), self.metrics.pt(p[1])) for p in waypoints_bl]
+        else:
+            raise ValueError("Canvas.sketch_curve requires waypoints_bl or waypoints_pt.")
+        if len(pts_pt) < 2:
+            raise ValueError("Canvas.sketch_curve requires at least 2 waypoints.")
+
+        k_low = str(kind or "noe").strip().lower()
+        is_dbl = bool(double_headed) if double_headed is not None else (k_low in ("noe", "noesy", "roesy", "double", "curved_double"))
+        has_head = k_low not in ("curve", "plain", "line", "spline")
+        col_hex = normalize_hex_color(color)
+        lw = float(line_width if line_width is not None else 1.40)
+
+        triplets = catmull_rom_to_cdx_triplets(pts_pt)
+        head_len, half_w, notch_frac = self.metrics.arrowhead_metrics(head_size)
+
+        # Compute exact start/end secant directions for flush swallowtail arrowheads
+        polygons: List[Dict[str, Any]] = []
+        p_end = pts_pt[-1]
+        p_end_in = triplets[-3]
+        d_end = (p_end[0] - p_end_in[0], p_end[1] - p_end_in[1])
+        if math.hypot(*d_end) < 1e-3:
+            d_end = (pts_pt[-1][0] - pts_pt[-2][0], pts_pt[-1][1] - pts_pt[-2][1])
+        len_end = math.hypot(*d_end) or 1.0
+        ue_x, ue_y = d_end[0] / len_end, d_end[1] / len_end
+
+        p_start = pts_pt[0]
+        p_start_out = triplets[2]
+        d_start = (p_start[0] - p_start_out[0], p_start[1] - p_start_out[1])
+        if math.hypot(*d_start) < 1e-3:
+            d_start = (pts_pt[0][0] - pts_pt[1][0], pts_pt[0][1] - pts_pt[1][1])
+        len_start = math.hypot(*d_start) or 1.0
+        us_x, us_y = d_start[0] / len_start, d_start[1] / len_start
+
+        if has_head:
+            poly_e, notch_e = _make_swallowtail_arrowhead(p_end, (ue_x, ue_y), head_len, half_w, notch_frac=notch_frac)
+            polygons.append({"points": poly_e, "fill": col_hex, "fill_opacity": 1.0, "stroke": None, "line_width": 0.0, "closed": True, "layer": "arrow"})
+            # Pull terminal anchor flush into swallowtail notch
+            shift_ex, shift_ey = notch_e[0] - p_end[0], notch_e[1] - p_end[1]
+            triplets[-2] = notch_e
+            triplets[-1] = notch_e
+            triplets[-3] = (triplets[-3][0] + 0.5 * shift_ex, triplets[-3][1] + 0.5 * shift_ey)
+        if has_head and is_dbl:
+            poly_s, notch_s = _make_swallowtail_arrowhead(p_start, (us_x, us_y), head_len, half_w, notch_frac=notch_frac)
+            polygons.append({"points": poly_s, "fill": col_hex, "fill_opacity": 1.0, "stroke": None, "line_width": 0.0, "closed": True, "layer": "arrow"})
+            shift_sx, shift_sy = notch_s[0] - p_start[0], notch_s[1] - p_start[1]
+            triplets[0] = notch_s
+            triplets[1] = notch_s
+            triplets[2] = (triplets[2][0] + 0.5 * shift_sx, triplets[2][1] + 0.5 * shift_sy)
+
+        texts_spec: List[Dict[str, Any]] = []
+        if label and str(label).strip():
+            mid_p = pts_pt[len(pts_pt) // 2]
+            texts_spec.append(_make_text_spec(str(label).strip(), mid_p[0], mid_p[1] - float(label_offset), size=float(label_size), color=col_hex))
+
+        spec = {
+            "rects": [],
+            "ovals": [],
+            "polygons": polygons,
+            "curves": [{"points": triplets, "color": col_hex, "line_width": lw, "dashed": bool(dashed)}],
+            "lines": [],
+            "arrows": [],
+            "texts": texts_spec,
+            "mols": [],
+        }
+        return self._spec_to_vector_drawing(spec, name=name, semantic_role="sketch_curve", tags=tags)
+
+    def conflicts(self) -> List[Dict[str, Any]]:
+        """Return structured container-overflow and ink-overlap diagnostics across the live canvas."""
+        return detect_canvas_conflicts(self._items, bond_length=self.bond_length)
+
+    def sight_overlay(
+        self,
+        out_png: Union[str, Path],
+        *,
+        grid_step_bl: float = 1.0,
+        show_sites: bool = False,
+        show_conflicts: bool = True,
+        width_px: int = 1800,
+        margin_pt: float = 24.0,
+    ) -> Dict[str, Any]:
+        """Render a multimodal Visual Sight Overlay PNG with BL grid, item short IDs, and red conflict boxes."""
+        import tempfile
+        from PIL import Image, ImageDraw, ImageFont
+
+        dst_png = Path(out_png)
+        dst_png.parent.mkdir(parents=True, exist_ok=True)
+        conflicts_list = self.conflicts() if show_conflicts else []
+
+        all_bbs_pre = [it.bbox() for it in self._items]
+        if all_bbs_pre:
+            fw_sight = (max(b[2] for b in all_bbs_pre) - min(b[0] for b in all_bbs_pre)) + 2.0 * float(margin_pt)
+            fh_sight = (max(b[3] for b in all_bbs_pre) - min(b[1] for b in all_bbs_pre)) + 2.0 * float(margin_pt)
+        else:
+            fw_sight, fh_sight = 200.0, 140.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_cdxml = Path(tmp) / "sight_base.cdxml"
+            xml_text, page_w, page_h, meta = self._build_cdxml(
+                margin_pt=margin_pt,
+                frame_width_pt=fw_sight,
+                frame_height_pt=fh_sight,
+                white_frame=True,
+                center_in_frame=False,
+            )
+            tmp_cdxml.write_text(xml_text, encoding="utf-8")
+            vdoc = cdxml_to_vector_doc(tmp_cdxml, pad=0.0)
+            base_png = Path(tmp) / "sight_base.png"
+            render_png(vdoc, base_png, width_px=int(width_px), pad_px=0)
+            base_im = Image.open(base_png).convert("RGBA")
+
+        frame_vr = next(
+            (
+                it_v
+                for it_v in vdoc.items
+                if isinstance(it_v, VRect)
+                and it_v.fill is None
+                and (it_v.stroke or "").upper() == "#FFFFFF"
+                and abs((it_v.x2 - it_v.x1) - page_w) < 2.0
+                and abs((it_v.y2 - it_v.y1) - page_h) < 2.0
+            ),
+            None,
+        )
+        # Crop strictly to the locked white frame so canvas -> pixel mapping is 0.0 px exact!
+        if frame_vr is not None and vdoc.width > 0 and vdoc.height > 0:
+            raw_sx = base_im.width / float(vdoc.width)
+            raw_sy = base_im.height / float(vdoc.height)
+            cx0 = max(0, int(round(frame_vr.x1 * raw_sx)))
+            cy0 = max(0, int(round(frame_vr.y1 * raw_sy)))
+            cx1 = min(base_im.width, int(round(frame_vr.x2 * raw_sx)))
+            cy1 = min(base_im.height, int(round(frame_vr.y2 * raw_sy)))
+            if cx1 > cx0 and cy1 > cy0:
+                base_im = base_im.crop((cx0, cy0, cx1, cy1))
+
+        im_w, im_h = base_im.size
+        off_dx = float(meta.get("offset_dx", 0.0))
+        off_dy = float(meta.get("offset_dy", 0.0))
+        sx = im_w / max(1.0, float(page_w))
+        sy = im_h / max(1.0, float(page_h))
+
+        def _c2p(cx_pt: float, cy_pt: float) -> Tuple[float, float]:
+            return ((cx_pt + off_dx) * sx, (cy_pt + off_dy) * sy)
+
+        ov = Image.new("RGBA", (im_w, im_h), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(ov)
+        try:
+            font_sm = ImageFont.truetype("arial.ttf", max(12, int(round(11.5 * sx / 2.2))))
+            font_xs = ImageFont.truetype("arial.ttf", max(10, int(round(9.5 * sx / 2.2))))
+        except Exception:
+            font_sm = ImageFont.load_default()
+            font_xs = font_sm
+
+        # 1. Subtle BL coordinate grid & ruler ticks (in BL units relative to canvas origin)
+        step_pt = max(6.0, float(grid_step_bl) * self.bond_length)
+        all_bbs = [it.bbox() for it in self._items]
+        min_cx = min((b[0] for b in all_bbs), default=0.0) - self.bond_length
+        max_cx = max((b[2] for b in all_bbs), default=100.0) + self.bond_length
+        min_cy = min((b[1] for b in all_bbs), default=0.0) - self.bond_length
+        max_cy = max((b[3] for b in all_bbs), default=100.0) + self.bond_length
+
+        gx_start = math.floor(min_cx / step_pt) * step_pt
+        gy_start = math.floor(min_cy / step_pt) * step_pt
+        grid_col = (14, 165, 233, 46)
+        tick_col = (2, 132, 199, 175)
+        gx = gx_start
+        while gx <= max_cx + 1e-3:
+            px, _ = _c2p(gx, 0.0)
+            if 0 <= px <= im_w:
+                dr.line([(px, 0), (px, im_h)], fill=grid_col, width=1)
+                bl_idx = round(gx / self.bond_length, 1)
+                if abs(bl_idx - round(bl_idx)) < 1e-3 and int(round(bl_idx)) % 2 == 0:
+                    dr.text((px + 3, 4), f"{int(round(bl_idx))}BL", fill=tick_col, font=font_xs)
+            gx += step_pt
+        gy = gy_start
+        while gy <= max_cy + 1e-3:
+            _, py = _c2p(0.0, gy)
+            if 0 <= py <= im_h:
+                dr.line([(0, py), (im_w, py)], fill=grid_col, width=1)
+                bl_idx = round(gy / self.bond_length, 1)
+                if abs(bl_idx - round(bl_idx)) < 1e-3 and int(round(bl_idx)) % 2 == 0:
+                    dr.text((4, py + 2), f"{int(round(bl_idx))}BL", fill=tick_col, font=font_xs)
+            gy += step_pt
+
+        # 2. Item short-ID pills & optional semantic sites
+        items_summary: List[Dict[str, Any]] = []
+        for it in self._items:
+            bx0, by0, bx1, by1 = it.bbox()
+            p0 = _c2p(bx0, by0)
+            p1 = _c2p(bx1, by1)
+            short_lbl = it.name or it.item_id
+            items_summary.append(
+                {
+                    "id": it.item_id,
+                    "name": it.name,
+                    "kind": it.kind,
+                    "bbox_bl": [
+                        round(bx0 / self.bond_length, 2),
+                        round(by0 / self.bond_length, 2),
+                        round(bx1 / self.bond_length, 2),
+                        round(by1 / self.bond_length, 2),
+                    ],
+                }
+            )
+            outline_c = (15, 118, 110, 120) if it.kind == "box" else (37, 99, 235, 115)
+            dr.rectangle([p0[0], p0[1], p1[0], p1[1]], outline=outline_c, width=1)
+            pill_bg = (15, 118, 110, 210) if it.kind == "box" else (30, 64, 175, 205)
+            tb = dr.textbbox((0, 0), short_lbl, font=font_xs)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            lx = max(2.0, min(im_w - tw - 8.0, p0[0] + 2.0))
+            ly = max(2.0, p0[1] - th - 5.0) if it.kind != "box" else max(2.0, p1[1] - th - 5.0)
+            dr.rounded_rectangle([lx, ly, lx + tw + 6, ly + th + 4], radius=3, fill=pill_bg)
+            dr.text((lx + 3, ly + 1), short_lbl, fill=(255, 255, 255, 255), font=font_xs)
+
+            if show_sites and isinstance(it, _MolItem):
+                for rname, nid in (it.mol._role_ids or {}).items():
+                    nd = it.mol._nodes.get(nid)
+                    if nd is None:
+                        continue
+                    spx, spy = _c2p(float(nd["x"]), float(nd["y"]))
+                    dr.ellipse([spx - 3, spy - 3, spx + 3, spy + 3], fill=(22, 163, 74, 210))
+                    dr.text((spx + 4, spy - 6), str(rname), fill=(21, 128, 61, 230), font=font_xs)
+
+        # 3. Prominent red conflict boxes (box overflows & ink overlaps)
+        for cf in conflicts_list:
+            cb = cf["bbox"]
+            cp0 = _c2p(cb[0] - 3.0, cb[1] - 3.0)
+            cp1 = _c2p(cb[2] + 3.0, cb[3] + 3.0)
+            dr.rectangle([cp0[0], cp0[1], cp1[0], cp1[1]], fill=(220, 38, 38, 38), outline=(220, 38, 38, 240), width=3)
+            tag_txt = f"{'OVERFLOW' if cf['kind'] == 'box_overflow' else 'OVERLAP'}: {' x '.join(cf['names'])}"
+            tb_c = dr.textbbox((0, 0), tag_txt, font=font_sm)
+            cw_t, ch_t = tb_c[2] - tb_c[0], tb_c[3] - tb_c[1]
+            tx = max(4.0, min(im_w - cw_t - 12.0, cp0[0]))
+            ty = max(4.0, cp0[1] - ch_t - 8.0)
+            dr.rounded_rectangle([tx, ty, tx + cw_t + 8, ty + ch_t + 5], radius=3, fill=(220, 38, 38, 235))
+            dr.text((tx + 4, ty + 2), tag_txt, fill=(255, 255, 255, 255), font=font_sm)
+
+        # 4. Prominent magenta/purple human pinpoint review notes (open only)
+        open_notes: List[Dict[str, Any]] = [
+            n for n in (self.review_notes or []) if isinstance(n, dict) and str(n.get("status", "open")) == "open"
+        ]
+        for idx_n, note_obj in enumerate(open_notes, start=1):
+            nid_lbl = str(note_obj.get("id") or f"n{idx_n}")
+            nb_pt: Optional[Tuple[float, float, float, float]] = None
+            bb_bl = note_obj.get("bbox_bl")
+            if isinstance(bb_bl, (list, tuple)) and len(bb_bl) == 4:
+                nb_pt = (
+                    float(bb_bl[0]) * self.bond_length,
+                    float(bb_bl[1]) * self.bond_length,
+                    float(bb_bl[2]) * self.bond_length,
+                    float(bb_bl[3]) * self.bond_length,
+                )
+            elif note_obj.get("target"):
+                try:
+                    t_item = self.resolve(str(note_obj["target"]))._item
+                    nb_pt = t_item.bbox()
+                except Exception:
+                    nb_pt = None
+            elif isinstance(note_obj.get("point_bl"), (list, tuple)) and len(note_obj["point_bl"]) == 2:
+                px_b, py_b = float(note_obj["point_bl"][0]) * self.bond_length, float(note_obj["point_bl"][1]) * self.bond_length
+                rad_b = 0.55 * self.bond_length
+                nb_pt = (px_b - rad_b, py_b - rad_b, px_b + rad_b, py_b + rad_b)
+
+            if nb_pt is not None:
+                np0 = _c2p(nb_pt[0] - 4.0, nb_pt[1] - 4.0)
+                np1 = _c2p(nb_pt[2] + 4.0, nb_pt[3] + 4.0)
+                dr.rectangle([np0[0], np0[1], np1[0], np1[1]], fill=(147, 51, 234, 34), outline=(147, 51, 234, 245), width=3)
+                instr_s = str(note_obj.get("instruction") or "").strip()
+                short_instr = (instr_s[:26] + "...") if len(instr_s) > 29 else instr_s
+                tag_n = f"NOTE #{nid_lbl}: {short_instr}" if short_instr else f"NOTE #{nid_lbl}"
+                tb_n = dr.textbbox((0, 0), tag_n, font=font_sm)
+                nw_t, nh_t = tb_n[2] - tb_n[0], tb_n[3] - tb_n[1]
+                ntx = max(4.0, min(im_w - nw_t - 12.0, np0[0]))
+                nty = max(4.0, min(im_h - nh_t - 8.0, np1[1] + 4.0))
+                dr.rounded_rectangle([ntx, nty, ntx + nw_t + 8, nty + nh_t + 5], radius=4, fill=(126, 34, 206, 238))
+                dr.text((ntx + 4, nty + 2), tag_n, fill=(255, 255, 255, 255), font=font_sm)
+
+        composed = Image.alpha_composite(base_im, ov).convert("RGB")
+        composed.save(dst_png, dpi=(220, 220))
+        return {
+            "sight_png": str(dst_png),
+            "conflict_count": len(conflicts_list),
+            "conflicts": conflicts_list,
+            "open_review_count": len(open_notes),
+            "review_notes": copy.deepcopy(open_notes),
+            "reference_image": copy.deepcopy(self.reference_image),
+            "items": items_summary,
+        }
+
+    def set_reference_image(
+        self,
+        image_path: Union[str, Path],
+        *,
+        opacity: float = 0.32,
+        visible: bool = True,
+        mode: str = "overlay",
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """Attach a source screenshot reference image onto live truth (excluded from final CDX/PNG exports)."""
+        self.reference_image = {
+            "path": str(Path(image_path).expanduser().resolve()),
+            "opacity": max(0.05, min(0.95, float(opacity))),
+            "visible": bool(visible),
+            "mode": str(mode or "overlay"),
+            "note": str(note or ""),
+        }
+        return copy.deepcopy(self.reference_image)
+
+    def clear_reference_image(self) -> None:
+        self.reference_image = None
+
+    def add_review_note(
+        self,
+        instruction: str,
+        *,
+        target: Optional[str] = None,
+        bbox_bl: Optional[Sequence[float]] = None,
+        point_bl: Optional[Sequence[float]] = None,
+        kind: str = "box",
+        strokes_bl: Optional[Sequence[Sequence[Sequence[float]]]] = None,
+        arrow_bl: Optional[Dict[str, Any]] = None,
+        category: str = "layout_balance",
+        scope: str = "this_figure_only",
+        author: str = "human",
+        note_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Attach a tracing-paper human annotation (box, freehand sketch, or sketch arrow) onto live Canvas truth."""
+        from datetime import datetime
+
+        instr = str(instruction or "").strip()
+        if not instr:
+            raise ValueError("Review note instruction cannot be empty.")
+        existing_ids = {str(n.get("id")) for n in self.review_notes if isinstance(n, dict)}
+        if note_id and str(note_id) not in existing_ids:
+            nid = str(note_id)
+        else:
+            seq = len(self.review_notes) + 1
+            while f"n{seq}" in existing_ids:
+                seq += 1
+            nid = f"n{seq}"
+
+        norm_kind = str(kind or "box").strip().lower()
+        if norm_kind not in ("box", "freehand", "arrow"):
+            norm_kind = "box"
+
+        clean_strokes: Optional[List[List[List[float]]]] = None
+        if strokes_bl:
+            clean_strokes = []
+            for st in strokes_bl:
+                pts_clean = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in st if len(p) >= 2]
+                if len(pts_clean) >= 2:
+                    clean_strokes.append(pts_clean)
+            if not clean_strokes:
+                clean_strokes = None
+
+        clean_arrow: Optional[Dict[str, Any]] = None
+        if isinstance(arrow_bl, dict) and arrow_bl.get("from") and arrow_bl.get("to"):
+            clean_arrow = {
+                "from": [round(float(arrow_bl["from"][0]), 3), round(float(arrow_bl["from"][1]), 3)],
+                "to": [round(float(arrow_bl["to"][0]), 3), round(float(arrow_bl["to"][1]), 3)],
+            }
+            if arrow_bl.get("via") and len(arrow_bl["via"]) >= 2:
+                clean_arrow["via"] = [round(float(arrow_bl["via"][0]), 3), round(float(arrow_bl["via"][1]), 3)]
+
+        resolved_bbox_bl: Optional[List[float]] = None
+        if bbox_bl is not None and len(bbox_bl) == 4:
+            x0, y0, x1, y1 = [float(v) for v in bbox_bl]
+            resolved_bbox_bl = [round(min(x0, x1), 2), round(min(y0, y1), 2), round(max(x0, x1), 2), round(max(y0, y1), 2)]
+        elif clean_strokes:
+            all_xs = [p[0] for st in clean_strokes for p in st]
+            all_ys = [p[1] for st in clean_strokes for p in st]
+            resolved_bbox_bl = [round(min(all_xs), 2), round(min(all_ys), 2), round(max(all_xs), 2), round(max(all_ys), 2)]
+        elif clean_arrow:
+            pts_a = [clean_arrow["from"], clean_arrow["to"]] + ([clean_arrow["via"]] if "via" in clean_arrow else [])
+            resolved_bbox_bl = [
+                round(min(p[0] for p in pts_a), 2),
+                round(min(p[1] for p in pts_a), 2),
+                round(max(p[0] for p in pts_a), 2),
+                round(max(p[1] for p in pts_a), 2),
+            ]
+        elif target:
+            try:
+                it = self.resolve(str(target))._item
+                bx0, by0, bx1, by1 = it.bbox()
+                bl = max(1.0, float(self.bond_length))
+                resolved_bbox_bl = [round(bx0 / bl, 2), round(by0 / bl, 2), round(bx1 / bl, 2), round(by1 / bl, 2)]
+            except Exception:
+                resolved_bbox_bl = None
+
+        pt_bl_clean: Optional[List[float]] = None
+        if point_bl is not None and len(point_bl) == 2:
+            pt_bl_clean = [round(float(point_bl[0]), 2), round(float(point_bl[1]), 2)]
+
+        entry: Dict[str, Any] = {
+            "id": nid,
+            "kind": norm_kind,
+            "status": "open",
+            "target": str(target).strip() if target else None,
+            "bbox_bl": resolved_bbox_bl,
+            "point_bl": pt_bl_clean,
+            "strokes_bl": clean_strokes,
+            "arrow_bl": clean_arrow,
+            "instruction": instr,
+            "category": str(category or "layout_balance").strip().lower(),
+            "scope": str(scope or "this_figure_only").strip().lower(),
+            "author": str(author or "human"),
+            "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "resolved_at": None,
+            "resolution": None,
+        }
+        self.review_notes.append(entry)
+        return copy.deepcopy(entry)
+
+    def list_review_notes(self, *, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Return pinpoint human review notes stored in this Canvas truth."""
+        out: List[Dict[str, Any]] = []
+        for n in self.review_notes:
+            if not isinstance(n, dict):
+                continue
+            if status and str(n.get("status", "open")) != status:
+                continue
+            out.append(copy.deepcopy(n))
+        return out
+
+    def resolve_review_note(
+        self,
+        note_id: str,
+        *,
+        resolution: str = "",
+        status: str = "resolved",
+    ) -> Dict[str, Any]:
+        """Mark a human review note as resolved (or reopen it) inside this Canvas truth."""
+        from datetime import datetime
+
+        nid = str(note_id).strip().lstrip("#")
+        for n in self.review_notes:
+            if isinstance(n, dict) and str(n.get("id")) == nid:
+                n["status"] = str(status)
+                n["resolution"] = str(resolution or "").strip() or n.get("resolution")
+                n["resolved_at"] = datetime.now().astimezone().isoformat(timespec="seconds") if status == "resolved" else None
+                return copy.deepcopy(n)
+        raise KeyError(f"Review note {note_id!r} not found.")
+
+    def delete_review_note(self, note_id: str) -> bool:
+        """Delete a review note by ID from this Canvas truth."""
+        nid = str(note_id).strip().lstrip("#")
+        before = len(self.review_notes)
+        self.review_notes = [n for n in self.review_notes if not (isinstance(n, dict) and str(n.get("id")) == nid)]
+        return len(self.review_notes) < before
+
     def save(
         self,
         out_cdxml: Union[str, Path],
@@ -7845,6 +12153,7 @@ class Canvas:
         emit_png: bool = True,
         emit_svg: bool = False,
         emit_doc: bool = False,
+        emit_sight: bool = False,
         run_verify: bool = True,
         width_px: int = 2400,
         margin_pt: float = 24.0,
@@ -8003,6 +12312,17 @@ class Canvas:
             except Exception as exc:
                 warnings.append(f"Gate 2 geometry check skipped: {exc}")
 
+        sight_info: Optional[Dict[str, Any]] = None
+        if emit_sight:
+            try:
+                sight_info = self.sight_overlay(
+                    dst.with_name(f"{dst.stem}_sight.png"),
+                    width_px=min(int(width_px or 1800), 1800),
+                    margin_pt=margin_pt,
+                )
+            except Exception as exc:
+                warnings.append(f"Sight overlay skipped: {exc}")
+
         out: Dict[str, Any] = {
             "ok": True,
             "cdxml": str(dst),
@@ -8019,6 +12339,10 @@ class Canvas:
             "applied_preferences": list(self.applied_preferences),
             "layout_map": layout_map,
         }
+        if sight_info is not None:
+            out["sight_png"] = sight_info["sight_png"]
+            out["conflicts"] = sight_info["conflicts"]
+            out["conflict_count"] = sight_info["conflict_count"]
         if gate2_summary is not None:
             out["gate2"] = gate2_summary
         if warnings:

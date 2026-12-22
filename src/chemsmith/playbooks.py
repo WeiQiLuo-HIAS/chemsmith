@@ -1,4 +1,4 @@
-"""Structured literature figure design playbooks for top-journal chemistry graphics."""
+"""Structured literature figure design playbooks for publication chemistry graphics."""
 
 from __future__ import annotations
 
@@ -38,10 +38,10 @@ PLAYBOOKS: Dict[str, Dict[str, Any]] = {
             },
         ],
         "visual_discipline": [
-            "Keep structures and default arrows in restrained black (`fg`) and `section_navy` rather than rainbow step colors.",
+            "Keep structures and arrows in restrained black (`fg`) by default; add accents only where chemistry requires emphasis.",
             "Render competing or disfavored off-cycle pathways as dashed `muted_gray` side branches (or `no_go` arrows).",
-            "Apply a single spot halo (`style: 'halo'`, `color: 'highlight_peach'`) ONLY on the reacting or migrating atoms.",
-            "Format subscripts cleanly (`N_{3}`, `R_{f}`) and keep the catalyst box isolated with zero box-arc crossing.",
+            "Use plain concentric arcs (`arc_arrow` or `cycle` with generous radius and no filled backdrops) as the default mechanism layout.",
+            "Format subscripts cleanly (`N_{3}`, `R_{f}`) and keep catalyst labels uncluttered.",
             "Lock shared cyclic cores across intermediates via `scene.align_common_core: true`.",
         ],
         "recommended_scenes": ["catalytic_cycle", "reaction", "divergent"],
@@ -59,11 +59,8 @@ PLAYBOOKS: Dict[str, Dict[str, Any]] = {
                 "align_common_core": True,
                 "cycle_nodes": [
                     {
-                        "text": "**Cat.**",
-                        "subtitle": "LMCT / RLT",
-                        "color": "section_navy",
-                        "box": True,
-                        "bg_color": "card_bg_soft",
+                        "text": "Cat.",
+                        "color": "fg",
                     },
                     1,
                     2,

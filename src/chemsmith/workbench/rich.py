@@ -301,6 +301,7 @@ class RichSpan:
     color: str = "#000000"
     bold: bool = False
     italic: bool = False
+    underline: bool = False
     script: str = "normal"  # "normal" | "sub" | "super"
     is_symbol: bool = False
     size: Optional[float] = None
@@ -308,7 +309,7 @@ class RichSpan:
 
     @property
     def face(self) -> int:
-        fc = (1 if self.bold else 0) | (2 if self.italic else 0)
+        fc = (1 if self.bold else 0) | (2 if self.italic else 0) | (4 if self.underline else 0)
         if self.script == "sub":
             fc |= 32
         elif self.script == "super":
@@ -321,6 +322,7 @@ class RichSpan:
             color=normalize_hex_color(color),
             bold=self.bold,
             italic=self.italic,
+            underline=self.underline,
             script=self.script,
             is_symbol=self.is_symbol,
             size=self.size,
@@ -333,6 +335,7 @@ class RichSpan:
             color=self.color,
             bold=self.bold,
             italic=self.italic,
+            underline=self.underline,
             script=self.script,
             is_symbol=self.is_symbol,
             size=float(size) if size is not None else None,
@@ -345,6 +348,7 @@ class RichSpan:
             color=self.color,
             bold=self.bold,
             italic=self.italic,
+            underline=self.underline,
             script=self.script,
             is_symbol=self.is_symbol,
             size=self.size,
@@ -360,6 +364,8 @@ class RichSpan:
             d["bold"] = True
         if self.italic:
             d["italic"] = True
+        if self.underline:
+            d["underline"] = True
         if self.script != "normal":
             d["script"] = self.script
         if self.is_symbol:
@@ -377,6 +383,7 @@ class RichSpan:
             color=normalize_hex_color(str(data.get("color", "#000000"))),
             bold=bool(data.get("bold", False)),
             italic=bool(data.get("italic", False)),
+            underline=bool(data.get("underline", False)),
             script=str(data.get("script", "normal")),
             is_symbol=bool(data.get("is_symbol", False)),
             size=float(data["size"]) if data.get("size") is not None else None,
@@ -492,10 +499,10 @@ def _emit_greek_and_dots(
         elif ch == "\u2022":
             key = ("dot", script)
             ch_out = ch
-        elif script == "normal" and ch in _UNICODE_SUBSCRIPT_MAP:
+        elif ch in _UNICODE_SUBSCRIPT_MAP:
             key = ("plain", "sub")
             ch_out = _UNICODE_SUBSCRIPT_MAP[ch]
-        elif script == "normal" and ch in _UNICODE_SUPERSCRIPT_MAP:
+        elif ch in _UNICODE_SUPERSCRIPT_MAP:
             key = ("plain", "super")
             ch_out = _UNICODE_SUPERSCRIPT_MAP[ch]
         else:
@@ -692,14 +699,16 @@ def parse_workbench_text(
                     i = end + 2
                     continue
 
-            # 4. Italic *...* (allowed after start, punctuation, space, '-', '(', '_', etc.)
-            if ch == "*" and (i == 0 or not s[i - 1].isalnum()):
+            # 4. Italic *...* (allowed after punctuation/start, OR inline chemical physical-quantity italics like p*K*_{a})
+            if ch == "*" and not (i > 0 and s[i - 1].isdigit()):
                 end = s.find("*", i + 1)
                 if end != -1 and end > i + 1 and s[i + 1] != " " and s[end - 1] != " ":
-                    flush_plain()
-                    walk(s[i + 1 : end], col, bold, True, script)
-                    i = end + 1
-                    continue
+                    inner_it = s[i + 1 : end]
+                    if i == 0 or not s[i - 1].isalnum() or inner_it.isalpha():
+                        flush_plain()
+                        walk(inner_it, col, bold, True, script)
+                        i = end + 1
+                        continue
 
             # 5. Subscript _...
             if ch == "_" and i + 1 < n:
@@ -784,6 +793,14 @@ def parse_workbench_text(
                     flush_plain()
                     _emit_greek_and_dots(sup_txt, color=col, bold=bold, italic=italic, script="super", size=default_size, out=out)
                     i = j
+                    continue
+                # 6b2. Roman oxidation states after ^ (e.g. Fe^III, Pd^II, Mn^IV)
+                m_rom_sup = re.match(r"^(VIII|VII|III|VI|IV|II)\b", s[i + 1 :])
+                if m_rom_sup:
+                    rom_txt = m_rom_sup.group(1)
+                    flush_plain()
+                    _emit_greek_and_dots(rom_txt, color=col, bold=bold, italic=italic, script="super", size=default_size, out=out)
+                    i += 1 + len(rom_txt)
                     continue
                 # 6c. ^+ / ^- / ^– / ^‡ / ^† / ^* / ^<single_letter>
                 if nxt in ("+", "-", "\u2212", "\u2013", "\u2021", "\u2020", "*") or nxt.isalpha():

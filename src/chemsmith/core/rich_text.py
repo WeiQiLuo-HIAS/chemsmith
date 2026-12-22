@@ -146,8 +146,12 @@ def _auto_chem_subscripts(
     for nm in _NMR_ISOTOPE_RE.finditer(text):
         script_ranges.append((nm.start(1), nm.end(1), 64))
 
+    from .label_truth import is_catalog_or_id_token
+
     for tm in _CHEM_TOKEN_RE.finditer(text):
         tok_raw = tm.group(0)
+        if is_catalog_or_id_token(tok_raw):
+            continue
         base_off = tm.start()
         # Process hyphen-separated segments (e.g. "O5-lone-pair", "CH2Cl2-solv") or "=" subparts ("CH=N2")
         for sm in re.finditer(r"[^=\-]+", tok_raw):

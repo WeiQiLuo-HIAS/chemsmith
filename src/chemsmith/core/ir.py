@@ -2452,7 +2452,20 @@ def ir_from_rdkit(mol: Chem.Mol, prefix: str = "a") -> ChemIR:
         idx = atom.GetIdx()
         aid = f"{prefix}{idx + 1}"
         idx_to_id[idx] = aid
-        exp_h = atom.GetTotalNumHs() if atom.GetNoImplicit() else None
+        amap = int(atom.GetAtomMapNum() or 0)
+        atom_role: Optional[str] = f"map:{amap}" if amap > 0 else None
+        # Bracketed mapped neutral carbons like [CH3:1] or [CH2:2] use brackets solely to carry
+        # the SMILES atom-map anchor; keep implicit H rendering unless charge/radical/isotope is present.
+        if (
+            amap > 0
+            and atom.GetAtomicNum() == 6
+            and atom.GetFormalCharge() == 0
+            and atom.GetNumRadicalElectrons() == 0
+            and atom.GetIsotope() == 0
+        ):
+            exp_h = None
+        else:
+            exp_h = atom.GetTotalNumHs() if atom.GetNoImplicit() else None
         atom_lbl: Optional[str] = None
         if atom.GetAtomicNum() == 0:
             if atom.HasProp("atomLabel"):
@@ -2470,6 +2483,7 @@ def ir_from_rdkit(mol: Chem.Mol, prefix: str = "a") -> ChemIR:
                 isotope=atom.GetIsotope() or None,
                 explicit_h=exp_h,
                 label=atom_lbl,
+                role=atom_role,
             )
         )
 

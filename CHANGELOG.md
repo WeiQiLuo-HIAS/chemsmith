@@ -4,6 +4,32 @@ All notable changes to **ChemSmith** are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-22
+
+### Added
+- **Standalone Native Qt6 Desktop Live Canvas & Human–AI Shared Workspace (`desktop_app.py`, `studio.py`, `desktop_ipc.py`, `copresence.py`, `visual_diff.py`)**:
+  - Full standalone vector chemistry workstation with real-time AI step playback, red-pen region revision notes, object locking, undo/redo checkpoints, ChemDraw-compatible hotkeys & clipboard, and two-way `.cdx` / `.cdxml` / `.csmith.json` editing.
+  - ChemDraw-native mouse wheel and oversized multi-page canvas support: plain wheel scrolls vertically, `Shift + wheel` scrolls horizontally, `Ctrl + wheel` zooms around the mouse pointer (`10%–800%`), plus `1×2` / `1×3` / `1×5` / `2×2` / custom `cols × rows` multi-page poster grids with dashed page-break guides.
+- **Standalone Core + Open Thin-Shell Architecture (`shell_hub.py`, `host_integrate.py`, `shells/ADAPTER_KIT.md`, `cli.py`)**:
+  - Auto-connect dialog and `cs integrate` for common desktop AI hosts (DSH, Cursor, Claude, Antigravity, Codex), plus `cs adapter-kit` and open Core+Shell protocol export so any custom agent or harness can connect or generate its own thin shell.
+  - Reference thin shells in `shells/antigravity/` and `shells/dsh/` alongside 10 converged MCP tools with explicit 4-boolean `ToolAnnotations`.
+- **Local X-MOL / Excel Lab Reagent Inventory (`inventory.py`, MCP `chem_inventory`, CLI `cs inventory`, Desktop Dialog)**:
+  - Zero-dependency pure-Python OLE2/BIFF8 (`.xls`), OOXML (`.xlsx`), HTML-`.xls`, and `.csv`/`.tsv` importer building a fast local SQLite index (`~/.chemsmith/inventory/reagents.sqlite3`) so agents query CAS numbers, stock counts, and cabinet locations in ~100–350 tokens instead of pasting multi-thousand-row spreadsheets into chat context.
+  - Built-in 100+ common organic reagent/catalyst/ligand/solvent abbreviation-to-CAS map, multi-bottle CAS aggregation, depleted/out-of-stock detection, shifted cabinet-code recovery, and one-click live canvas reaction stock checking.
+- **True Multi-Page Searchable Vector PDF & Publication Suite (`publishing.py`, `pages_and_layers.py`, `book.py`, `container_bridge.py`, `chem_name.py`, `chem_intel.py`, `chem_polish.py`)**:
+  - Replaced raster multi-page PDF export with true vector searchable multi-page PDF 1.4 (`QPdfWriter` with device font metrics for full CJK/Latin embedded TrueType text + pure-Python multi-page vector fallback).
+  - Multi-page document manager, semantic visibility/locking layers, custom lab abbreviation dictionary, offline name-to-structure / IUPAC lookup, reaction mass balance & atom economy audit, editable OLE `.pptx`/`.docx` export, and edge-safe white-background cutout.
+
+### Fixed & Hardened
+- **Strict Stoichiometry & Unresolved-Abbreviation Safety (`publishing.py`, `surgical.py`, `workbench/mol.py`, `workbench/canvas.py`)**:
+  - Eliminated silent default `1.2 equiv` substitution: reactants now support editable bound `stoich` attributes (`equiv`, `mmol`, `density`, `purity`, `cas`, `location`, `show_equiv_label`); unbound reactants leave mass blank (`status="needs_equiv"`) and emit clear warnings instead of returning silent fake weights.
+  - Unified abbreviation auditing across `Mol.analyze()`, `compute_elemental_analysis()`, and `generate_reaction_stoich_table()`: unregistered labels (e.g. `CF2CONHPh`) are never silently skipped as `*` dummy atoms; MW, theoretical mass, and dependent yields are withheld with exact molecule and label diagnostics.
+- **Plain-Text Mode & Inventory-Code Subscript Immunity (`core/label_truth.py`, `core/rich_text.py`, `workbench/canvas.py`)**:
+  - Added explicit `plain_text=True` support and automatic subscript immunity for catalog/inventory/lot/CAS identifiers (e.g. `C7B-0017`, `EXP-2025-01`, `CAS 68-12-2`) while preserving chemical formula subscripts (`Pd(PPh3)4`, `K2CO3`, `C4F9I`).
+- **Carbohydrate Sidechain Collision, Curve Junctions, QtSvg Typography & Edit Attribution (`layout/mol_assembler.py`, `render/svg_renderer.py`, `workbench/journal.py`, `workbench/mol.py`)**:
+  - Generalized stereochemistry-preserving rotatable branch dihedral reflection with reflex-sector geminal leaf splay and outward scaffold guard, resolving bulky C1 furanose amide/malonate crowding against C1-OH while preserving outward zigzag geometry.
+  - Fixed QtSvg comma-fallback font list drift and swallowed spaces (`xml:space="preserve"`), fixed `Display="Wavy"` regression via graph-theoretic cycle checks, isolated AI writes from human micro-edit detection, and hid noisy yellow conflict boxes behind an opt-in status-bar toggle.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added

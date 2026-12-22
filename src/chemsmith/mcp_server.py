@@ -99,6 +99,23 @@ _CHEM_STOICH_KEYS = frozenset({
     "target_scale_mmol",
 })
 
+_CHEM_INVENTORY_KEYS = frozenset({
+    "action",
+    "query",
+    "cas",
+    "location",
+    "reagents",
+    "in_stock_only",
+    "limit",
+    "group_by_cas",
+    "file_path",
+    "path",
+    "mode",
+    "doc",
+    "annotate_mols",
+    "home",
+})
+
 _NORMALIZE_CDXML_KEYS = frozenset({
     "input_path",
     "output_path",
@@ -500,6 +517,385 @@ STARTER_CARDS: Dict[str, Dict[str, Any]] = {
 }
 
 
+_CANVAS_APP_URI = "ui://chemsmith/canvas.html"
+_CANVAS_APP_MIME = "text/html;profile=mcp-app"
+
+
+def _load_canvas_app_html() -> str:
+    """Load the self-contained single-file MCP App HTML for Antigravity side-pane canvas."""
+    override = os.environ.get("CHEMSMITH_APP_HTML", "").strip()
+    candidates: List[Path] = []
+    if override:
+        candidates.append(Path(override).expanduser())
+    candidates.append(Path(__file__).resolve().parent / "assets" / "mcp_app_canvas.html")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "chemsmith" / "assets" / "mcp_app_canvas.html")
+    for p in candidates:
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    return (
+        "<!doctype html><html><body style='font-family:sans-serif;padding:16px'>"
+        "<h3>ChemSmith 画板资源未找到</h3><p>请重新安装或构建 ChemSmith 资源文件。</p></body></html>"
+    )
+
+
+def _resolve_canvas_doc(
+    doc_arg: Optional[str] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Path:
+    from .desktop_ipc import list_live_docs
+
+    raw = str(doc_arg or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    recent = list_live_docs(home=home, limit=1)
+    if recent and recent[0].get("doc"):
+        return Path(str(recent[0]["doc"])).resolve()
+    default_dir = Path.home() / "Documents" / "ChemSmith"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    return (default_dir / "canvas.csmith.json").resolve()
+
+
+def _format_recent_docs_for_app(*, home: Optional[Path] = None, limit: int = 12) -> List[Dict[str, Any]]:
+    from .desktop_ipc import list_live_docs
+
+    out: List[Dict[str, Any]] = []
+    for entry in list_live_docs(home=home, limit=limit):
+        title = str(entry.get("title") or "").strip()
+        summary = str(entry.get("chem_summary") or "").strip()
+        label = f"{title}（{summary}）" if (title and summary) else (title or Path(str(entry["doc"])).name)
+        out.append(
+            {
+                "doc": str(entry["doc"]),
+                "display_name": label,
+                "open_review_count": int(entry.get("open_review_count", 0)),
+            }
+        )
+    return out
+
+
+def _build_canvas_app_payload(
+    doc_path: Path,
+    *,
+    preset: str = "paper",
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    from .assistant_hub import list_inbox_tasks
+    from .desktop_ipc import summarize_doc_for_human
+    from .studio import StudioState
+
+    st = StudioState(doc_path, preset=preset, home=home)
+    snap = st.svg_snapshot()
+    info = summarize_doc_for_human(doc_path)
+    title = info.get("display_name") or snap.get("doc_name") or doc_path.name
+    chem_sum = info.get("chem_summary") or ""
+    display_name = f"{title}（{chem_sum}）" if chem_sum else title
+    inbox_cnt = len(list_inbox_tasks(status="open", home=home))
+    return {
+        "ok": True,
+        "doc": str(doc_path),
+        "doc_name": str(snap.get("doc_name") or doc_path.name),
+        "display_name": display_name,
+        "preset": str(snap.get("preset") or preset),
+        "mtime_ns": int(snap.get("mtime_ns", 0)),
+        "bond_length_pt": float(snap.get("bond_length_pt", 14.4)),
+        "offset_x_pt": float(snap.get("offset_x_pt", 0.0)),
+        "offset_y_pt": float(snap.get("offset_y_pt", 0.0)),
+        "svg_text": str(snap.get("svg_text") or ""),
+        "svg_w": float(snap.get("svg_w", 400.0)),
+        "svg_h": float(snap.get("svg_h", 300.0)),
+        "content_bbox_pt": list(snap.get("content_bbox_pt") or [0.0, 0.0, 400.0, 300.0]),
+        "item_count": len(snap.get("items") or []),
+        "items_brief": [
+            {
+                "name": i.get("name"),
+                "type": i.get("type"),
+                "locked": bool(i.get("locked", False)),
+                "frame_step": i.get("frame_step"),
+                "bbox_pt": i.get("bbox_pt"),
+            }
+            for i in (snap.get("items") or [])
+        ],
+        "review_notes": list(snap.get("review_notes") or []),
+        "open_review_count": int(snap.get("open_review_count", 0)),
+        "valence_errors": list(snap.get("valence_errors") or []),
+        "physical_facts": snap.get("physical_facts") or {},
+        "context_badges": list(snap.get("context_badges") or []),
+        "demo_story": snap.get("demo_story") or {},
+        "has_ai_checkpoint": bool(snap.get("has_ai_checkpoint", False)),
+        "ai_diff": snap.get("ai_diff"),
+        "recent_docs": _format_recent_docs_for_app(home=home),
+        "inbox_open_count": inbox_cnt,
+    }
+
+
+def _handle_chem_canvas(args: Dict[str, Any]) -> Dict[str, Any]:
+    home_raw = args.get("home")
+    home_p = Path(str(home_raw)).expanduser().resolve() if home_raw else None
+    preset = str(args.get("preset") or "paper").strip() or "paper"
+    doc_p = _resolve_canvas_doc(args.get("doc"), home=home_p)
+
+    action = args.get("action")
+    steps = args.get("steps")
+    want_look = bool(args.get("look", False))
+    view_mode = str(args.get("mode") or "vision").strip().lower()
+    if view_mode not in ("vision", "text", "blind", "auto"):
+        view_mode = "vision"
+
+    if action is not None or steps is not None or want_look:
+        from .core_dispatch import dispatch_core_gesture
+
+        if steps is not None:
+            if not isinstance(steps, list) or not steps:
+                return {"ok": False, "error": "'steps' must be a non-empty list of canvas gesture dicts."}
+            g_payload: Dict[str, Any] = {
+                "ops": [dict(s) for s in steps],
+                "preset": preset,
+                "perceive": view_mode,
+                "render_preview": view_mode != "text",
+                "preview_width_px": int(args.get("preview_width_px", 1200)),
+            }
+        elif action is not None:
+            if isinstance(action, str):
+                g_payload = {"op": action}
+            elif isinstance(action, dict):
+                g_payload = dict(action)
+            else:
+                return {"ok": False, "error": "'action' must be a gesture dict (e.g. {'op': 'reaction_row', ...})."}
+            g_payload.setdefault("preset", preset)
+            g_payload["perceive"] = view_mode
+            g_payload["render_preview"] = view_mode != "text"
+            g_payload["preview_width_px"] = int(args.get("preview_width_px", 1200))
+        else:
+            g_payload = {
+                "op": "look",
+                "preset": preset,
+                "perceive": view_mode,
+                "render_preview": view_mode != "text",
+                "preview_width_px": int(args.get("preview_width_px", 1200)),
+            }
+
+        step_res = dispatch_core_gesture(g_payload, doc_path=doc_p, home=home_p)
+        if step_res.get("ok"):
+            _notify_desktop_canvas_live(str(doc_p))
+        app_payload = _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+        app_payload["ok"] = bool(step_res.get("ok", True))
+        if not app_payload["ok"] and step_res.get("error"):
+            app_payload["error"] = step_res["error"]
+        app_payload["view_mode"] = view_mode
+        app_payload["step_result"] = {
+            k: v
+            for k, v in step_res.items()
+            if k not in ("perception", "perception_text", "preview_png")
+        }
+        if step_res.get("perception") is not None:
+            app_payload["perception"] = step_res["perception"]
+        if step_res.get("perception_text"):
+            app_payload["perception_text"] = step_res["perception_text"]
+        if step_res.get("preview_png"):
+            app_payload["preview_png"] = step_res["preview_png"]
+        return app_payload
+
+    return _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+
+
+def _handle_chem_app_rpc(args: Dict[str, Any]) -> Dict[str, Any]:
+    from .shell_hub import (
+        ack_shell_message,
+        poll_shell_messages,
+        register_or_heartbeat_shell,
+        unregister_shell,
+    )
+    from .studio import StudioState, launch_studio_background
+
+    action = str(args.get("action") or "snapshot").strip().lower()
+    home_raw = args.get("home")
+    home_p = Path(str(home_raw)).expanduser().resolve() if home_raw else None
+    preset = str(args.get("preset") or "paper").strip() or "paper"
+
+    if action == "unregister_shell":
+        sid = str(args.get("shell_id") or "").strip()
+        if sid:
+            unregister_shell(sid, home=home_p)
+        return {"ok": True}
+
+    if action == "ack_outbox":
+        sid = str(args.get("shell_id") or "").strip()
+        mid = str(args.get("msg_id") or "").strip()
+        st = str(args.get("status") or "delivered").strip()
+        err = str(args.get("error") or "")
+        ack_shell_message(mid, shell_id=sid, status=st, error=err, home=home_p)
+        return {"ok": True}
+
+    if action == "poll":
+        sid = str(args.get("shell_id") or "").strip()
+        caps = [str(c) for c in (args.get("capabilities") or [])]
+        if sid:
+            register_or_heartbeat_shell(
+                sid,
+                str(args.get("host_name") or "Antigravity"),
+                host_id=str(args.get("host_id") or "antigravity"),
+                session_label=str(args.get("session_label") or "当前会话"),
+                capabilities=caps,
+                home=home_p,
+            )
+        outbox = (
+            poll_shell_messages(sid, limit=3, home=home_p)
+            if (sid and "chat.sendMessage" in caps)
+            else []
+        )
+        recent = _format_recent_docs_for_app(home=home_p)
+        cur_doc_arg = str(args.get("doc") or "").strip()
+        last_mtime = int(args.get("last_mtime_ns") or 0)
+
+        target_doc: Optional[Path] = None
+        if cur_doc_arg:
+            p = Path(cur_doc_arg).expanduser().resolve()
+            if p.is_file():
+                target_doc = p
+        if target_doc is None and recent:
+            target_doc = Path(recent[0]["doc"]).resolve()
+        elif target_doc is not None and recent and last_mtime == 0:
+            # If user was staring at an empty placeholder canvas and a new real doc appeared, follow it
+            newest = Path(recent[0]["doc"]).resolve()
+            if newest != target_doc and newest.is_file():
+                target_doc = newest
+
+        changed = False
+        snapshot_payload: Optional[Dict[str, Any]] = None
+        if target_doc is not None and target_doc.is_file():
+            cur_mtime = int(target_doc.stat().st_mtime_ns)
+            doc_switched = bool(cur_doc_arg) and (Path(cur_doc_arg).expanduser().resolve() != target_doc)
+            if cur_mtime != last_mtime or doc_switched or not cur_doc_arg:
+                changed = True
+                snapshot_payload = _build_canvas_app_payload(target_doc, preset=preset, home=home_p)
+
+        return {
+            "ok": True,
+            "changed": changed,
+            "snapshot": snapshot_payload,
+            "recent_docs": recent,
+            "outbox": outbox,
+        }
+
+    doc_p = _resolve_canvas_doc(args.get("doc"), home=home_p)
+
+    if action == "snapshot":
+        return _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+
+    if action == "add_note":
+        inst = str(args.get("instruction") or "").strip()
+        if not inst:
+            return {"ok": False, "error": "红笔意见不能为空"}
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        st.add_note(
+            instruction=inst,
+            target=args.get("target"),
+            bbox_bl=args.get("bbox_bl"),
+            point_bl=args.get("point_bl"),
+            kind=str(args.get("kind") or "box"),
+            strokes_bl=args.get("strokes_bl"),
+            arrow_bl=args.get("arrow_bl"),
+            learn=bool(args.get("learn", False)),
+        )
+        return _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+
+    if action == "toggle_lock":
+        targets = args.get("targets") or ([args["target"]] if args.get("target") else [])
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        st.set_locked([str(t) for t in targets], bool(args.get("locked", True)))
+        return _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+
+    if action == "revert_ai":
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        res = st.revert_last_ai()
+        if not res.get("ok"):
+            return res
+        return _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+
+    if action == "revert_item":
+        iname = str(args.get("item_name") or "").strip()
+        if not iname:
+            return {"ok": False, "error": "缺少需要恢复的对象名称"}
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        res = st.revert_single_item(iname)
+        if not res.get("ok"):
+            return res
+        return _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+
+    if action == "resolve_note":
+        nid = str(args.get("note_id") or "").strip()
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        st.resolve_note(nid, resolution=str(args.get("resolution") or "已处理"))
+        return _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+
+    if action == "delete_note":
+        nid = str(args.get("note_id") or "").strip()
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        st.delete_note(nid)
+        return _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+
+    if action == "clean":
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        snap = st.svg_snapshot()
+        mols = [i["name"] for i in (snap.get("items") or []) if i.get("type") == "mol"]
+        if not mols:
+            return {"ok": False, "error": "当前图纸上还没有可规整的分子结构"}
+        res = st.clean_structure(mols, preserve_templates=True, enforce_chair=bool(args.get("enforce_chair", False)))
+        payload = _build_canvas_app_payload(doc_p, preset=preset, home=home_p)
+        payload["summary"] = str(res.get("summary") or "已完成保真结构规整")
+        return payload
+
+    if action == "export":
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        res = st.export_files()
+        files = [k for k in ("cdx", "cdxml", "png", "svg") if res.get(k)]
+        return {
+            "ok": bool(res.get("ok", True)),
+            "exported": res,
+            "exported_summary": " / ".join(f.upper() for f in files) or "CDX / PNG / SVG",
+        }
+
+    if action == "open_desktop":
+        info = launch_studio_background(doc_path=doc_p, preset=preset, open_browser=True, home=home_p)
+        return {"ok": True, "desktop": info}
+
+    if action == "open_chemdraw":
+        st = StudioState(doc_p, preset=preset, home=home_p)
+        res = st.prepare_chemdraw_open()
+        if not res.get("ok"):
+            return res
+        fp = str(res.get("file") or "")
+        if fp and os.name == "nt":
+            try:
+                os.startfile(fp)
+            except OSError as exc:
+                return {"ok": False, "error": f"未能调用本机 ChemDraw：{exc}"}
+        return {"ok": True, "file": fp}
+
+    from .core_dispatch import SUPPORTED_GESTURE_OPS, dispatch_core_gesture
+
+    if action == "gesture" or action in SUPPORTED_GESTURE_OPS:
+        sub_payload = dict(args.get("payload") or args) if action == "gesture" else dict(args)
+        if action != "gesture":
+            sub_payload["op"] = action
+        res = dispatch_core_gesture(sub_payload, doc_path=doc_p, home=home_p)
+        if res.get("ok") and action not in ("som", "anchors", "snap", "list_abbreviations", "copresence_state", "vault_list", "book_audit"):
+            try:
+                st = StudioState(doc_p, preset=preset, home=home_p)
+                snap = st.svg_snapshot()
+                res["svg_text"] = snap.get("svg_text")
+                res["pending_proposals"] = snap.get("pending_proposals")
+                res["copresence"] = snap.get("copresence")
+            except Exception:
+                pass
+        return res
+
+    return {"ok": False, "error": f"Unknown chem_app_rpc action: {action!r}"}
+
+
 def _json_safe(obj: Any) -> Any:
     if isinstance(obj, ChemIR):
         return asdict(obj)
@@ -551,6 +947,22 @@ def _coerce_reaction_items(raw: Any) -> List[Any]:
     return out
 
 
+def _notify_desktop_canvas_live(doc_path: Optional[str]) -> None:
+    """Non-blocking IPC poke so an already-open standalone desktop canvas immediately shows new AI figures."""
+    if not doc_path or os.environ.get("CHEMSMITH_DISABLE_IPC") == "1":
+        return
+    try:
+        dp = Path(doc_path).expanduser().resolve()
+        if not dp.is_file():
+            return
+        from .desktop_ipc import register_live_doc, send_ipc_command
+
+        register_live_doc(dp, source="MCP AI 会话")
+        send_ipc_command("switch_doc", {"doc_path": str(dp)}, timeout=0.45)
+    except Exception:
+        pass
+
+
 def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Execute one ChemSmith MCP tool synchronously and return a JSON-serializable dict."""
     args = dict(arguments or {})
@@ -569,7 +981,7 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
             return err
 
         if args.get("recipe") is not None:
-            return render_recipe(
+            res_rec = render_recipe(
                 args["recipe"],
                 out_cdxml=args.get("out_cdxml"),
                 emit_svg=args.get("emit_svg"),
@@ -577,6 +989,9 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
                 emit_cdx=args.get("emit_cdx"),
                 width_px=args.get("width_px"),
             )
+            if isinstance(res_rec, dict) and res_rec.get("ok") and res_rec.get("doc"):
+                _notify_desktop_canvas_live(res_rec.get("doc"))
+            return res_rec
         out_cdxml = args.get("out_cdxml")
         if not out_cdxml:
             return {
@@ -677,7 +1092,7 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
         if scene:
             intent_dict["scene"] = scene
         intent = DisplayIntent.from_dict(intent_dict)
-        return draw_from_ir(
+        res_draw = draw_from_ir(
             irs=irs,
             out_cdxml=out_cdxml,
             intent=intent,
@@ -686,6 +1101,9 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
             emit_cdx=bool(args.get("emit_cdx", False)),
             width_px=args.get("width_px"),
         )
+        if isinstance(res_draw, dict) and res_draw.get("ok") and res_draw.get("doc"):
+            _notify_desktop_canvas_live(res_draw.get("doc"))
+        return res_draw
 
     if name == "chem_verify":
         if not args:
@@ -840,6 +1258,63 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
             }
         scale = args.get("scale_mmol") if args.get("scale_mmol") is not None else args.get("target_scale_mmol")
         return compute_stoichiometry(raw_entries, target_scale_mmol=scale)
+
+    if name == "chem_inventory":
+        from .inventory import (
+            check_canvas_inventory,
+            check_reagents,
+            clear_inventory,
+            import_inventory,
+            inventory_status,
+            search_inventory,
+        )
+
+        err = _check_unknown_mcp_params(args, _CHEM_INVENTORY_KEYS, "chem_inventory")
+        if err is not None:
+            return err
+        act = str(args.get("action") or ("check" if args.get("reagents") else ("search" if (args.get("query") or args.get("cas") or args.get("location")) else "status"))).strip().lower()
+        home_arg = args.get("home")
+        try:
+            if act == "status":
+                return inventory_status(home=home_arg)
+            if act == "import":
+                fp = args.get("file_path") or args.get("path")
+                if not fp:
+                    return {"ok": False, "error": "chem_inventory(action='import') requires 'file_path'."}
+                return import_inventory(fp, mode=str(args.get("mode") or "replace"), home=home_arg)
+            if act == "search":
+                return search_inventory(
+                    str(args.get("query") or ""),
+                    cas=args.get("cas"),
+                    location=args.get("location"),
+                    in_stock_only=bool(args.get("in_stock_only", False)),
+                    limit=int(args.get("limit", 12)),
+                    group_by_cas=bool(args.get("group_by_cas", True)),
+                    home=home_arg,
+                )
+            if act == "check":
+                rlist = args.get("reagents") or []
+                if isinstance(rlist, str):
+                    rlist = [x.strip() for x in re.split(r"[,;\n]+", rlist) if x.strip()]
+                return check_reagents(list(rlist), home=home_arg)
+            if act == "check_canvas":
+                from .live import Canvas as LiveCanvas
+
+                doc_raw = args.get("doc")
+                if not doc_raw:
+                    return {"ok": False, "error": "chem_inventory(action='check_canvas') requires 'doc' path."}
+                dp = Path(str(doc_raw)).expanduser().resolve()
+                cv = LiveCanvas.open(dp, use_local_prefs=False)
+                ann = bool(args.get("annotate_mols", False))
+                res_chk = check_canvas_inventory(cv._wb, annotate_mols=ann, home=home_arg)
+                if ann:
+                    cv.save_doc(dp)
+                return res_chk
+            if act == "clear":
+                return clear_inventory(home=home_arg)
+            return {"ok": False, "error": f"Unknown chem_inventory action {act!r}. Use status|search|check|check_canvas|import|clear."}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     if name == "normalize_cdxml":
         if not args or not args.get("input_path"):
@@ -1050,13 +1525,22 @@ def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict
             wb_kwargs["white_frame"] = white_frame_val
 
         try:
-            return run_workbench_ops(
+            res_wb = run_workbench_ops(
                 spec_dict,
                 out_cdxml=args.get("out_cdxml"),
                 **wb_kwargs,
             )
+            if isinstance(res_wb, dict) and res_wb.get("ok") and res_wb.get("doc"):
+                _notify_desktop_canvas_live(res_wb.get("doc"))
+            return res_wb
         except (ValueError, TypeError, KeyError, FileNotFoundError) as exc:
             return {"ok": False, "error": str(exc)}
+
+    if name == "chem_canvas":
+        return _handle_chem_canvas(args)
+
+    if name == "chem_app_rpc":
+        return _handle_chem_app_rpc(args)
 
     raise ValueError(f"Unknown ChemSmith MCP tool: {name!r}")
 
@@ -1091,7 +1575,10 @@ def run_mcp_stdio_handshake(timeout_sec: float = 15.0) -> Dict[str, Any]:
         "chem_read",
         "chem_catalog",
         "chem_stoich",
+        "chem_inventory",
         "normalize_cdxml",
+        "chem_canvas",
+        "chem_app_rpc",
     }
     src_root = str(Path(__file__).resolve().parents[1])
     env = os.environ.copy()
@@ -1113,8 +1600,13 @@ def run_mcp_stdio_handshake(timeout_sec: float = 15.0) -> Dict[str, Any]:
     list_msg = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
 
     try:
+        mcp_cmd = (
+            [sys.executable, "mcp"]
+            if getattr(sys, "frozen", False)
+            else [sys.executable, "-X", "utf8", "-m", "chemsmith", "mcp"]
+        )
         proc = subprocess.Popen(
-            [sys.executable, "-X", "utf8", "-m", "chemsmith", "mcp"],
+            mcp_cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1357,11 +1849,32 @@ def selftest() -> Dict[str, Any]:
 
 def create_server():
     from mcp.server import Server
-    from mcp.types import TextContent, Tool
+    from mcp.server.lowlevel.helper_types import ReadResourceContents
+    from mcp.types import CallToolResult, ImageContent, Resource, TextContent, Tool, ToolAnnotations
+
+    _ann_readonly = ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+    _ann_local_write_idempotent = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+    _ann_local_write_stateful = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
 
     tool_defs: List[Tool] = [
         Tool(
             name="chem_draw",
+            annotations=_ann_local_write_idempotent,
             description=(
                 "Declarative chemistry renderer for single molecules and standard one-step reactions/tables "
                 "(SMILES, sugar_spec, ChemIR, reactants/products, or YAML/JSON recipe -> verified CDXML/CDX/SVG/PNG). "
@@ -1543,6 +2056,7 @@ def create_server():
         ),
         Tool(
             name="draw_workbench",
+            annotations=_ann_local_write_idempotent,
             description=(
                 "Composable Agent-Native ChemDraw workbench for multi-step mechanisms, catalytic cycles, "
                 "multi-panel figures, slides, and exact site/alignment control (presets: paper, thesis_a4, slide_16_9; "
@@ -1662,6 +2176,7 @@ def create_server():
         ),
         Tool(
             name="chem_verify",
+            annotations=_ann_readonly,
             description=(
                 "Verify an external CDXML file (Gate 2 + optional Gate 1) or pre-validate SMILES/sugar_spec/ChemIR before drawing. "
                 "Not needed after chem_draw/draw_workbench already returns ok=true."
@@ -1689,6 +2204,7 @@ def create_server():
         ),
         Tool(
             name="chem_read",
+            annotations=_ann_readonly,
             description="Read a CDXML file back into verified ChemIR, SMILES, formula, InChIKey, and fragment labels.",
             inputSchema={
                 "type": "object",
@@ -1700,6 +2216,7 @@ def create_server():
         ),
         Tool(
             name="chem_catalog",
+            annotations=_ann_readonly,
             description=(
                 "On-demand catalog of ChemSmith workbench ops & Python Canvas/Mol primitives (section='workbench'), "
                 "styles, ring/sugar templates, visual template gallery PNGs (section='gallery'), "
@@ -1732,6 +2249,7 @@ def create_server():
         ),
         Tool(
             name="chem_stoich",
+            annotations=_ann_readonly,
             description=(
                 "Compute deterministic RDKit molecular formulas, exact monoisotopic masses, HRMS calculated adduct ions "
                 "([M+H]+, [M+Na]+, [M+NH4]+, [M-H]-, [M+Cl]-), molecular weights, stoichiometry (mmol, mass_mg, "
@@ -1766,7 +2284,43 @@ def create_server():
             },
         ),
         Tool(
+            name="chem_inventory",
+            annotations=_ann_local_write_idempotent,
+            description=(
+                "Query or sync the lab's local reagent inventory (imported from X-MOL / Excel / CSV into a compact SQLite index) "
+                "WITHOUT feeding huge spreadsheets into chat context. Supports CAS lookup, common organic abbreviations "
+                "(e.g. Pd(PPh3)4, Selectfluor, K2CO3, fac-Ir(ppy)3, C4F9I, DMF), Chinese/English names, cabinet locations, "
+                "batch reagent checking, and live canvas reaction stock audits."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "search", "check", "check_canvas", "import", "clear"],
+                        "description": "Operation: status | search | check (batch list) | check_canvas | import (xls/xlsx/csv) | clear",
+                    },
+                    "query": {"type": "string", "description": "Keyword, chemical abbreviation, Chinese/English name, or CAS number"},
+                    "cas": {"type": "string", "description": "Exact CAS number filter"},
+                    "location": {"type": "string", "description": "Cabinet/fridge/shelf location filter"},
+                    "reagents": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of reagent names/abbreviations/CAS strings for batch checking (action='check')",
+                    },
+                    "in_stock_only": {"type": "boolean", "default": False},
+                    "limit": {"type": "integer", "default": 12},
+                    "group_by_cas": {"type": "boolean", "default": True},
+                    "file_path": {"type": "string", "description": "Path to X-MOL .xls/.xlsx/.csv spreadsheet (action='import')"},
+                    "mode": {"type": "string", "enum": ["replace", "merge"], "default": "replace"},
+                    "doc": {"type": "string", "description": "Live .csmith.json canvas path (action='check_canvas')"},
+                    "annotate_mols": {"type": "boolean", "default": False, "description": "Write matched CAS & location into canvas molecule stoich metadata"},
+                },
+            },
+        ),
+        Tool(
             name="normalize_cdxml",
+            annotations=_ann_local_write_idempotent,
             description=(
                 "Normalize an externally authored ChemDraw .cdxml or binary .cdx file in one step: "
                 "strip decorative outer slide borders/header bars (while preserving small interior legend boxes), "
@@ -1845,6 +2399,106 @@ def create_server():
                 "required": ["input_path"],
             },
         ),
+        Tool(
+            name="chem_canvas",
+            title="ChemSmith 画板",
+            annotations=_ann_local_write_stateful,
+            description=(
+                "Live interactive ChemSmith chemistry canvas shared by human and Agent. "
+                "Call with {} to open the live canvas in the side pane; OR draw step-by-step directly on the live canvas "
+                "using 'action' (one gesture) or 'steps' (1-5 incremental gestures such as apply_stylesheet, reaction_row, "
+                "add_mol, wrap_box, style_substructure, screening_table, match_width, clear_overlap, nudge, look) with real-time perception: "
+                "mode='vision' (default) returns the live rendered PNG directly as an image plus concise alerts (no raw coordinate walls); "
+                "mode='text' returns fixed-canvas tactile collision/orientation/boundary feedback plus a compact ASCII layout minimap."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "doc": {
+                        "type": "string",
+                        "description": "Optional path to a .csmith.json project file (defaults to the most recent figure)",
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["paper", "thesis_a4", "slide_16_9"],
+                        "description": "Optional canvas preset when creating a fresh document",
+                    },
+                    "action": {
+                        "type": "object",
+                        "description": "Optional single live-canvas gesture dict (e.g. {'op': 'reaction_row', ...}, {'op': 'wrap_box', ...}, {'op': 'clear_overlap', ...}, {'op': 'look'}).",
+                    },
+                    "steps": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Optional small batch (1-5) of incremental live-canvas gestures to execute and perceive immediately.",
+                    },
+                    "look": {
+                        "type": "boolean",
+                        "description": "If true, inspect the current live canvas without editing (returns live image in vision mode or tactile minimap in text mode).",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["vision", "text", "auto"],
+                        "default": "vision",
+                        "description": "'vision' returns live canvas PNG image + concise alerts (no raw coordinates); 'text' returns fixed-canvas tactile alerts + ASCII spatial minimap for non-vision models.",
+                    },
+                },
+            },
+            _meta={
+                "ui": {"resourceUri": _CANVAS_APP_URI},
+                "com.google.antigravity/ui": {
+                    "entrypoints": [
+                        {
+                            "type": "aux_pane",
+                            "title": "ChemSmith 画板",
+                            "hideFloatingComposer": True,
+                        },
+                        {
+                            "type": "global",
+                            "title": "ChemSmith 画板",
+                        },
+                    ]
+                },
+            },
+        ),
+        Tool(
+            name="chem_app_rpc",
+            annotations=_ann_local_write_stateful,
+            description="App-only bridge for the ChemSmith Canvas UI (live sync, red-pen annotations, shell hub heartbeat/outbox, desktop handoff).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "doc": {"type": "string"},
+                    "preset": {"type": "string"},
+                    "shell_id": {"type": "string"},
+                    "host_name": {"type": "string"},
+                    "host_id": {"type": "string"},
+                    "session_label": {"type": "string"},
+                    "capabilities": {"type": "array", "items": {"type": "string"}},
+                    "last_mtime_ns": {"type": "integer"},
+                    "msg_id": {"type": "string"},
+                    "status": {"type": "string"},
+                    "error": {"type": "string"},
+                    "instruction": {"type": "string"},
+                    "target": {"type": "string"},
+                    "targets": {"type": "array", "items": {"type": "string"}},
+                    "locked": {"type": "boolean"},
+                    "item_name": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "strokes_bl": {"type": "array"},
+                    "arrow_bl": {"type": "object"},
+                    "bbox_bl": {"type": "array", "items": {"type": "number"}},
+                    "point_bl": {"type": "array", "items": {"type": "number"}},
+                    "note_id": {"type": "string"},
+                    "resolution": {"type": "string"},
+                    "learn": {"type": "boolean"},
+                    "enforce_chair": {"type": "boolean"},
+                },
+                "required": ["action"],
+            },
+            _meta={"ui": {"visibility": ["app"]}},
+        ),
     ]
 
     server = Server("chemsmith")
@@ -1853,23 +2507,125 @@ def create_server():
     async def list_tools() -> List[Tool]:
         return tool_defs
 
+    @server.list_resources()
+    async def list_resources() -> List[Resource]:
+        return [
+            Resource(
+                uri=_CANVAS_APP_URI,
+                name="ChemSmith 画板",
+                description="Interactive lossless SVG chemistry canvas with red-pen feedback and desktop handoff.",
+                mimeType=_CANVAS_APP_MIME,
+                _meta={"ui": {"prefersBorder": False}},
+            )
+        ]
+
+    @server.read_resource()
+    async def read_resource(uri: Any) -> List[ReadResourceContents]:
+        if str(uri) != _CANVAS_APP_URI:
+            raise ValueError(f"Unknown ChemSmith UI resource: {uri}")
+        return [
+            ReadResourceContents(
+                content=_load_canvas_app_html(),
+                mime_type=_CANVAS_APP_MIME,
+                meta={"ui": {"prefersBorder": False}},
+            )
+        ]
+
     @server.call_tool()
-    async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
+    async def call_tool(name: str, arguments: Dict[str, Any]):
         try:
             res = dispatch_tool(name, arguments)
         except (ValueError, TypeError) as exc:
             res = {"ok": False, "error": str(exc)}
+
+        if name == "chem_canvas":
+            if res.get("ok"):
+                if res.get("perception_text"):
+                    summary = str(res["perception_text"])
+                else:
+                    summary = (
+                        f"Opened ChemSmith Canvas for {res.get('display_name', res.get('doc_name', 'canvas'))} "
+                        f"(doc: {res.get('doc', '')}, items: {res.get('item_count', 0)}, "
+                        f"open_review_notes: {res.get('open_review_count', 0)})."
+                    )
+            else:
+                summary = f"Failed to run ChemSmith Canvas: {res.get('error', 'unknown error')}"
+
+            blocks: List[Any] = [TextContent(type="text", text=summary)]
+            png_path = res.get("preview_png")
+            if png_path and str(res.get("view_mode") or "vision").lower() != "text":
+                try:
+                    import base64
+
+                    p_img = Path(str(png_path))
+                    if p_img.is_file():
+                        b64_data = base64.b64encode(p_img.read_bytes()).decode("ascii")
+                        blocks.append(ImageContent(type="image", data=b64_data, mimeType="image/png"))
+                except Exception:
+                    pass
+
+            # Keep structuredContent clean for the side-pane UI without bloating raw preview bytes
+            struct_res = {k: v for k, v in res.items() if k != "preview_png"}
+            return CallToolResult(
+                content=blocks,
+                structuredContent=struct_res,
+                isError=not bool(res.get("ok", True)),
+            )
+
+        if name == "chem_app_rpc":
+            return CallToolResult(
+                content=[TextContent(type="text", text=json.dumps({"ok": bool(res.get("ok", True))}, ensure_ascii=False))],
+                structuredContent=res,
+                isError=not bool(res.get("ok", True)),
+            )
+
         return [TextContent(type="text", text=json.dumps(res, ensure_ascii=False))]
 
     return server
+
+
+async def _mcp_liveness_heartbeat(shell_id: str) -> None:
+    """Quietly announce MCP server liveness (without claiming chat.sendMessage) so desktop knows an MCP AI is active."""
+    from .shell_hub import register_or_heartbeat_shell
+
+    while True:
+        try:
+            register_or_heartbeat_shell(
+                shell_id,
+                "MCP AI 助手",
+                host_id="mcp",
+                session_label="MCP 已就绪",
+                capabilities=["mcp.tools"],
+                pid=os.getpid(),
+            )
+        except Exception:
+            pass
+        await asyncio.sleep(10.0)
 
 
 async def _main_async() -> None:
     from mcp.server.stdio import stdio_server
 
     server = create_server()
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream, server.create_initialization_options())
+    mcp_shell_id = f"mcp_{os.getpid()}"
+    hb_task: Optional[asyncio.Task[Any]] = None
+    try:
+        hb_task = asyncio.create_task(_mcp_liveness_heartbeat(mcp_shell_id))
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(read_stream, write_stream, server.create_initialization_options())
+    finally:
+        if hb_task is not None:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except BaseException:
+                pass
+        try:
+            from .shell_hub import unregister_shell
+
+            unregister_shell(mcp_shell_id)
+        except Exception:
+            pass
 
 
 def main() -> None:

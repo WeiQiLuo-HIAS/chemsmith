@@ -590,24 +590,100 @@ def apply_preferences_to_canvas(
     return applied
 
 
+def toggle_preference_item(
+    item_id: str,
+    *,
+    enabled: Optional[bool] = None,
+    prefs_path: Optional[Union[str, Path]] = None,
+    home: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Enable/disable a learned rule or guidance item by ID."""
+    iid = str(item_id).strip()
+    prefs = load_preferences(prefs_path, home=home)
+    for bucket, key in (("rules", "rule_id"), ("guidance", "id")):
+        for entry in prefs.get(bucket) or []:
+            if isinstance(entry, dict) and str(entry.get(key)) == iid:
+                cur = bool(entry.get("enabled", True))
+                entry["enabled"] = (not cur) if enabled is None else bool(enabled)
+                saved = save_preferences(prefs, prefs_path, home=home)
+                return {"ok": True, "prefs_path": str(saved), "bucket": bucket, "id": iid, "enabled": entry["enabled"]}
+    return {"ok": False, "error": f"Preference item {iid!r} not found."}
+
+
+def delete_preference_item(
+    item_id: str,
+    *,
+    prefs_path: Optional[Union[str, Path]] = None,
+    home: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Delete a learned rule or guidance item by ID."""
+    iid = str(item_id).strip()
+    prefs = load_preferences(prefs_path, home=home)
+    removed = False
+    for bucket, key in (("rules", "rule_id"), ("guidance", "id")):
+        orig = list(prefs.get(bucket) or [])
+        kept = [e for e in orig if not (isinstance(e, dict) and str(e.get(key)) == iid)]
+        if len(kept) < len(orig):
+            prefs[bucket] = kept
+            removed = True
+    if not removed:
+        return {"ok": False, "error": f"Preference item {iid!r} not found."}
+    saved = save_preferences(prefs, prefs_path, home=home)
+    return {"ok": True, "prefs_path": str(saved), "deleted": iid}
+
+
 def format_preference_brief(
     *,
     preset: Optional[str] = None,
     prefs: Optional[Dict[str, Any]] = None,
     prefs_path: Optional[Union[str, Path]] = None,
     home: Optional[Union[str, Path]] = None,
+    compact: bool = False,
+    max_items: int = 8,
 ) -> str:
     """Render a compact, rationale-rich lab preference checklist for cold-start AI agents."""
     eff_prefs = prefs if prefs is not None else load_preferences(prefs_path, home=home)
+    if not eff_prefs or not eff_prefs.get("enabled", True):
+        return "" if compact else "No local learned ChemSmith preferences recorded yet."
     rules = [r for r in (eff_prefs.get("rules") or []) if isinstance(r, dict) and r.get("enabled", True)]
-    guidance = [g for g in (eff_prefs.get("guidance") or []) if isinstance(g, dict) and g.get("note")]
+    guidance = [
+        g
+        for g in (eff_prefs.get("guidance") or [])
+        if isinstance(g, dict) and g.get("note") and g.get("enabled", True)
+    ]
 
     if preset:
         rules = [r for r in rules if _match_str_or_list((r.get("when") or {}).get("preset", "*"), preset)]
         guidance = [g for g in guidance if _match_str_or_list(g.get("preset", "*"), preset)]
 
     if not rules and not guidance:
-        return "No local learned ChemSmith preferences recorded yet."
+        return "" if compact else "No local learned ChemSmith preferences recorded yet."
+
+    if compact:
+        compact_lines: List[str] = []
+        seen_notes: set[str] = set()
+        for r in rules:
+            if len(compact_lines) >= max(1, int(max_items)):
+                break
+            when = r.get("when") or {}
+            action = r.get("action") or {}
+            rat = r.get("rationale") or {}
+            note = str(rat.get("note") or "").strip()
+            if note:
+                seen_notes.add(note.lower())
+            when_s = ", ".join(f"{k}={v}" for k, v in when.items())
+            act_s = ", ".join(f"{k}={v}" for k, v in action.items())
+            compact_lines.append(f"   - [auto] {when_s} -> {act_s}" + (f" ({note})" if note else ""))
+        for g in guidance:
+            if len(compact_lines) >= max(1, int(max_items)):
+                break
+            note = str(g.get("note") or "").strip()
+            if not note or note.lower() in seen_notes:
+                continue
+            seen_notes.add(note.lower())
+            sc = g.get("preset") or "*"
+            compact_lines.append(f"   - [{sc}] {note}")
+        return "\n".join(compact_lines)
 
     lines: List[str] = ["# Active Local ChemSmith Preferences (Learned from Human Edits)"]
     if preset:
@@ -645,6 +721,8 @@ __all__ = [
     "save_preferences",
     "promote_preferences_from_journal",
     "pin_preference_rule",
+    "toggle_preference_item",
+    "delete_preference_item",
     "apply_preferences_to_canvas",
     "format_preference_brief",
 ]

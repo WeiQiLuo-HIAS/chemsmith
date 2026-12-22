@@ -353,6 +353,40 @@ _NOGO_MAP: Dict[int, str] = {
 }
 _NOGO_REV = {v: k for k, v in _NOGO_MAP.items()}
 
+_BRACKET_USAGE_MAP: Dict[int, str] = {
+    0: "Unspecified",
+    1: "Anypolymer",
+    2: "Component",
+    3: "Copolymer",
+    4: "CopolymerAlternating",
+    5: "CopolymerBlock",
+    6: "CopolymerRandom",
+    7: "Crosslink",
+    8: "Generic",
+    9: "Graft",
+    10: "Mer",
+    11: "MixtureOrdered",
+    12: "MixtureUnordered",
+    13: "Monomer",
+    14: "MultipleGroup",
+    15: "SRU",
+}
+_BRACKET_USAGE_REV = {v: k for k, v in _BRACKET_USAGE_MAP.items()}
+
+_POLYMER_REPEAT_MAP: Dict[int, str] = {
+    0: "HeadToTail",
+    1: "HeadToHead",
+    2: "EitherUnknown",
+}
+_POLYMER_REPEAT_REV = {v: k for k, v in _POLYMER_REPEAT_MAP.items()}
+
+_POLYMER_FLIP_MAP: Dict[int, str] = {
+    0: "Unspecified",
+    1: "NoFlip",
+    2: "Flip",
+}
+_POLYMER_FLIP_REV = {v: k for k, v in _POLYMER_FLIP_MAP.items()}
+
 _FILL_TYPE_MAP: Dict[int, str] = {
     0: "Unspecified",
     1: "None",
@@ -417,7 +451,12 @@ def _coord_from_i32(raw: int) -> float:
 
 
 def _i32_from_coord(val: float) -> int:
-    return int(round(val * 65536.0))
+    raw = int(round(val * 65536.0))
+    if raw > 2147483000:
+        return 2147483000
+    if raw < -2147483000:
+        return -2147483000
+    return raw
 
 
 def _decode_bitmask(val: int, bits: Tuple[Tuple[int, str], ...], zero_name: str = "") -> str:
@@ -914,10 +953,44 @@ def cdx_bytes_to_cdxml_text(data: bytes) -> str:
                     el.attrib["NoGo"] = ng
             elif tag == 0x0A39:
                 el.attrib["Closed"] = "yes"
+            elif tag == 0x0A33:
+                el.attrib["ArrowEquilibriumRatio"] = str(_uint_from_bytes(val))
             elif tag == 0x0A3A:
                 el.attrib["ArrowShaftSpacing"] = str(_uint_from_bytes(val))
             elif tag == 0x0A3C:
                 el.attrib["CornerRadius"] = str(_uint_from_bytes(val))
+        # Bracketed group / attachment / crossing bond (0x8017, 0x8018, 0x8019)
+        elif obj_tag == 0x8017:
+            if tag == 0x0A24:
+                bu = _BRACKET_USAGE_MAP.get(_uint_from_bytes(val))
+                if bu:
+                    el.attrib["BracketUsage"] = bu
+            elif tag == 0x0A25:
+                pr = _POLYMER_REPEAT_MAP.get(_uint_from_bytes(val))
+                if pr:
+                    el.attrib["PolymerRepeatPattern"] = pr
+            elif tag == 0x0A26:
+                pf = _POLYMER_FLIP_MAP.get(_uint_from_bytes(val))
+                if pf:
+                    el.attrib["PolymerFlipType"] = pf
+            elif tag == 0x0A27 and len(val) == 8:
+                rc = struct.unpack("<d", val)[0]
+                el.attrib["RepeatCount"] = f"{rc:g}"
+            elif tag == 0x0A28:
+                el.attrib["ComponentOrder"] = str(_sint_from_bytes(val))
+            elif tag == 0x0A29:
+                el.attrib["SRULabel"] = _decode_plain_cdx_string(val)
+            elif tag == 0x0A2D and len(val) >= 4:
+                ids = [str(struct.unpack_from("<I", val, i)[0]) for i in range(0, len(val) - 3, 4)]
+                el.attrib["BracketedObjectIDs"] = " ".join(ids)
+        elif obj_tag == 0x8018:
+            if tag == 0x0A2A and len(val) >= 4:
+                el.attrib["GraphicID"] = str(struct.unpack_from("<I", val, 0)[0])
+        elif obj_tag == 0x8019:
+            if tag == 0x0A2B and len(val) >= 4:
+                el.attrib["BondID"] = str(struct.unpack_from("<I", val, 0)[0])
+            elif tag == 0x0A2C and len(val) >= 4:
+                el.attrib["InnerAtomID"] = str(struct.unpack_from("<I", val, 0)[0])
         # Reaction step
         elif obj_tag == 0x800E:
             if tag in (0x0C01, 0x0C02, 0x0C03, 0x0C04, 0x0C05) and len(val) >= 4:
@@ -1266,6 +1339,8 @@ def cdxml_text_to_cdx_bytes(cdxml_text: str) -> bytes:
                 out.append(_pack_prop(0x0A38, struct.pack("<H", _NOGO_REV[a["NoGo"]])))
             if a.get("Closed", "").strip().lower() in ("yes", "true", "1"):
                 out.append(_pack_prop(0x0A39, b""))
+            if "ArrowEquilibriumRatio" in a and a["ArrowEquilibriumRatio"].isdigit():
+                out.append(_pack_prop(0x0A33, struct.pack("<H", int(a["ArrowEquilibriumRatio"]) & 0xFFFF)))
             if "ArrowShaftSpacing" in a:
                 try:
                     out.append(_pack_prop(0x0A3A, struct.pack("<H", int(round(float(a["ArrowShaftSpacing"]))) & 0xFFFF)))
@@ -1273,6 +1348,38 @@ def cdxml_text_to_cdx_bytes(cdxml_text: str) -> bytes:
                     pass
             if "CornerRadius" in a and a["CornerRadius"].isdigit():
                 out.append(_pack_prop(0x0A3C, struct.pack("<H", int(a["CornerRadius"]) & 0xFFFF)))
+
+        # Bracketed group / attachment / crossing bond (0x8017, 0x8018, 0x8019)
+        if obj_tag == 0x8017:
+            if "BracketUsage" in a and a["BracketUsage"] in _BRACKET_USAGE_REV:
+                out.append(_pack_prop(0x0A24, struct.pack("<B", _BRACKET_USAGE_REV[a["BracketUsage"]])))
+            if "PolymerRepeatPattern" in a and a["PolymerRepeatPattern"] in _POLYMER_REPEAT_REV:
+                out.append(_pack_prop(0x0A25, struct.pack("<B", _POLYMER_REPEAT_REV[a["PolymerRepeatPattern"]])))
+            if "PolymerFlipType" in a and a["PolymerFlipType"] in _POLYMER_FLIP_REV:
+                out.append(_pack_prop(0x0A26, struct.pack("<B", _POLYMER_FLIP_REV[a["PolymerFlipType"]])))
+            if "RepeatCount" in a:
+                try:
+                    out.append(_pack_prop(0x0A27, struct.pack("<d", float(a["RepeatCount"]))))
+                except ValueError:
+                    pass
+            if "ComponentOrder" in a:
+                try:
+                    out.append(_pack_prop(0x0A28, struct.pack("<h", int(a["ComponentOrder"]))))
+                except ValueError:
+                    pass
+            if "SRULabel" in a:
+                sru_b = a["SRULabel"].encode("utf-8")
+                out.append(_pack_prop(0x0A29, struct.pack("<H", 0) + sru_b))
+            if "BracketedObjectIDs" in a:
+                out.append(_pack_prop(0x0A2D, _pack_u32_list(a["BracketedObjectIDs"])))
+        elif obj_tag == 0x8018:
+            if "GraphicID" in a and a["GraphicID"].isdigit():
+                out.append(_pack_prop(0x0A2A, struct.pack("<I", int(a["GraphicID"]))))
+        elif obj_tag == 0x8019:
+            if "BondID" in a and a["BondID"].isdigit():
+                out.append(_pack_prop(0x0A2B, struct.pack("<I", int(a["BondID"]))))
+            if "InnerAtomID" in a and a["InnerAtomID"].isdigit():
+                out.append(_pack_prop(0x0A2C, struct.pack("<I", int(a["InnerAtomID"]))))
 
         # Reaction step
         if obj_tag == 0x800E:

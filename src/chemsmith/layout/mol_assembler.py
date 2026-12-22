@@ -3588,6 +3588,8 @@ def _assemble_core(
                     continue
                 if not special_core and ring_cnt_est == 1 and entry.label in ("Ph", "Mes", "Dipp") and force_abbr.get(entry.label) is not True:
                     continue
+                if not special_core and entry.label in ("PPh2", "PCy2", "P(tBu)2", "P(o-Tol)2") and (len(all_ids) - len(comp)) <= 7 and force_abbr.get(entry.label) is not True:
+                    continue
                 candidates.append((int(entry.priority), len(comp), r, comp, entry.label))
 
         candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
@@ -5309,7 +5311,7 @@ def _resolve_vertical_label_collisions(
         dx = float(nd["x"]) - float(par["x"])
         dy = float(nd["y"]) - float(par["y"])
         ln = math.hypot(dx, dy)
-        if ln > 1e-4 and abs(dx) <= 0.30 * ln:
+        if ln > 1e-4 and abs(dx) <= 0.55 * ln:
             flippable.append(nid)
 
     if not flippable:
@@ -5418,15 +5420,22 @@ def _resolve_rotatable_branch_label_collisions(
     bond_len: float,
     label_size: float,
 ) -> None:
-    """Resolve crowded/colliding superatom labels (e.g. inward ortho-NO2 groups on symmetric anhydrides)
-    by performing exact 180-degree single-bond dihedral reflections of achiral rotatable branches."""
-    if not superatoms or len(coords) < 6:
+    """Resolve crowded/colliding rotatable achiral sidechains and labels (e.g. inward ortho-NO2 groups,
+    or carbohydrate C1 sidechains whose amide C=O / aromatic tail folds back onto C1-OH or ring H)
+    via exact 180-degree single-bond dihedral reflections that strictly preserve all stereocenters."""
+    if len(coords) < 6:
         return
 
     adj_set: Dict[str, Set[str]] = {k: set(v) for k, v in adj_kept.items()}
     rects0 = collect_label_rects(coords, ir, adj_kept, superatoms, label_size=label_size)
-    if len(rects0) < 2:
-        return
+    kept_sorted = sorted(coords.keys())
+
+    def _is_geminal_or_bonded(a1: str, a2: str) -> bool:
+        n1 = adj_set.get(a1, ())
+        if a2 in n1:
+            return True
+        n2 = adj_set.get(a2, ())
+        return bool(n1 and n2 and not n1.isdisjoint(n2))
 
     colliding_pairs: List[Tuple[str, str]] = []
     colliding_nodes: Set[str] = set()
@@ -5434,33 +5443,52 @@ def _resolve_rotatable_branch_label_collisions(
         aid_i, lbl_i, r_i = rects0[i]
         for j in range(i + 1, len(rects0)):
             aid_j, lbl_j, r_j = rects0[j]
-            if aid_j in adj_set.get(aid_i, ()):
+            if _is_geminal_or_bonded(aid_i, aid_j):
                 continue
-            if aid_i not in superatoms and aid_j not in superatoms:
-                continue
-            if _rects_clearance(r_i, r_j) < 3.0:
+            clr0 = _rects_clearance(r_i, r_j)
+            thresh = 5.5 if (aid_i in superatoms or aid_j in superatoms) else 4.8
+            if clr0 < thresh:
                 colliding_pairs.append((aid_i, aid_j))
                 colliding_nodes.add(aid_i)
                 colliding_nodes.add(aid_j)
-        if aid_i in superatoms and _label_hits_graph(r_i, aid_i, coords, bond_pairs_all, pad=1.8):
+        if _label_hits_graph(r_i, aid_i, coords, bond_pairs_all, pad=1.8):
             colliding_nodes.add(aid_i)
+
+    # Also detect steric crowding between non-bonded, non-geminal atoms (e.g. sidechain curling back into ring/OH)
+    for i in range(len(kept_sorted)):
+        a1 = kept_sorted[i]
+        p1 = coords[a1]
+        for j in range(i + 1, len(kept_sorted)):
+            a2 = kept_sorted[j]
+            if _is_geminal_or_bonded(a1, a2):
+                continue
+            if _dist_pt(p1, coords[a2]) < 0.88 * bond_len:
+                colliding_nodes.add(a1)
+                colliding_nodes.add(a2)
 
     if not colliding_nodes:
         return
 
-    # Stereo-protected atoms: never reflect any branch carrying tetrahedral or double-bond stereo
-    stereo_atoms: Set[str] = set()
+    # Stereo-protected atoms: only true tetrahedral stereocenters (and atoms with stereo bonds INSIDE the branch)
+    # cannot be mirror-reflected in 2D. Reflecting a branch around incoming bond (u, v) leaves u, v, and the
+    # u->v bond vector invariant (a pure C-C dihedral rotation), so an incoming wedge on (u, v) does NOT make v chiral.
+    chiral_centers: Set[str] = set()
     for st in ir.stereo:
-        for sid in st.atoms:
-            stereo_atoms.add(sid)
+        if getattr(st, "kind", "") == "tetrahedral" and st.atoms:
+            chiral_centers.add(st.atoms[0])
+        elif st.atoms and len(st.atoms) == 1:
+            chiral_centers.add(st.atoms[0])
+    stereo_bond_pairs: Set[Tuple[str, str]] = set()
     for (u_s, v_s), bs in bond_styles.items():
         if bs.get("display"):
-            stereo_atoms.add(u_s)
-            stereo_atoms.add(v_s)
+            stereo_bond_pairs.add((u_s, v_s))
+            stereo_bond_pairs.add((v_s, u_s))
     for bd in ir.bonds:
         if bd.display:
-            stereo_atoms.add(bd.a)
-            stereo_atoms.add(bd.b)
+            stereo_bond_pairs.add((bd.a, bd.b))
+            stereo_bond_pairs.add((bd.b, bd.a))
+
+    atom_el_map: Dict[str, str] = {a.id: str(a.element or "C") for a in ir.atoms}
 
     single_covalent: Set[Tuple[str, str]] = set()
     for bd in ir.bonds:
@@ -5497,7 +5525,13 @@ def _resolve_rotatable_branch_label_collisions(
             continue
         if len(br) < 2 or len(br) > 28:
             continue
-        if not br.isdisjoint(frozen_ids) or not br.isdisjoint(stereo_atoms):
+        if not br.isdisjoint(frozen_ids) or not br.isdisjoint(chiral_centers):
+            continue
+        # Reject only if a wedge/hash bond exists strictly INSIDE the branch (not the incoming cut edge u-v)
+        has_internal_stereo_bond = any(
+            (a_s in br and b_s in br) for a_s, b_s in stereo_bond_pairs
+        )
+        if has_internal_stereo_bond:
             continue
         if br.isdisjoint(colliding_nodes):
             continue
@@ -5531,21 +5565,76 @@ def _resolve_rotatable_branch_label_collisions(
             out[aid] = (2.0 * fx - px, 2.0 * fy - py)
         return out
 
-    kept_sorted = sorted(coords.keys())
-    bond_set_undir = {tuple(sorted(p)) for p in bond_pairs_all}
+    def _geminal_leaf_variants(
+        src: Dict[str, Tuple[float, float]],
+        u: str,
+        v: str,
+        br: Set[str],
+    ) -> List[Dict[str, Tuple[float, float]]]:
+        """If v is an achiral -CX2- hub (deg 4 with 2 identical terminal leaves like CF2/CMe2),
+        generate clean ChemDraw-style reflex-sector splay candidates for those two leaves."""
+        nbs = [nb for nb in adj_kept.get(v, ()) if nb in src]
+        if len(nbs) != 4 or u not in nbs:
+            return []
+        others = [nb for nb in nbs if nb != u]
+        leaves = [nb for nb in others if len(adj_kept.get(nb, ())) == 1 and nb not in superatoms]
+        mains = [nb for nb in others if nb not in leaves]
+        if len(leaves) != 2 or len(mains) != 1:
+            return []
+        if atom_el_map.get(leaves[0]) != atom_el_map.get(leaves[1]):
+            return []
+        vx, vy = src[v]
+        m_id = mains[0]
+        ang_u = math.atan2(src[u][1] - vy, src[u][0] - vx)
+        ang_m = math.atan2(src[m_id][1] - vy, src[m_id][0] - vx)
+        # Find the reflex sector (> pi) between ang_u and ang_m
+        diff_ccw = (ang_m - ang_u) % (2.0 * math.pi)
+        if diff_ccw < math.pi:
+            # Reflex sector runs clockwise from ang_u to ang_m (i.e. CCW from ang_m to ang_u)
+            sec_start = ang_m
+            sec_span = 2.0 * math.pi - diff_ccw
+        else:
+            sec_start = ang_u
+            sec_span = diff_ccw
+        if sec_span < math.radians(150.0):
+            return []
+        l0_len = max(0.75 * bond_len, _dist_pt(src[v], src[leaves[0]]))
+        l1_len = max(0.75 * bond_len, _dist_pt(src[v], src[leaves[1]]))
+        cands: List[Dict[str, Tuple[float, float]]] = []
+        mid_ang = sec_start + 0.5 * sec_span
+        for bias_deg, half_deg in ((0.0, 24.0), (-22.0, 22.0), (22.0, 22.0), (-34.0, 20.0), (34.0, 20.0)):
+            a0 = mid_ang + math.radians(bias_deg - half_deg)
+            a1 = mid_ang + math.radians(bias_deg + half_deg)
+            # Keep >= 42 deg clearance from both backbone bonds
+            off0 = (a0 - sec_start) % (2.0 * math.pi)
+            off1 = (a1 - sec_start) % (2.0 * math.pi)
+            min_edge = math.radians(40.0)
+            if off0 < min_edge or off1 > (sec_span - min_edge) or off0 >= off1:
+                continue
+            cand = dict(src)
+            cand[leaves[0]] = (vx + l0_len * math.cos(a0), vy + l0_len * math.sin(a0))
+            cand[leaves[1]] = (vx + l1_len * math.cos(a1), vy + l1_len * math.sin(a1))
+            cands.append(cand)
+        return cands
 
-    def _score_coords(cand: Dict[str, Tuple[float, float]]) -> Tuple[int, int, int, int, int, float]:
+    def _score_coords(cand: Dict[str, Tuple[float, float]]) -> Tuple[int, int, int, int, int, int, float, float]:
         atom_clashes = 0
+        atom_crowded = 0
+        min_atom_d = 2.0 * bond_len
         for i in range(len(kept_sorted)):
             a1 = kept_sorted[i]
             p1 = cand[a1]
-            nbs1 = adj_set.get(a1, ())
             for j in range(i + 1, len(kept_sorted)):
                 a2 = kept_sorted[j]
-                if a2 in nbs1:
+                if _is_geminal_or_bonded(a1, a2):
                     continue
-                if _dist_pt(p1, cand[a2]) < 0.62 * bond_len:
+                d = _dist_pt(p1, cand[a2])
+                if d < min_atom_d:
+                    min_atom_d = d
+                if d < 0.62 * bond_len:
                     atom_clashes += 1
+                elif d < 0.88 * bond_len:
+                    atom_crowded += 1
 
         crossings = 0
         for i in range(len(bond_pairs_all)):
@@ -5568,26 +5657,35 @@ def _resolve_rotatable_branch_label_collisions(
         min_clr = 20.0
         for i in range(len(crects)):
             aid_i, _, r_i = crects[i]
-            if aid_i in superatoms and _label_hits_graph(r_i, aid_i, cand, bond_pairs_all, pad=1.8):
+            if _label_hits_graph(r_i, aid_i, cand, bond_pairs_all, pad=1.8):
                 lbl_bond_hits += 1
             for j in range(i + 1, len(crects)):
                 aid_j, _, r_j = crects[j]
-                if aid_j in adj_set.get(aid_i, ()):
+                if _is_geminal_or_bonded(aid_i, aid_j):
                     continue
                 clr = _rects_clearance(r_i, r_j)
                 if clr < min_clr:
                     min_clr = clr
-                if clr < 2.0:
+                if clr < 2.2:
                     lbl_overlaps += 1
-                elif clr < 4.0:
+                elif clr < 5.2:
                     lbl_crowded += 1
 
-        return (atom_clashes, crossings, lbl_overlaps, lbl_bond_hits, lbl_crowded, -min(min_clr, 20.0))
+        return (
+            atom_clashes,
+            crossings,
+            lbl_overlaps,
+            lbl_bond_hits,
+            lbl_crowded,
+            atom_crowded,
+            -min(min_clr, 20.0),
+            -min(min_atom_d, 2.0 * bond_len),
+        )
 
     base_score = _score_coords(coords)
     # Build candidate move sets: single branch flips + symmetric disjoint pair flips
     branches.sort(key=lambda item: len(item[2]))
-    moves: List[List[Tuple[str, str, Set[str]]]] = [[b] for b in branches[:12]]
+    moves: List[List[Tuple[str, str, Set[str]]]] = [[b] for b in branches[:16]]
     for nid1, nid2 in colliding_pairs[:4]:
         b1s = [b for b in branches if nid1 in b[2] and nid2 not in b[2]][:3]
         b2s = [b for b in branches if nid2 in b[2] and nid1 not in b[2]][:3]
@@ -5597,31 +5695,89 @@ def _resolve_rotatable_branch_label_collisions(
                     moves.append([b1, b2])
 
     best_coords: Optional[Dict[str, Tuple[float, float]]] = None
-    best_key: Optional[Tuple[int, int, int, int, int, int, float]] = None
+    best_key: Optional[Tuple[int, int, int, int, int, int, int, float, float]] = None
 
-    def _rank_key(sc: Tuple[int, int, int, int, int, float], is_sym_pair: bool) -> Tuple[int, int, int, int, int, int, float]:
-        # Hard priorities: (atom_clashes, crossings, lbl_overlaps, lbl_bond_hits, lbl_crowded);
-        # when all hard terms are 0 and min_clr >= 4.5 pt, prefer symmetric paired flip to preserve bilateral symmetry.
-        sym_pref = 0 if (is_sym_pair and sc[0] == 0 and sc[1] == 0 and sc[2] == 0 and sc[3] == 0 and sc[4] == 0 and (-sc[5]) >= 4.5) else 1
-        return (sc[0], sc[1], sc[2], sc[3], sc[4], sym_pref, sc[5])
+    def _rank_key(
+        sc: Tuple[int, int, int, int, int, int, float, float],
+        is_sym_pair: bool,
+    ) -> Tuple[int, int, int, int, int, int, int, float, float]:
+        sym_pref = (
+            0
+            if (is_sym_pair and sc[0] == 0 and sc[1] == 0 and sc[2] == 0 and sc[3] == 0 and sc[4] == 0 and (-sc[6]) >= 4.5)
+            else 1
+        )
+        return (sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sym_pref, sc[6], sc[7])
+
+    core_cx = sum(coords[fid][0] for fid in frozen_ids if fid in coords) / max(1, sum(1 for fid in frozen_ids if fid in coords)) if frozen_ids else 0.0
+    core_cy = sum(coords[fid][1] for fid in frozen_ids if fid in coords) / max(1, sum(1 for fid in frozen_ids if fid in coords)) if frozen_ids else 0.0
+    has_frozen_core = any(fid in coords for fid in frozen_ids)
+
+    def _folds_inward_over_core(cand: Dict[str, Tuple[float, float]], u: str, v: str, br: Set[str]) -> bool:
+        if not has_frozen_core or u not in frozen_ids:
+            return False
+        # Outward radial direction from frozen scaffold centroid through attachment atom u
+        rx = coords[u][0] - core_cx
+        ry = coords[u][1] - core_cy
+        rlen = math.hypot(rx, ry)
+        if rlen < 1e-3:
+            return False
+        rx /= rlen
+        ry /= rlen
+        child_nbs = [nb for nb in adj_kept.get(v, ()) if nb != u and nb in cand]
+        if not child_nbs:
+            return False
+        before_out = sum((coords[nb][0] - coords[v][0]) * rx + (coords[nb][1] - coords[v][1]) * ry for nb in child_nbs) / len(child_nbs)
+        after_out = sum((cand[nb][0] - cand[v][0]) * rx + (cand[nb][1] - cand[v][1]) * ry for nb in child_nbs) / len(child_nbs)
+        # Never flip an outward-extending scaffold substituent backward over the frozen ring (radially OR horizontally across the ring!)
+        if before_out > 0.05 * bond_len and after_out < 0.05 * bond_len:
+            return True
+        side_x = coords[u][0] - core_cx
+        if abs(side_x) > 0.20 * bond_len:
+            sgn = 1.0 if side_x > 0 else -1.0
+            bx_out = sum((coords[nb][0] - coords[v][0]) * sgn for nb in child_nbs) / len(child_nbs)
+            ax_out = sum((cand[nb][0] - cand[v][0]) * sgn for nb in child_nbs) / len(child_nbs)
+            if bx_out > 0.05 * bond_len and ax_out <= 0.05 * bond_len:
+                return True
+        return False
 
     base_key = _rank_key(base_score, False)
     for mv in moves:
-        cand = coords
+        cand0 = coords
         for u, v, br in mv:
-            cand = _reflect_branch(cand, u, v, br)
-        sc = _score_coords(cand)
-        # Never accept increased atom clashes or bond crossings
-        if (sc[0], sc[1]) > (base_score[0], base_score[1]):
-            continue
-        # Must strictly resolve at least one label overlap/bond-hit/crowding defect
-        if (sc[2], sc[3], sc[4]) >= (base_score[2], base_score[3], base_score[4]):
-            continue
+            cand0 = _reflect_branch(cand0, u, v, br)
+        if base_score[0] == 0 and base_score[1] == 0:
+            if any(_folds_inward_over_core(cand0, u, v, br) for u, v, br in mv):
+                continue
+        cand_list = [cand0]
+        if len(mv) == 1:
+            u0, v0, br0 = mv[0]
+            cand_list.extend(_geminal_leaf_variants(cand0, u0, v0, br0))
         is_sym = len(mv) == 2 and len(mv[0][2]) == len(mv[1][2])
-        rk = _rank_key(sc, is_sym)
-        if best_key is None or rk < best_key:
-            best_key = rk
-            best_coords = cand
+        for cand in cand_list:
+            sc = _score_coords(cand)
+            # Never accept increased atom clashes or bond crossings
+            if (sc[0], sc[1]) > (base_score[0], base_score[1]):
+                continue
+            # Must strictly reduce clashes/overlaps/crowding OR open up minimum clearance significantly (>= 2.0 pt)
+            improved_counts = (sc[0], sc[1], sc[2], sc[3], sc[4], sc[5]) < (
+                base_score[0],
+                base_score[1],
+                base_score[2],
+                base_score[3],
+                base_score[4],
+                base_score[5],
+            )
+            improved_clr = (
+                (sc[0], sc[1], sc[2], sc[3], sc[4], sc[5])
+                == (base_score[0], base_score[1], base_score[2], base_score[3], base_score[4], base_score[5])
+                and ((-sc[6]) - (-base_score[6]) >= 2.0)
+            )
+            if not (improved_counts or improved_clr):
+                continue
+            rk = _rank_key(sc, is_sym)
+            if best_key is None or rk < best_key:
+                best_key = rk
+                best_coords = cand
 
     if best_coords is not None and best_key is not None and best_key < base_key:
         coords.update(best_coords)

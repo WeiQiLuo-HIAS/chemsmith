@@ -29,6 +29,7 @@ from ..core.rich_text import (
     _heteroatom_h_on_left,
     flip_left_chem_label,
     parse_rich_text,
+    symbol_ascii_to_unicode,
 )
 from ..layout.models import (
     AssembledMolecule,
@@ -55,12 +56,13 @@ class VRect:
     fill: Optional[str] = None
     stroke: Optional[str] = None
     stroke_width: float = 1.0
-    dash: Optional[Tuple[float, float]] = None
+    dash: Optional[Tuple[float, ...]] = None
     rx: float = 0.0
     ry: float = 0.0
     shadow: bool = False
     z: float = 0.0
     fill_opacity: float = 1.0
+    stroke_opacity: float = 1.0
     fill_gradient: Optional[Tuple[str, ...]] = None
     gradient_orient: str = "v"  # "v" | "h"
 
@@ -74,10 +76,11 @@ class VOval:
     fill: Optional[str] = None
     stroke: Optional[str] = None
     stroke_width: float = 1.0
-    dash: Optional[Tuple[float, float]] = None
+    dash: Optional[Tuple[float, ...]] = None
     gradient_sphere: bool = False
     z: float = 0.0
     fill_opacity: float = 1.0
+    stroke_opacity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -88,9 +91,10 @@ class VLine:
     y2: float
     stroke: str = "#000000"
     width: float = 1.5
-    dash: Optional[Tuple[float, float]] = None
+    dash: Optional[Tuple[float, ...]] = None
     cap: str = "round"
     z: float = 0.0
+    stroke_opacity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,8 @@ class VPolygon:
     closed: bool = True
     z: float = 0.0
     fill_opacity: float = 1.0
+    stroke_opacity: float = 1.0
+    dash: Optional[Tuple[float, ...]] = None
 
 
 @dataclass(frozen=True)
@@ -130,9 +136,11 @@ class VArrow:
     arrow_style: str = "Solid"  # Solid | Angle | Hollow
     head_size: float = 7.5
     head_width: float = 4.5
-    dash: Optional[Tuple[float, float]] = None
+    head_center_ratio: float = 0.72
+    dash: Optional[Tuple[float, ...]] = None
     shaft_spacing: float = 0.0
     z: float = 0.0
+    stroke_opacity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -140,11 +148,13 @@ class VArc:
     points: Tuple[Tuple[float, float], ...]
     stroke: str = "#000000"
     width: float = 1.3
-    dash: Optional[Tuple[float, float]] = None
+    dash: Optional[Tuple[float, ...]] = None
     head_style: str = "Full"  # Full | HalfLeft | HalfRight | ""
     head_size: float = 6.5
     head_width: float = 3.8
+    head_center_ratio: float = 0.72
     z: float = 0.0
+    stroke_opacity: float = 1.0
     cx: Optional[float] = None
     cy: Optional[float] = None
     radius: Optional[float] = None
@@ -227,6 +237,7 @@ class VTextRun:
     color: str = "#000000"
     bold: bool = False
     italic: bool = False
+    underline: bool = False
     script: str = "normal"  # normal | sub | super
     is_symbol: bool = False
 
@@ -240,7 +251,10 @@ class VText:
     baseline: str = "alphabetic"
     line_height: float = 1.24
     halo_fill: Optional[str] = None
+    halo_stroke: Optional[str] = None
     halo_pad: float = 1.6
+    rotation: float = 0.0
+    opacity: float = 1.0
     z: float = 0.0
 
 
@@ -738,10 +752,76 @@ def _charge_str(chg: int) -> str:
     if chg == 1:
         return "+"
     if chg == -1:
-        return "-"
+        return "−"
     if chg > 1:
         return f"{chg}+"
-    return f"{abs(chg)}-"
+    return f"{abs(chg)}−"
+
+
+def resolve_vtext_run_style(run: VTextRun) -> Tuple[str, float, bool, bool]:
+    """Return (display_text, size_scale, effective_bold, is_ionic_charge) for a VTextRun.
+
+    ChemDraw renders ionic formal charge superscripts (`+`, `−`, `2+`, `2−`) with a full-width
+    mathematical minus (U+2212) at ~0.88x font size and crisp stroke weight matching bonds, rather
+    than shrinking ASCII hyphen '-' to a tiny 0.72x sliver.
+    """
+    txt = symbol_ascii_to_unicode(run.text) if run.is_symbol else run.text
+    scr = str(getattr(run, "script", "normal") or "normal")
+    if scr == "super":
+        sc = txt.strip()
+        # Radical dot (• / ·) and radical-ion superscripts (•+, •−):
+        # render crisp full-sized radical dot (1.25x) and stack cleanly over preceding subscript (e.g. N3•)
+        if sc in ("\u2022", "\u00b7", "\u2219", "\u25cf"):
+            return ("\u2022", 1.25, False, True)
+        if sc and all(ch in "\u2022\u00b7\u2219+-\u2212\u20130123456789" for ch in sc) and any(ch in "\u2022\u00b7\u2219" for ch in sc):
+            norm_r = txt.replace("\u00b7", "\u2022").replace("\u2219", "\u2022").replace("-", "\u2212").replace("\u2013", "\u2212")
+            return (norm_r, 0.90, bool(run.bold), True)
+        if sc and all(ch in "+-\u2212\u20130123456789" for ch in sc) and any(ch in "+-\u2212\u2013" for ch in sc):
+            has_digits = any(ch.isdigit() for ch in sc)
+            # Accept 2+, 2-, +, -, +2, -2, ++, --
+            norm = txt.replace("-", "\u2212").replace("\u2013", "\u2212")
+            scale = 0.80 if has_digits else 0.88
+            eff_bold = True if (not has_digits) else bool(run.bold)
+            return (norm, scale, eff_bold, True)
+        return (txt, 0.72, bool(run.bold), False)
+    if scr == "sub":
+        return (txt, 0.72, bool(run.bold), False)
+    return (txt, 1.0, bool(run.bold), False)
+
+
+def layout_vtext_line_positions(
+    runs: Sequence[VTextRun],
+    widths: Sequence[float],
+) -> Tuple[float, List[float], List[bool]]:
+    """Compute horizontal X offsets and stacked-charge flags for one VText line.
+
+    Implements standard ChemDraw stacked subscript + ionic charge superscript layout
+    (e.g. `2BF4-`, `SO4^2-`, `NH4+`, `PF6-`) where the charge aligns vertically over the subscript.
+    """
+    n = len(runs)
+    xs = [0.0] * n
+    stacked = [False] * n
+    cur_x = 0.0
+    i = 0
+    while i < n:
+        r = runs[i]
+        w_i = float(widths[i]) if i < len(widths) else 0.0
+        if i + 1 < n and str(getattr(r, "script", "normal") or "normal") == "sub":
+            _, _, _, next_is_chg = resolve_vtext_run_style(runs[i + 1])
+            if next_is_chg:
+                w_next = float(widths[i + 1]) if (i + 1) < len(widths) else 0.0
+                slot_w = max(w_i, w_next)
+                xs[i] = cur_x
+                # Center narrow stacked superscripts (e.g. radical dot '•' over subscript '3' in N3•)
+                xs[i + 1] = cur_x + 0.5 * max(0.0, slot_w - w_next)
+                stacked[i + 1] = True
+                cur_x += slot_w
+                i += 2
+                continue
+        xs[i] = cur_x
+        cur_x += w_i
+        i += 1
+    return cur_x, xs, stacked
 
 
 def _heteroatom_display(
@@ -1062,11 +1142,13 @@ def _build_varc_from_spec(
     *,
     stroke: str,
     width: float,
-    dash: Optional[Tuple[float, float]],
+    dash: Optional[Tuple[float, ...]],
     head_style: str,
     head_size: float,
     head_width: float,
     z: float,
+    head_center_ratio: float = 0.72,
+    stroke_opacity: float = 1.0,
 ) -> VArc:
     pts_raw = _sample_curved_arrow_points(arr_spec, n_pts=72)
     pts_s = tuple((sx(px), sy(py)) for px, py in pts_raw)
@@ -1096,7 +1178,9 @@ def _build_varc_from_spec(
             head_style=head_style,
             head_size=head_size,
             head_width=head_width,
+            head_center_ratio=head_center_ratio,
             z=z,
+            stroke_opacity=stroke_opacity,
             cx=sx(cx_w),
             cy=sy(cy_w),
             radius=r_c,
@@ -1127,7 +1211,9 @@ def _build_varc_from_spec(
                 head_style=head_style,
                 head_size=head_size,
                 head_width=head_width,
+                head_center_ratio=head_center_ratio,
                 z=z,
+                stroke_opacity=stroke_opacity,
                 cx=sx(cx_w),
                 cy=sy(cy_w),
                 radius=0.5 * (ax_w + by_w),
@@ -1145,7 +1231,9 @@ def _build_varc_from_spec(
         head_style=head_style,
         head_size=head_size,
         head_width=head_width,
+        head_center_ratio=head_center_ratio,
         z=z,
+        stroke_opacity=stroke_opacity,
     )
 
 
@@ -1154,14 +1242,15 @@ def _polish_cramped_curved_arrows(
     label_boxes: Sequence[Tuple[float, float, float, float]],
     *,
     start_idx: int = 0,
+    bond_len: float = 25.2,
 ) -> None:
-    """Stand cramped curved mechanism/fishhook VArc endpoints cleanly off labeled atom glyphs (~5.5-6 pt).
-
-    Prevents short bond-to-heteroatom fishhooks from landing directly on top of labeled atoms (e.g. 'O')
-    as squished micro-arcs, while leaving well-spaced catalytic cycle and large mechanism arcs untouched.
-    """
+    """Stand cramped curved mechanism/fishhook VArc endpoints off labeled atom glyphs ONLY when truly colliding."""
     if not label_boxes:
         return
+    bl_r = max(0.50, min(1.0, float(bond_len or 25.2) / 25.2))
+    pad_hit = 1.8 * bl_r
+    pad_out = 2.6 * bl_r
+    min_chord_pt = 9.0 * bl_r
 
     def _hit_box(pt: Tuple[float, float], pad: float = 5.4) -> Optional[Tuple[float, float, float, float]]:
         best_b: Optional[Tuple[float, float, float, float]] = None
@@ -1218,8 +1307,8 @@ def _polish_cramped_curved_arrows(
         chord_len = math.hypot(hx - tx, hy - ty)
         if chord_len > 65.0 or chord_len < 1e-3:
             continue
-        hit_t = _hit_box((tx, ty), pad=5.4)
-        hit_h = _hit_box((hx, hy), pad=5.4)
+        hit_t = _hit_box((tx, ty), pad=pad_hit)
+        hit_h = _hit_box((hx, hy), pad=pad_hit)
         if hit_t is None and hit_h is None:
             continue
         arc_g = compute_circular_arc_draw(it)
@@ -1237,31 +1326,29 @@ def _polish_cramped_curved_arrows(
         n_out = (nx / nln, ny / nln)
 
         if hit_t is not None:
-            new_tail = _standoff_from_box(hit_t, (hx, hy), n_out, pad=5.8)
+            new_tail = _standoff_from_box(hit_t, (hx, hy), n_out, pad=pad_out)
         else:
-            # Stand bond-midpoint tail cleanly off the bond stroke along outward arch normal
-            new_tail = (tx + n_out[0] * 3.0, ty + n_out[1] * 3.0)
+            new_tail = (tx + n_out[0] * (2.2 * bl_r), ty + n_out[1] * (2.2 * bl_r))
 
         if hit_h is not None:
-            new_head = _standoff_from_box(hit_h, new_tail, n_out, pad=5.8)
+            new_head = _standoff_from_box(hit_h, new_tail, n_out, pad=pad_out)
         else:
-            new_head = (hx + n_out[0] * 3.0, hy + n_out[1] * 3.0)
+            new_head = (hx + n_out[0] * (2.2 * bl_r), hy + n_out[1] * (2.2 * bl_r))
 
         dx_n = new_head[0] - new_tail[0]
         dy_n = new_head[1] - new_tail[1]
         d_new = math.hypot(dx_n, dy_n)
-        if d_new < 11.5:
-            # Extend non-label tail slightly along original chord direction so fishhook never squishes into a micro-arc
+        if d_new < min_chord_pt:
             bu_x = (tx - hx) / chord_len
             bu_y = (ty - hy) / chord_len
-            extra = (11.5 - d_new)
+            extra = (min_chord_pt - d_new)
             if hit_t is None:
                 cand_tail = (new_tail[0] + bu_x * extra, new_tail[1] + bu_y * extra)
-                if _hit_box(cand_tail, pad=4.0) is None:
+                if _hit_box(cand_tail, pad=pad_out) is None:
                     new_tail = cand_tail
             elif hit_h is None:
                 cand_head = (new_head[0] - bu_x * extra, new_head[1] - bu_y * extra)
-                if _hit_box(cand_head, pad=4.0) is None:
+                if _hit_box(cand_head, pad=pad_out) is None:
                     new_head = cand_head
             dx_n = new_head[0] - new_tail[0]
             dy_n = new_head[1] - new_tail[1]
@@ -1272,7 +1359,7 @@ def _polish_cramped_curved_arrows(
         cu_x, cu_y = dx_n / d_new, dy_n / d_new
         p_ccw = (-cu_y, cu_x)
         bn = p_ccw if (p_ccw[0] * n_out[0] + p_ccw[1] * n_out[1]) >= 0.0 else (-p_ccw[0], -p_ccw[1])
-        h_sag = max(7.5, min(0.52 * d_new, 13.0))
+        h_sag = max(2.2 * bl_r, min(0.36 * d_new, 10.5 * bl_r))
         r_new = (d_new * d_new) / (8.0 * h_sag) + 0.5 * h_sag
         dist_c = r_new - h_sag
         cm_nx = 0.5 * (new_tail[0] + new_head[0])
@@ -1586,8 +1673,20 @@ def _emit_bond_items(
     double_side_hint: float,
     z_base: float,
     wide_end_meets_bold: bool = False,
+    bond_len: float = 25.2,
+    dash_pattern: Optional[Tuple[float, ...]] = None,
+    stroke_opacity: float = 1.0,
+    start_labeled: bool = False,
+    end_labeled: bool = False,
+    start_deg: int = 2,
+    end_deg: int = 2,
+    end_color: Optional[str] = None,
 ) -> None:
-    """Emit VLine / VPolygon / VWavy primitives for a chemical bond."""
+    """Emit VLine / VPolygon / VWavy primitives for a chemical bond.
+
+    When ``end_color`` is given and differs from ``color``, split-colored bonds (ChemDraw
+    half-bond atom-color inheritance) render cleanly from the exact segment midpoint with zero seam.
+    """
     x1, y1 = p1
     x2, y2 = p2
     dx, dy = x2 - x1, y2 - y1
@@ -1599,64 +1698,82 @@ def _emit_bond_items(
     nx, ny = -uy, ux
 
     disp_l = (display or "").lower()
+    eff_bl = max(8.0, float(bond_len or 25.2))
+    split_col = bool(end_color and str(end_color).strip().upper() != str(color).strip().upper())
+
+    def _emit_seg(ax: float, ay: float, bx: float, by: float, width: float, cap: str = "round", dash=None) -> None:
+        if split_col:
+            mx_s, my_s = 0.5 * (ax + bx), 0.5 * (ay + by)
+            items.append(VLine(ax, ay, mx_s, my_s, stroke=color, width=width, cap="butt", dash=dash, z=z_base, stroke_opacity=stroke_opacity))
+            items.append(VLine(mx_s, my_s, bx, by, stroke=str(end_color), width=width, cap="butt", dash=dash, z=z_base, stroke_opacity=stroke_opacity))
+            # Tiny round end caps at outer tips so junctions stay smooth without bleeding at midpoint
+            if cap == "round" and not dash:
+                items.append(VDot(cx=ax, cy=ay, r=0.5 * width, fill=color, z=z_base))
+                items.append(VDot(cx=bx, cy=by, r=0.5 * width, fill=str(end_color), z=z_base))
+        else:
+            items.append(VLine(ax, ay, bx, by, stroke=color, width=width, cap=cap, dash=dash, z=z_base, stroke_opacity=stroke_opacity))
 
     if abs(order - 2.0) < 0.2:
-        # Parallel double bond
-        sep = max(2.2, (bond_spacing / 100.0) * 25.2 if bond_spacing > 5 else 3.8)
+        # Parallel double bond strictly proportional to active document bond_length (ACS standard 18%)
+        sep = max(1.65, (bond_spacing / 100.0) * eff_bl if bond_spacing > 5 else eff_bl * 0.18)
         if abs(double_side_hint) < 1e-4:
             # Symmetric centered double bond (e.g. C=O or exocyclic C=C)
             half = 0.5 * sep
-            items.append(VLine(x1 + nx * half, y1 + ny * half, x2 + nx * half, y2 + ny * half, stroke=color, width=line_width, z=z_base))
-            items.append(VLine(x1 - nx * half, y1 - ny * half, x2 - nx * half, y2 - ny * half, stroke=color, width=line_width, z=z_base))
+            _emit_seg(x1 + nx * half, y1 + ny * half, x2 + nx * half, y2 + ny * half, width=line_width)
+            _emit_seg(x1 - nx * half, y1 - ny * half, x2 - nx * half, y2 - ny * half, width=line_width)
         else:
             side = 1.0 if double_side_hint >= 0 else -1.0
             outer_w = (bold_width * 0.82) if disp_l == "bold" else line_width
-            items.append(VLine(x1, y1, x2, y2, stroke=color, width=outer_w, z=z_base))
-            trim = min(0.14 * length, 3.6)
-            ix1, iy1 = x1 + ux * trim + nx * side * sep, y1 + uy * trim + ny * side * sep
-            ix2, iy2 = x2 - ux * trim + nx * side * sep, y2 - uy * trim + ny * side * sep
-            items.append(VLine(ix1, iy1, ix2, iy2, stroke=color, width=line_width, z=z_base))
+            _emit_seg(x1, y1, x2, y2, width=outer_w)
+            # ChemDraw bevel rule: only bevel the inner secondary stroke at interior unlabeled vertices (degree >= 2);
+            # terminal degree-1 free carbons (e.g. R-CH=CH2) and labeled atoms terminate 100% flush with the primary stroke!
+            base_trim = min(0.125 * length, sep * 0.65)
+            trim_s = 0.0 if (start_labeled or start_deg <= 1) else base_trim
+            trim_e = 0.0 if (end_labeled or end_deg <= 1) else base_trim
+            ix1, iy1 = x1 + ux * trim_s + nx * side * sep, y1 + uy * trim_s + ny * side * sep
+            ix2, iy2 = x2 - ux * trim_e + nx * side * sep, y2 - uy * trim_e + ny * side * sep
+            _emit_seg(ix1, iy1, ix2, iy2, width=line_width)
         return
 
     if abs(order - 3.0) < 0.2:
-        sep = max(2.4, 3.8)
-        items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, z=z_base))
-        trim = min(0.10 * length, 2.8)
+        sep = max(1.8, eff_bl * 0.15)
+        _emit_seg(x1, y1, x2, y2, width=line_width)
+        trim = min(0.10 * length, eff_bl * 0.11)
         for s in (-1.0, 1.0):
-            items.append(
-                VLine(
-                    x1 + ux * trim + nx * s * sep,
-                    y1 + uy * trim + ny * s * sep,
-                    x2 - ux * trim + nx * s * sep,
-                    y2 - uy * trim + ny * s * sep,
-                    stroke=color,
-                    width=line_width,
-                    z=z_base,
-                )
+            _emit_seg(
+                x1 + ux * trim + nx * s * sep,
+                y1 + uy * trim + ny * s * sep,
+                x2 - ux * trim + nx * s * sep,
+                y2 - uy * trim + ny * s * sep,
+                width=line_width,
             )
         return
 
     if abs(order - 1.5) < 0.2:
-        sep = 3.2
+        sep = max(1.65, (bond_spacing / 100.0) * eff_bl if bond_spacing > 5 else eff_bl * 0.18)
         side = 1.0 if double_side_hint >= 0 else -1.0
         items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, z=z_base))
-        trim = min(0.14 * length, 3.4)
+        base_trim = min(0.125 * length, sep * 0.65)
+        trim_s = 0.0 if (start_labeled or start_deg <= 1) else base_trim
+        trim_e = 0.0 if (end_labeled or end_deg <= 1) else base_trim
+        d_on = max(1.8, eff_bl * 0.105)
+        d_off = max(1.5, eff_bl * 0.085)
         items.append(
             VLine(
-                x1 + ux * trim + nx * side * sep,
-                y1 + uy * trim + ny * side * sep,
-                x2 - ux * trim + nx * side * sep,
-                y2 - uy * trim + ny * side * sep,
+                x1 + ux * trim_s + nx * side * sep,
+                y1 + uy * trim_s + ny * side * sep,
+                x2 - ux * trim_e + nx * side * sep,
+                y2 - uy * trim_e + ny * side * sep,
                 stroke=color,
-                width=line_width,
-                dash=(3.2, 2.6),
+                width=line_width * 0.92,
+                dash=(d_on, d_off),
                 z=z_base,
             )
         )
         return
 
     if disp_l == "bold":
-        items.append(VLine(x1, y1, x2, y2, stroke=color, width=bold_width, cap="round", z=z_base))
+        _emit_seg(x1, y1, x2, y2, width=bold_width, cap="round")
         return
 
     if disp_l in ("wedgebegin", "wedgeend", "hollowwedgebegin"):
@@ -1691,14 +1808,27 @@ def _emit_bond_items(
         else:
             bx, by, ex, ey = x1, y1, x2, y2
         dnx, dny = -(ey - by) / length, (ex - bx) / length
-        step = max(3.0, hash_spacing * 0.72)
-        n_bars = max(4, min(11, int(round(length / step))))
-        w_end = max(bold_width * 0.66, 2.25)
-        for k in range(1, n_bars + 1):
-            t = k / float(n_bars + 0.3)
+        # ChemDraw-authentic crisp hashed wedge: mathematically guarantee >= 1.15x bar_w white gap
+        # between adjacent bars at ANY trimmed bond length so short H-bonds/coord bonds never bleed.
+        t0, t1 = (0.06, 0.94) if length < 12.0 else (0.10, 0.92)
+        span_len = max(1.0, length * (t1 - t0))
+        bar_w = max(0.65, min(line_width * 0.92, length / 7.2))
+        min_pitch = max(2.20 * bar_w, 2.35)
+        max_clean_bars = max(3, int(math.floor(span_len / min_pitch)) + 1)
+        step = max(min_pitch, hash_spacing * 0.86)
+        target_bars = int(round(span_len / step)) + 1
+        n_bars = max(3, min(10, target_bars, max_clean_bars))
+        # Final mathematical safety clamp: shrink bar_w if a very short trimmed bond has tight pitch
+        actual_pitch = span_len / float(max(1, n_bars - 1))
+        bar_w = min(bar_w, max(0.45, actual_pitch / 2.20))
+        w_start = max(0.55 * line_width, 0.85)
+        w_end = max(bold_width * 0.72, 2.45)
+        for k in range(n_bars):
+            frac = k / float(max(1, n_bars - 1))
+            t = t0 + (t1 - t0) * frac
             px = bx + (ex - bx) * t
             py = by + (ey - by) * t
-            hw = 0.45 * line_width + (w_end - 0.45 * line_width) * t
+            hw = w_start + (w_end - w_start) * frac
             items.append(
                 VLine(
                     px - dnx * hw,
@@ -1706,7 +1836,7 @@ def _emit_bond_items(
                     px + dnx * hw,
                     py + dny * hw,
                     stroke=color,
-                    width=max(1.0, line_width * 0.88),
+                    width=bar_w,
                     cap="butt",
                     z=z_base,
                 )
@@ -1729,15 +1859,25 @@ def _emit_bond_items(
                 head_style="Full",
                 tail_style="",
                 arrow_style="Solid",
-                head_size=min(6.4, max(4.4, 0.36 * length)),
-                head_width=min(3.3, max(2.2, 0.18 * length)),
+                head_size=min(eff_bl * 0.37, max(5.6, 0.42 * length)),
+                head_width=min(eff_bl * 0.165, max(2.6, 0.20 * length)),
+                head_center_ratio=0.78,
                 z=z_base,
             )
         )
         return
 
+    if disp_l in ("dot", "dotted"):
+        # Fine publication dotted bond (Angew/JACS generic-ring-size dotted arc)
+        d_dot = max(0.65, line_width * 1.05)
+        d_gap = max(1.4, eff_bl * 0.115)
+        items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, dash=dash_pattern or (d_dot, d_gap), cap="round", z=z_base, stroke_opacity=stroke_opacity))
+        return
+
     if disp_l in ("dash", "hash"):
-        items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, dash=(3.8, 3.0), z=z_base))
+        d_on = max(1.6, eff_bl * 0.145)
+        d_off = max(1.3, eff_bl * 0.115)
+        items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, dash=dash_pattern or (d_on, d_off), z=z_base, stroke_opacity=stroke_opacity))
         return
 
     if disp_l == "wavy":
@@ -1746,7 +1886,7 @@ def _emit_bond_items(
         items.append(VWavy(x1, y1, x2, y2, stroke=color, width=line_width, amplitude=amp_w, half_waves=n_hw, z=z_base))
         return
 
-    items.append(VLine(x1, y1, x2, y2, stroke=color, width=line_width, cap="round", z=z_base))
+    _emit_seg(x1, y1, x2, y2, width=line_width, cap="round", dash=dash_pattern)
 
 
 def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
@@ -1756,7 +1896,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
     label_size = float(style.get("label_size", 14.0))
     line_width = float(style.get("line_width", 1.59))
     bold_width = float(style.get("bold_width", 3.66))
-    bond_spacing = float(style.get("bond_spacing", 16.0))
+    bond_spacing = float(style.get("bond_spacing", 18.0))
     hash_spacing = float(style.get("hash_spacing", 5.05))
     label_font_name = str(style.get("label_font_name", "Arial"))
     symbol_font_id = int(style.get("symbol_font_id", 7))
@@ -2308,6 +2448,11 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 double_side_hint=dbl_hint,
                 z_base=z_b,
                 wide_end_meets_bold=wide_end_bold,
+                bond_len=bond_len,
+                start_labeled=(b_id in labeled_nodes),
+                end_labeled=(e_id in labeled_nodes),
+                start_deg=len(adj.get(b_id, ())),
+                end_deg=len(adj.get(e_id, ())),
             )
 
         # 4e. Extra per-molecule wavy scission lines
@@ -2588,9 +2733,10 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
             ht_a = "" if ht_raw_a.lower() in ("", "none", "unspecified") else ht_raw_a
             tt_a = "" if tt_raw_a.lower() in ("", "none", "unspecified") else tt_raw_a
             astyle_a = "Solid" if (not ht_a and not tt_a and astyle_raw_a.lower() in ("hollow", "angle")) else astyle_raw_a
-        hscale = max(0.75, float(arr.get("head_size", 1000)) / 1000.0)
+        hscale = max(0.15, float(arr.get("head_size", 1000)) / 1000.0)
+        wscale = max(0.20, float(arr.get("head_width", 300)) / 300.0)
         h_size = 7.5 * hscale
-        h_wid = 4.2 * hscale
+        h_wid = 2.65 * hscale * wscale
 
         if arr.get("angular_size") is not None and arr.get("center") is not None:
             is_fishhook_arc = ht_a.lower() in ("halfleft", "halfright")
@@ -2611,6 +2757,8 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
         else:
             tx, ty = arr["tail"]
             hx, hy = arr["head"]
+            raw_sp_a = float(arr.get("shaft_spacing", 0.0))
+            eff_sp_a = (min(12.0, (raw_sp_a / 100.0) * max(1.0, lw_a) * 1.6)) if raw_sp_a > 30.0 else raw_sp_a
             items.append(
                 VArrow(
                     x1=sx(tx), y1=sy(ty), x2=sx(hx), y2=sy(hy),
@@ -2622,7 +2770,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                     head_size=h_size,
                     head_width=h_wid,
                     dash=dash_a,
-                    shaft_spacing=float(arr.get("shaft_spacing", 0.0)),
+                    shaft_spacing=eff_sp_a,
                     z=50.0,
                 )
             )
@@ -2660,7 +2808,7 @@ def scene_to_vector_doc(scene: AssembledScene, pad: float = 18.0) -> VectorDoc:
                 )
             )
 
-    _polish_cramped_curved_arrows(items, all_scene_label_boxes, start_idx=0)
+    _polish_cramped_curved_arrows(items, all_scene_label_boxes, start_idx=0, bond_len=bond_len)
     if not has_slide_frame:
         doc_w, doc_h = _ensure_items_within_viewbox(
             items,
@@ -2703,11 +2851,21 @@ def _parse_bbox_str(s: Optional[str]) -> Tuple[float, float, float, float]:
 def cdxml_to_vector_doc(cdxml_path: Union[str, Path], pad: float = 18.0) -> VectorDoc:
     """Clean-room XML parser converting a public-DTD CDXML file into VectorDoc."""
     root = ET.parse(str(cdxml_path)).getroot()
+    return _cdxml_root_to_vector_doc(root, pad=pad)
+
+
+def cdxml_text_to_vector_doc(xml_text: str, pad: float = 18.0) -> VectorDoc:
+    """Zero-disk in-memory parser converting a CDXML string directly into VectorDoc."""
+    root = ET.fromstring(xml_text)
+    return _cdxml_root_to_vector_doc(root, pad=pad)
+
+
+def _cdxml_root_to_vector_doc(root: ET.Element, pad: float = 18.0) -> VectorDoc:
     bond_len = float(root.attrib.get("BondLength", "25.2"))
     label_size = float(root.attrib.get("LabelSize", "14.0"))
     line_width = float(root.attrib.get("LineWidth", "1.59"))
     bold_width = float(root.attrib.get("BoldWidth", "3.66"))
-    bond_spacing = float(root.attrib.get("BondSpacing", "16"))
+    bond_spacing = float(root.attrib.get("BondSpacing", "18"))
     hash_spacing = float(root.attrib.get("HashSpacing", "5.05"))
 
     # Per public CDXML spec: color="0"=black, "1"=white, "2"=bg (colortable[0]), "3"=fg (colortable[1]), ...
@@ -2933,7 +3091,8 @@ def _render_cdxml_page_into(
                 if part:
                     run_obj = VTextRun(
                         text=part, font_family=ffam, size=sz, color=col,
-                        bold=bool(fc & 1), italic=bool(fc & 2), script=script, is_symbol=is_sym,
+                        bold=bool(fc & 1), italic=bool(fc & 2), underline=bool(fc & 4),
+                        script=script, is_symbol=is_sym,
                     )
                     if expand_formula_flag and is_formula and not is_sym:
                         lines[-1].extend(_expand_formula_run(run_obj))
@@ -3155,14 +3314,22 @@ def _render_cdxml_page_into(
                 )
                 is_above_arrows = (max_arrow_z is not None) and (z_el > max_arrow_z)
                 layer_hint = str(child.attrib.get("ChemSmithLayer", "") or "").strip().lower()
-                if layer_hint == "bg":
+                if layer_hint in ("canvas_bg",):
+                    z_rect = 0.5 + z_el * 1e-4
+                elif layer_hint in ("bg", "card", "card_fill", "background"):
                     z_rect = 2.0 + z_el * 1e-4
-                elif layer_hint == "mid":
+                elif layer_hint in ("halo", "highlight", "highlight_halo"):
+                    z_rect = 5.0 + z_el * 1e-4
+                elif layer_hint in ("mid", "structure", "structure_and_diagram", "diagram"):
                     z_rect = 21.0 + z_el * 1e-4
-                elif layer_hint == "foreground":
+                elif layer_hint in ("foreground", "fg"):
                     z_rect = 33.0 + z_el * 1e-4
-                elif layer_hint == "badge":
+                elif layer_hint in ("arrow", "arrows", "arrows_and_curves"):
+                    z_rect = 45.0 + z_el * 1e-4
+                elif layer_hint in ("badge", "label", "labels", "labels_and_badges"):
                     z_rect = 60.0 + z_el * 1e-4
+                elif layer_hint in ("mask", "mask_pill"):
+                    z_rect = 62.0 + z_el * 1e-4
                 else:
                     z_rect = (62.0 if (is_white_pill or is_above_arrows) else 2.0) + z_el * 1e-4
                 grad_raw = str(child.attrib.get("ChemSmithGradient", "") or "").strip()
@@ -3197,7 +3364,18 @@ def _render_cdxml_page_into(
                         )
                     )
                 else:
-                    items.append(VLine(sx(x0), sy(y0), sx(x1), sy(y1), stroke=col_c, width=lw_g, dash=dash_g, z=z_ln))
+                    dp_l = dash_g
+                    raw_dpl = (child.attrib.get("DashPattern") or "").strip()
+                    if raw_dpl:
+                        try:
+                            dp_l = tuple(max(0.4, float(x)) for x in raw_dpl.replace(",", " ").split() if x.strip())
+                            if len(dp_l) < 2:
+                                dp_l = (dp_l[0], dp_l[0]) if dp_l else dash_g
+                        except Exception:
+                            dp_l = dash_g
+                    sop_l = max(0.0, min(1.0, float(child.attrib.get("StrokeOpacity", "1.0"))))
+                    cap_l = str(child.attrib.get("LineCap", "round") or "round").strip().lower()
+                    items.append(VLine(sx(x0), sy(y0), sx(x1), sy(y1), stroke=col_c, width=lw_g, dash=dp_l, cap=cap_l, z=z_ln, stroke_opacity=sop_l))
             elif gtype == "Oval":
                 if "Center3D" in child.attrib and "MajorAxisEnd3D" in child.attrib:
                     cx, cy = _parse_xy_str(child.attrib.get("Center3D"))
@@ -3220,16 +3398,32 @@ def _render_cdxml_page_into(
                 is_soft_hl = is_fl and (not is_sh) and ("solid" in ft) and (col_c.upper() in ("#FDE68A", "#BAE6FD", "#FECDD3", "#BBF7D0", "#DDD6FE", "#FED7AA") or "fillopacity" in {k.lower() for k in child.attrib})
                 hl_op = float(child.attrib.get("FillOpacity", "0.30")) if is_soft_hl else 1.0
                 oval_layer = str(child.attrib.get("ChemSmithLayer", "") or "").strip().lower()
-                if oval_layer == "badge":
+                if oval_layer in ("badge", "label", "labels", "labels_and_badges"):
                     z_ov = 60.0 + z_el * 1e-4
-                elif oval_layer == "mid":
-                    z_ov = 22.0 + z_el * 1e-4
-                elif oval_layer == "foreground":
+                elif oval_layer in ("arrow", "arrows", "arrows_and_curves"):
+                    z_ov = 45.0 + z_el * 1e-4
+                elif oval_layer in ("foreground", "fg"):
                     z_ov = 32.5 + z_el * 1e-4
-                elif oval_layer == "bg":
+                elif oval_layer in ("mid", "structure", "structure_and_diagram", "diagram"):
+                    z_ov = 22.0 + z_el * 1e-4
+                elif oval_layer in ("halo", "highlight", "highlight_halo"):
+                    z_ov = 5.0 + z_el * 1e-4
+                elif oval_layer in ("bg", "card", "card_fill", "background", "canvas_bg"):
                     z_ov = 3.0 + z_el * 1e-4
                 else:
-                    z_ov = (32.0 + min(3.5, z_el * 1e-4)) if is_sh else (5.0 if (is_soft_hl and hl_op < 0.92) else (32.5 if (is_fl and hl_op >= 0.95 and (min_content_z is not None and z_el > min_content_z)) else (12.0 if is_fl else 22.0)))
+                    z_ov = (
+                        (32.0 + min(3.5, z_el * 1e-4))
+                        if is_sh
+                        else (
+                            5.0
+                            if (is_soft_hl and hl_op < 0.92)
+                            else (
+                                (32.5 + z_el * 1e-4)
+                                if ((not is_fl or hl_op >= 0.95) and (min_content_z is not None and z_el > min_content_z))
+                                else (12.0 if is_fl else 22.0)
+                            )
+                        )
+                    )
                 items.append(
                     VOval(
                         sx(cx), sy(cy), rx_o, ry_o,
@@ -3359,13 +3553,15 @@ def _render_cdxml_page_into(
                     has_explicit_fill_bit = ("filled" in ct_c) or bool(ct_bits & 0x0180) or ("fillopacity" in {k.lower() for k in child.attrib})
                     op_c = float(child.attrib.get("FillOpacity", "1.0" if has_explicit_fill_bit else "0.30")) if is_fl_c else 1.0
                     c_layer = str(child.attrib.get("ChemSmithLayer", "") or "").strip().lower()
-                    if c_layer == "arrow" or c_layer == "badge":
+                    if c_layer in ("badge", "label", "labels", "labels_and_badges"):
+                        z_cv = 60.0 + z_el * 1e-4
+                    elif c_layer in ("arrow", "arrows", "arrows_and_curves", "curve"):
                         z_cv = 45.0 + z_el * 1e-4
-                    elif c_layer == "foreground":
+                    elif c_layer in ("foreground", "fg"):
                         z_cv = 33.5 + z_el * 1e-4
-                    elif c_layer == "mid":
+                    elif c_layer in ("mid", "structure", "structure_and_diagram", "diagram"):
                         z_cv = 22.5 + z_el * 1e-4
-                    elif c_layer == "bg":
+                    elif c_layer in ("bg", "halo", "highlight_halo", "card_fill"):
                         z_cv = 5.0 + z_el * 1e-4
                     else:
                         z_cv = (33.0 if (is_fl_c and op_c >= 0.95) else (5.0 if is_fl_c else 44.0)) + z_el * 1e-4
@@ -3416,31 +3612,90 @@ def _render_cdxml_page_into(
                                 )
                             )
                         elif is_dashed_c:
-                            # Arc-length uniform dashing along smooth cubic Bezier
-                            dash_on, dash_off = 4.0, 2.8
-                            period = dash_on + dash_off
-                            acc_len = 0.0
-                            for pi in range(len(sampled) - 1):
-                                a_pt, b_pt = sampled[pi], sampled[pi + 1]
-                                seg_l = math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1])
-                                if seg_l < 1e-5:
-                                    continue
-                                phase = (acc_len + 0.5 * seg_l) % period
-                                if phase <= dash_on:
-                                    items.append(VLine(a_pt[0], a_pt[1], b_pt[0], b_pt[1], stroke=col_c, width=lw_c, cap="butt", z=z_cv))
-                                acc_len += seg_l
-                        else:
-                            items.append(
-                                VPolygon(
-                                    points=tuple(sampled),
-                                    fill=None,
-                                    stroke=col_c,
-                                    stroke_width=lw_c,
-                                    closed=is_closed_c,
-                                    z=z_cv,
-                                    fill_opacity=1.0,
+                            raw_dp_c = (child.attrib.get("DashPattern") or "").strip()
+                            dash_c: Tuple[float, ...] = (4.5, 3.0)
+                            if raw_dp_c:
+                                try:
+                                    parsed_dp = tuple(max(0.4, float(x)) for x in raw_dp_c.replace(",", " ").split() if x.strip())
+                                    if len(parsed_dp) >= 2:
+                                        dash_c = parsed_dp
+                                except Exception:
+                                    pass
+                            st_op_c = max(0.0, min(1.0, float(child.attrib.get("StrokeOpacity", "1.0"))))
+                            ht_cv_d = str(child.attrib.get("ArrowheadHead", "") or "").strip()
+                            tt_cv_d = str(child.attrib.get("ArrowheadTail", "") or "").strip()
+                            has_cv_d_head = bool(ht_cv_d and ht_cv_d.lower() not in ("none", "unspecified")) or bool(tt_cv_d and tt_cv_d.lower() not in ("none", "unspecified"))
+                            if has_cv_d_head and not is_closed_c and len(sampled) >= 2:
+                                hs_cv_raw = float(child.attrib.get("HeadSize", "800") or "800")
+                                hsc_cv = max(0.15, hs_cv_raw / 1000.0)
+                                wsc_cv = max(0.20, float(child.attrib.get("HeadWidth", "300") or "300") / 300.0)
+                                hcr_cv = max(0.20, min(1.05, float(child.attrib.get("HeadCenterSize", str(0.72 * hs_cv_raw))) / max(1.0, hs_cv_raw)))
+                                items.append(
+                                    VArc(
+                                        points=tuple(sampled),
+                                        stroke=col_c,
+                                        width=lw_c,
+                                        head_style="" if ht_cv_d.lower() in ("none", "unspecified") else ht_cv_d,
+                                        head_size=7.5 * 0.88 * hsc_cv,
+                                        head_width=2.65 * 0.88 * hsc_cv * wsc_cv,
+                                        head_center_ratio=hcr_cv,
+                                        dash=dash_c,
+                                        z=max(z_cv, 45.0),
+                                        stroke_opacity=st_op_c,
+                                    )
                                 )
-                            )
+                                continue
+                            # True vector dashed stroke along every edge (works cleanly for both long polygon edges AND smooth curves!)
+                            pts_edge = list(sampled)
+                            if is_closed_c and len(pts_edge) >= 3 and math.hypot(pts_edge[0][0] - pts_edge[-1][0], pts_edge[0][1] - pts_edge[-1][1]) > 1e-3:
+                                pts_edge.append(pts_edge[0])
+                            for pi in range(len(pts_edge) - 1):
+                                a_pt, b_pt = pts_edge[pi], pts_edge[pi + 1]
+                                if math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]) < 1e-5:
+                                    continue
+                                items.append(
+                                    VLine(
+                                        a_pt[0], a_pt[1], b_pt[0], b_pt[1],
+                                        stroke=col_c, width=lw_c, dash=dash_c, cap="butt", z=z_cv,
+                                        stroke_opacity=st_op_c,
+                                    )
+                                )
+                        else:
+                            ht_cv = str(child.attrib.get("ArrowheadHead", "") or "").strip()
+                            tt_cv = str(child.attrib.get("ArrowheadTail", "") or "").strip()
+                            has_cv_head = bool(ht_cv and ht_cv.lower() not in ("none", "unspecified")) or bool(tt_cv and tt_cv.lower() not in ("none", "unspecified"))
+                            if has_cv_head and not is_closed_c and len(sampled) >= 2:
+                                hs_cv_raw = float(child.attrib.get("HeadSize", "800") or "800")
+                                hsc_cv = max(0.15, hs_cv_raw / 1000.0)
+                                wsc_cv = max(0.20, float(child.attrib.get("HeadWidth", "300") or "300") / 300.0)
+                                hcr_cv = max(0.20, min(1.05, float(child.attrib.get("HeadCenterSize", str(0.72 * hs_cv_raw))) / max(1.0, hs_cv_raw)))
+                                st_op_cv = max(0.0, min(1.0, float(child.attrib.get("StrokeOpacity", "1.0"))))
+                                items.append(
+                                    VArc(
+                                        points=tuple(sampled),
+                                        stroke=col_c,
+                                        width=lw_c,
+                                        head_style="" if ht_cv.lower() in ("none", "unspecified") else ht_cv,
+                                        head_size=7.5 * 0.88 * hsc_cv,
+                                        head_width=2.65 * 0.88 * hsc_cv * wsc_cv,
+                                        head_center_ratio=hcr_cv,
+                                        dash=None,
+                                        z=max(z_cv, 45.0),
+                                        stroke_opacity=st_op_cv,
+                                    )
+                                )
+                            else:
+                                items.append(
+                                    VPolygon(
+                                        points=tuple(sampled),
+                                        fill=None,
+                                        stroke=col_c,
+                                        stroke_width=lw_c,
+                                        closed=is_closed_c,
+                                        z=z_cv,
+                                        fill_opacity=1.0,
+                                    )
+                                )
                     else:
                         items.append(
                             VPolygon(
@@ -3501,8 +3756,24 @@ def _render_cdxml_page_into(
                 astyle = "Solid" if (not ht and not tt and astyle_low in ("hollow", "angle")) else (astyle_raw or "Solid")
             lw_a = float(child.attrib.get("LineWidth", "1.5"))
             lt_a = child.attrib.get("LineType", "").lower()
-            dash_a = (4.5, 3.2) if "dashed" in lt_a else None
-            hscale = max(0.75, float(child.attrib.get("HeadSize", "1000")) / 1000.0)
+            raw_dp_a = (child.attrib.get("DashPattern") or "").strip()
+            if raw_dp_a:
+                try:
+                    dash_a = tuple(max(0.4, float(x)) for x in raw_dp_a.replace(",", " ").split() if x.strip())
+                    if len(dash_a) < 2:
+                        dash_a = (dash_a[0], dash_a[0]) if dash_a else None
+                except Exception:
+                    dash_a = (4.5, 3.2) if "dashed" in lt_a else None
+            elif "dotted" in lt_a or "dot" in lt_a:
+                dash_a = (1.2, 2.4)
+            else:
+                dash_a = (4.5, 3.2) if "dashed" in lt_a else None
+            hs_raw = max(1.0, float(child.attrib.get("HeadSize", "1000")))
+            hscale = max(0.15, hs_raw / 1000.0)
+            wscale = max(0.20, float(child.attrib.get("HeadWidth", "300")) / 300.0)
+            hc_default = 0.72 * hs_raw
+            hc_ratio = max(0.20, min(1.05, float(child.attrib.get("HeadCenterSize", str(hc_default))) / hs_raw))
+            st_op_a = max(0.0, min(1.0, float(child.attrib.get("StrokeOpacity", "1.0"))))
             if "AngularSize" in child.attrib and "Center3D" in child.attrib:
                 c_pt = _parse_xy_str(child.attrib.get("Center3D"))
                 r_arc = math.hypot(tail_pt[0] - c_pt[0], tail_pt[1] - c_pt[1])
@@ -3525,29 +3796,56 @@ def _render_cdxml_page_into(
                         dash=dash_a,
                         head_style=ht,
                         head_size=7.5 * (0.96 if is_fishhook_c else 0.88) * hscale,
-                        head_width=4.2 * (1.12 if is_fishhook_c else 0.88) * hscale,
+                        head_width=2.65 * (1.12 if is_fishhook_c else 0.88) * hscale * wscale,
                         z=50.0,
+                        head_center_ratio=hc_ratio,
+                        stroke_opacity=st_op_a,
                     )
                 )
             else:
+                raw_sp_c = float(child.attrib.get("ArrowShaftSpacing", "0") or "0")
+                eff_sp_c = (min(12.0, (raw_sp_c / 100.0) * max(1.0, lw_a) * 1.6)) if raw_sp_c > 30.0 else raw_sp_c
                 items.append(
                     VArrow(
                         sx(tail_pt[0]), sy(tail_pt[1]), sx(head_pt[0]), sy(head_pt[1]),
                         stroke=col_c, width=lw_a, head_style=ht, tail_style=tt, arrow_style=astyle,
-                        head_size=7.5 * hscale, head_width=4.2 * hscale, dash=dash_a,
-                        shaft_spacing=float(child.attrib.get("ArrowShaftSpacing", "0")), z=50.0,
+                        head_size=7.5 * hscale, head_width=2.65 * hscale * wscale, head_center_ratio=hc_ratio,
+                        dash=dash_a, shaft_spacing=eff_sp_c,
+                        z=50.0, stroke_opacity=st_op_a,
                     )
                 )
             if child.attrib.get("NoGo", "").strip().lower() == "cross":
                 for sp1, sp2 in make_no_go_slashes(tail_pt, head_pt):
                     items.append(
-                        VLine(sx(sp1[0]), sy(sp1[1]), sx(sp2[0]), sy(sp2[1]), stroke=col_c, width=max(1.8, lw_a), z=51.0)
+                        VLine(sx(sp1[0]), sy(sp1[1]), sx(sp2[0]), sy(sp2[1]), stroke=col_c, width=max(1.8, lw_a), z=51.0, stroke_opacity=st_op_a)
                     )
 
         elif child.tag == "t":
             lines_t, just_t, tx, ty = _parse_t(child, fallback_col=int(child.attrib.get("color", "3")))
             if lines_t:
-                items.append(VText(x=tx, y=ty, lines=lines_t, align=just_t, z=66.0 + z_el * 1e-4))
+                rot_t = float(child.attrib.get("RotationAngle", "0.0") or "0.0")
+                raw_lh = str(child.attrib.get("LineHeight", "") or "").strip().lower()
+                lh_t = 1.24
+                if raw_lh and raw_lh != "auto":
+                    try:
+                        lh_v = float(raw_lh)
+                        if lh_v > 3.5:
+                            ref_sz = max((r.size for ln in lines_t for r in ln), default=11.0)
+                            lh_t = max(0.8, min(3.5, lh_v / max(4.0, ref_sz)))
+                        elif lh_v >= 0.7:
+                            lh_t = lh_v
+                    except Exception:
+                        lh_t = 1.24
+                op_t = max(0.0, min(1.0, float(child.attrib.get("Opacity", "1.0") or "1.0")))
+                bg_t = (child.attrib.get("BgColor") or "").strip() or None
+                bgb_t = (child.attrib.get("BgBorder") or "").strip() or None
+                items.append(
+                    VText(
+                        x=tx, y=ty, lines=lines_t, align=just_t,
+                        line_height=lh_t, halo_fill=bg_t, halo_stroke=bgb_t,
+                        rotation=rot_t, opacity=op_t, z=66.0 + z_el * 1e-4,
+                    )
+                )
 
         elif child.tag == "fragment":
             fnodes: Dict[str, Dict[str, Any]] = {}
@@ -3581,6 +3879,15 @@ def _render_cdxml_page_into(
                     disp_str = fc.attrib.get("Display", "")
                     if raw_ord_str == "hydrogen" and not disp_str:
                         disp_str = "Dash"
+                    raw_dp_b = (fc.attrib.get("DashPattern") or "").strip()
+                    dp_b = None
+                    if raw_dp_b:
+                        try:
+                            dp_b = tuple(max(0.4, float(x)) for x in raw_dp_b.replace(",", " ").split() if x.strip())
+                            if len(dp_b) < 2:
+                                dp_b = (dp_b[0], dp_b[0]) if dp_b else None
+                        except Exception:
+                            dp_b = None
                     bd_d = {
                         "id": bid,
                         "b": b_id,
@@ -3592,6 +3899,13 @@ def _render_cdxml_page_into(
                         "color_idx": int(fc.attrib.get("color", "3")),
                         "z": float(fc.attrib.get("Z", "1")),
                         "cb": set((fc.attrib.get("CrossingBonds") or "").split()),
+                        "line_width": float(fc.attrib["LineWidth"]) if "LineWidth" in fc.attrib else None,
+                        "bold_width": float(fc.attrib["BoldWidth"]) if "BoldWidth" in fc.attrib else None,
+                        "bond_spacing": float(fc.attrib["BondSpacing"]) if "BondSpacing" in fc.attrib else None,
+                        "hash_spacing": float(fc.attrib["HashSpacing"]) if "HashSpacing" in fc.attrib else None,
+                        "dash_pattern": dp_b,
+                        "stroke_opacity": float(fc.attrib["StrokeOpacity"]) if "StrokeOpacity" in fc.attrib else 1.0,
+                        "end_color_idx": int(fc.attrib["EndColor"]) if "EndColor" in fc.attrib else None,
                     }
                     fbonds.append(bd_d)
                     if bid:
@@ -3703,8 +4017,9 @@ def _render_cdxml_page_into(
                             elif len(lines_n) == 1:
                                 nty = sy(ny_w + 0.35 * eff_sz_n)
                         elif len(lines_n) == 1:
-                            # Normalize vertical midline when explicit <t p> omits ChemDraw baseline offset
-                            if abs(raw_ty_n - (ny_w + 0.35 * eff_sz_n)) > 0.15 * eff_sz_n:
+                            # Normalize vertical midline ONLY when explicit <t p> omits ChemDraw baseline offset (raw_ty_n ~= ny_w),
+                            # preserving intentional vertical offsets placed via free label nudging.
+                            if abs(raw_ty_n - ny_w) < 0.08 * eff_sz_n:
                                 nty = sy(ny_w + 0.35 * eff_sz_n)
                             if abs(raw_tx_n - nx_w) < 0.05 * eff_sz_n and not is_single_or_paren_n:
                                 if just_n == "right":
@@ -3748,9 +4063,26 @@ def _render_cdxml_page_into(
                     if lines_n:
                         handled_explicit_t = True
                         labeled_f.add(nid)
-                        vt_n = VText(x=ntx, y=nty, lines=lines_n, align=just_n, halo_fill=None, z=36.0)
+                        lh_attr = t_el_n.attrib.get("LineHeight")
+                        lh_val = 1.24
+                        if lh_attr:
+                            try:
+                                lh_f = float(lh_attr)
+                                if 0.5 <= lh_f <= 3.0:
+                                    lh_val = lh_f
+                                elif lh_f > 3.0 and eff_sz_n > 1.0:
+                                    lh_val = max(0.75, min(2.5, lh_f / eff_sz_n))
+                            except (TypeError, ValueError):
+                                pass
+                        vt_n = VText(x=ntx, y=nty, lines=lines_n, align=just_n, line_height=lh_val, halo_fill=None, z=36.0)
                         resolved_f_vtexts[nid] = vt_n
-                        gbox_f = _estimate_vtext_glyph_box(lines_n, just_n, ntx, nty, label_size)
+                        if len(lines_n) == 2 and just_n == "center":
+                            # Stacked vertical atom label (H2 over C or C over H2): trim bonds tight around the heavy-atom glyph centered at vertex
+                            hw_c = 0.38 * eff_sz_n
+                            hh_c = 0.42 * eff_sz_n
+                            gbox_f = (sx(nx_w) - hw_c, sy(ny_w) - hh_c, sx(nx_w) + hw_c, sy(ny_w) + hh_c)
+                        else:
+                            gbox_f = _estimate_vtext_glyph_box(lines_n, just_n, ntx, nty, label_size)
                         if gbox_f is not None:
                             label_boxes_f[nid] = gbox_f
                 if not handled_explicit_t:
@@ -3817,14 +4149,25 @@ def _render_cdxml_page_into(
                     (disp_f_low == "wedgebegin" and bd["e"] in bold_atoms_f)
                     or (disp_f_low == "wedgeend" and bd["b"] in bold_atoms_f)
                 )
+                end_col_hex = _resolve_color_hex(bd["end_color_idx"], ctable) if bd.get("end_color_idx") is not None else None
                 _emit_bond_items(
                     items, tp1, tp2,
                     order=bd["order"], display=bd["display"],
                     color=_resolve_color_hex(bd["color_idx"], ctable),
-                    line_width=line_width, bold_width=bold_width,
-                    bond_spacing=bond_spacing, hash_spacing=hash_spacing,
+                    line_width=float(bd["line_width"]) if bd.get("line_width") is not None else line_width,
+                    bold_width=float(bd["bold_width"]) if bd.get("bold_width") is not None else bold_width,
+                    bond_spacing=float(bd["bond_spacing"]) if bd.get("bond_spacing") is not None else bond_spacing,
+                    hash_spacing=float(bd["hash_spacing"]) if bd.get("hash_spacing") is not None else hash_spacing,
                     double_side_hint=dbl_h, z_base=z_b,
                     wide_end_meets_bold=wide_end_bold_f,
+                    bond_len=bond_len,
+                    dash_pattern=bd.get("dash_pattern"),
+                    stroke_opacity=float(bd.get("stroke_opacity", 1.0)),
+                    start_labeled=(bd["b"] in labeled_f),
+                    end_labeled=(bd["e"] in labeled_f),
+                    start_deg=len(adj_f.get(bd["b"], ())),
+                    end_deg=len(adj_f.get(bd["e"], ())),
+                    end_color=end_col_hex,
                 )
 
             all_page_label_boxes.extend(label_boxes_f.values())
@@ -3898,8 +4241,16 @@ def _render_cdxml_page_into(
             gap_len = min(gap_len, 6.0 if sin_ang >= 0.70 else 7.2)
         half_gap = 0.5 * gap_len
         s_p = (px_hit - u1[0]) * uux + (py_hit - u1[1]) * uuy
+        rem_left = s_p - half_gap
+        rem_right = (ulen - s_p) - half_gap
+        min_visible_stub = max(2.4, 1.5 * line_width)
+        # Avoid leaving an isolated 1px dot sliver between a crossing halo and a trimmed atom label
         h1 = min(half_gap, max(0.0, s_p - 0.8))
         h2 = min(half_gap, max(0.0, (ulen - s_p) - 0.8))
+        if 0.0 < rem_left < min_visible_stub:
+            h1 = max(0.5 * w_over + 0.9, s_p - min_visible_stub) if s_p > (0.5 * w_over + min_visible_stub + 0.9) else s_p + 0.65 * w_under + 0.5
+        if 0.0 < rem_right < min_visible_stub:
+            h2 = max(0.5 * w_over + 0.9, (ulen - s_p) - min_visible_stub) if (ulen - s_p) > (0.5 * w_over + min_visible_stub + 0.9) else (ulen - s_p) + 0.65 * w_under + 0.5
         if h1 + h2 < 0.5:
             continue
         z_u = bond_eff_z.get(under_id, 20.0)
@@ -3932,7 +4283,7 @@ def _render_cdxml_page_into(
             )
         )
 
-    _polish_cramped_curved_arrows(items, all_page_label_boxes, start_idx=page_item_start)
+    _polish_cramped_curved_arrows(items, all_page_label_boxes, start_idx=page_item_start, bond_len=bond_len)
     doc_w, doc_h = _ensure_items_within_viewbox(
         items,
         doc_w,

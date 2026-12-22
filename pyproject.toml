@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chemsmith"
-version = "0.6.0"
-description = "Clean-room chemistry vector drawing engine for publication-grade stereochemistry, CDXML, SVG, and PNG"
+version = "0.9.2"
+description = "ChemDraw for AI Agents — open-source live vector chemistry canvas, ChemDraw codec, stoichiometry & lab inventory engine"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -40,18 +40,21 @@ dependencies = [
 yaml = ["PyYAML>=6.0"]
 png = ["Pillow>=10.0"]
 mcp = ["mcp>=1.0.0,<2.0.0"]
+desktop = ["PySide6>=6.6"]
 all = [
   "PyYAML>=6.0",
   "Pillow>=10.0",
-  "mcp>=1.0.0,<2.0.0"
+  "mcp>=1.0.0,<2.0.0",
+  "PySide6>=6.6"
 ]
 
 [project.scripts]
 chemsmith = "chemsmith.cli:main"
+cs = "chemsmith.cli:main"
 chemsmith-mcp = "chemsmith.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-chemsmith = ["assets/standard/*.json", "assets/gallery/*.png"]
+chemsmith = ["assets/standard/*.json", "assets/gallery/*.png", "assets/*.html"]

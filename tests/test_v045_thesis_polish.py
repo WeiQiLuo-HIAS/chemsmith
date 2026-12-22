@@ -213,8 +213,9 @@ class TestV045ThesisPolish(unittest.TestCase):
             )
 
             svg = render_svg_text(vdoc)
-            self.assertIn('dy="3.08">2</tspan>', svg)
-            self.assertIn('dy="3.08">3</tspan>', svg)
+            self.assertIn('class="chem-rich-line"', svg)
+            self.assertIn('font-size="10.08" fill="#000000">2</text>', svg)
+            self.assertIn('font-size="10.08" fill="#000000">3</text>', svg)
             self.assertIn('font-weight="bold"', svg)
             self.assertIn('font-style="italic"', svg)
             render_png(vdoc, p_png)

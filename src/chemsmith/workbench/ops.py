@@ -73,6 +73,18 @@ WORKBENCH_OP_GROUPS: Dict[str, Tuple[str, ...]] = {
         "table",
         "image",
     ),
+    "live_sketchpad": (
+        "import_from",
+        "nudge",
+        "nudge_atoms",
+        "swing",
+        "tweak_arc",
+        "refit",
+        "snap",
+        "pack_compact",
+        "sketch_curve",
+        "sight_overlay",
+    ),
 }
 
 WORKBENCH_OPS: Tuple[str, ...] = tuple(
@@ -108,16 +120,20 @@ def get_workbench_catalog() -> Dict[str, Any]:
                 "Mol.protect_oh(pg) / .markush(label) / .truncate(...) / .decorate(...) / .show_terminal_me(...)",
                 "Mol.highlight(sites/bonds/ring, mode='halo'|'ring'|'capsule'|'ring_fill', ...) / .cap(site, label, shape='sphere'|'resin'|'capsule'|...) / .repeat_bracket(bonds_or_sites, subscript='n')",
                 "Mol.flip_h() / .flip_v() / .flip_chair(conformer=None) / .rotate(deg) / .recolor(color) / .dim() / .tint_skeleton(color, ...)",
+                "Mol.atom_ink_bbox(site) / .clearance_point(site, toward_xy) / .nudge_atoms(sites, dx_bl, dy_bl) / .swing(site, deg=None, auto=True, flip=False)",
             ],
             "Canvas": [
                 "Canvas(preset='paper'|'thesis_a4'|'slide_16_9', frame_width_pt=None, white_frame=True) / Canvas.for_slide(...) / Canvas.from_cdxml(path) / Canvas.from_doc(path)",
                 "Canvas.place(mol, *, name=None, at=..., right_of=..., align_ring_y=..., ...) / .move(h, dx, dy) / .align(handles, mode) / .distribute(handles, axis) / .group(items)",
+                "Canvas.import_from(doc_path, items=..., right_of=..., scale_to_bl=True) / .nudge(h, dx_bl, dy_bl) / .nudge_atoms(h, sites, dx_bl, dy_bl) / .swing(h, site, deg, auto=True)",
+                "Canvas.tweak_arc(h, bend_bl=..., flip=True) / .refit(box_h, pad_bl=...) / .snap(h, align='ring_y', to=...) / .pack_compact(handles, gap_bl=0.72) / .sketch_curve(waypoints_bl, kind='noe')",
+                "Canvas.conflicts() / .sight_overlay(out_png, grid_step_bl=1.0, show_sites=False)",
                 "Canvas.step(src, next_mol, ...) / .arrow(..., style='solid'|'dashed'|'no_go'|'eq'|'retro'|'wavy'|'double_slash'|'triple_step', badge=...) / .curved_arrow(...) / .arc_arrow(..., badge=...) / .branch_at(arc, t, ...)",
                 "Canvas.cycle(nodes, steps=..., bg_fill=..., title=...) / .dual_cycle(left, right, shared=..., bridge=...)",
                 "Canvas.noncovalent(src, dst, kind='hbond'|'ts'|'steric'|'noe'|'hmbc') / .noe_arc(src, dst, bow=...) / .fork(src, targets) / .converge(sources, dst) / .radial(center_item, items)",
                 "Canvas.icon(name, ...) / .energy_profile(paths, callouts=...) / .scale_axis(entries, gradient=...) / .snfg_chain(chain, ...) / .peptide_beads(seq, disulfides=...)",
                 "Canvas.bracket(...) / .text(..., font=...) / .divider(..., label=..., pill=...) / .box(..., header_bar=..., fill_gradient=...) / .sphere(...) / .fragment_badge(...) / .table(..., zebra=..., Mol cells, section rows) / .image(path, ...)",
-                "Canvas.save(out_cdxml, emit_cdx=True, emit_png=True, emit_svg=False, emit_doc=False)",
+                "Canvas.save(out_cdxml, emit_cdx=True, emit_png=True, emit_svg=False, emit_doc=False, emit_sight=False)",
             ],
         },
         "minimal_ops_example": {
@@ -302,6 +318,7 @@ def run_workbench_ops(
     emit_png: Optional[bool] = None,
     emit_svg: Optional[bool] = None,
     emit_doc: Optional[bool] = None,
+    emit_sight: Optional[bool] = None,
     load_doc: Optional[Union[str, Path, Dict[str, Any]]] = None,
     load_cdxml: Optional[Union[str, Path]] = None,
     use_local_prefs: Optional[bool] = None,
@@ -1752,6 +1769,171 @@ def run_workbench_ops(
             if alias:
                 handles[str(alias)] = h
 
+        elif op == "import_from":
+            alias = step.get("as") or step.get("name")
+            src_doc = step.get("source") or step.get("doc") or step.get("from") or step.get("path")
+            if not src_doc:
+                raise ValueError("import_from requires 'source' (or 'doc'/'path') pointing to a .csmith.json file.")
+            at_val = _resolve_xy_anchor(step, handles)
+            h = cv.import_from(
+                src_doc,
+                items=step.get("items"),
+                at=at_val,
+                right_of=_resolve_handle(step["right_of"], handles) if step.get("right_of") is not None else None,
+                left_of=_resolve_handle(step["left_of"], handles) if step.get("left_of") is not None else None,
+                below=_resolve_handle(step["below"], handles) if step.get("below") is not None else None,
+                above=_resolve_handle(step["above"], handles) if step.get("above") is not None else None,
+                align_y=_resolve_handle_or_float(step.get("align_y"), handles, attr="cy"),
+                align_ring_y=_resolve_handle_or_float(step.get("align_ring_y"), handles, attr="ring_cy"),
+                gap=float(step["gap"]) if step.get("gap") is not None else None,
+                gap_bl=float(step["gap_bl"]) if step.get("gap_bl") is not None else None,
+                scale_to_bl=bool(step.get("scale_to_bl", True)),
+                prefix=step.get("prefix"),
+                name=str(alias) if alias else None,
+            )
+            if isinstance(h, ItemHandle):
+                handles[h.id] = h
+            elif isinstance(h, GroupHandle):
+                for lf in h.leaf_items():
+                    handles[lf.id] = lf
+                    if lf.name:
+                        handles[lf.name] = lf
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "nudge":
+            tgt_ref = step.get("target") or step.get("handle") or step.get("id")
+            if tgt_ref is None:
+                raise ValueError("nudge requires 'target' (handle id or name).")
+            cv.nudge(
+                _resolve_handle(tgt_ref, handles),
+                dx_bl=float(step.get("dx_bl", 0.0)),
+                dy_bl=float(step.get("dy_bl", 0.0)),
+                dx=float(step["dx"]) if step.get("dx") is not None else None,
+                dy=float(step["dy"]) if step.get("dy") is not None else None,
+            )
+
+        elif op == "nudge_atoms":
+            mol_ref = step.get("mol") or step.get("target") or step.get("handle")
+            sites_v = step.get("sites") or step.get("atoms") or []
+            if isinstance(sites_v, str):
+                sites_v = [sites_v]
+            if mol_ref in mols:
+                mols[mol_ref].nudge_atoms(
+                    sites_v,
+                    dx_bl=float(step.get("dx_bl", 0.0)),
+                    dy_bl=float(step.get("dy_bl", 0.0)),
+                    dx=float(step["dx"]) if step.get("dx") is not None else None,
+                    dy=float(step["dy"]) if step.get("dy") is not None else None,
+                )
+            else:
+                cv.nudge_atoms(
+                    _resolve_handle(mol_ref, handles),
+                    sites_v,
+                    dx_bl=float(step.get("dx_bl", 0.0)),
+                    dy_bl=float(step.get("dy_bl", 0.0)),
+                    dx=float(step["dx"]) if step.get("dx") is not None else None,
+                    dy=float(step["dy"]) if step.get("dy") is not None else None,
+                )
+
+        elif op == "swing":
+            mol_ref = step.get("mol") or step.get("target") or step.get("handle")
+            site_v = str(step.get("site") or "")
+            deg_v = float(step["deg"]) if step.get("deg") is not None else None
+            auto_v = bool(step.get("auto", False))
+            flip_v = bool(step.get("flip", False))
+            anc_v = step.get("anchor")
+            if mol_ref in mols:
+                mols[mol_ref].swing(site_v, deg=deg_v, auto=auto_v, flip=flip_v, anchor=anc_v)
+            else:
+                cv.swing(_resolve_handle(mol_ref, handles), site_v, deg=deg_v, auto=auto_v, flip=flip_v, anchor=anc_v)
+
+        elif op == "tweak_arc":
+            arc_ref = step.get("target") or step.get("arc") or step.get("handle")
+            if arc_ref is None:
+                raise ValueError("tweak_arc requires 'target' (arc handle id or name).")
+            cv.tweak_arc(
+                _resolve_handle(arc_ref, handles),
+                bend_bl=float(step["bend_bl"]) if step.get("bend_bl") is not None else None,
+                bend=float(step["bend"]) if step.get("bend") is not None else None,
+                flip=bool(step.get("flip", False)),
+                trim_bl=float(step["trim_bl"]) if step.get("trim_bl") is not None else None,
+                dashed=bool(step["dashed"]) if step.get("dashed") is not None else None,
+                color=step.get("color"),
+                line_width=float(step["line_width"]) if step.get("line_width") is not None else None,
+                label=step.get("label"),
+            )
+
+        elif op == "refit":
+            box_ref = step.get("target") or step.get("box") or step.get("handle")
+            if box_ref is None:
+                raise ValueError("refit requires 'target' (box handle id or name).")
+            inc_raw = step.get("include")
+            inc_hs = [_resolve_handle(r, handles) for r in inc_raw] if isinstance(inc_raw, (list, tuple)) else None
+            cv.refit(
+                _resolve_handle(box_ref, handles),
+                pad_bl=float(step["pad_bl"]) if step.get("pad_bl") is not None else None,
+                padding=float(step["padding"]) if step.get("padding") is not None else None,
+                pad_x=float(step["pad_x"]) if step.get("pad_x") is not None else None,
+                pad_y=float(step["pad_y"]) if step.get("pad_y") is not None else None,
+                include=inc_hs,
+            )
+
+        elif op == "snap":
+            tgt_ref = step.get("target") or step.get("handle")
+            to_raw = step.get("to")
+            to_val = float(to_raw) if isinstance(to_raw, (int, float)) else _resolve_handle(to_raw, handles)
+            cv.snap(
+                _resolve_handle(tgt_ref, handles),
+                align=str(step.get("align", "ring_y")),
+                to=to_val,
+                gap_bl=float(step["gap_bl"]) if step.get("gap_bl") is not None else None,
+                gap=float(step["gap"]) if step.get("gap") is not None else None,
+            )
+
+        elif op == "pack_compact":
+            raw_tgts = step.get("targets") or step.get("items") or []
+            hs_pk = [_resolve_handle(r, handles) for r in raw_tgts]
+            cv.pack_compact(
+                hs_pk,
+                axis=str(step.get("axis", "x")),
+                gap_bl=float(step.get("gap_bl", 0.72)),
+                gap=float(step["gap"]) if step.get("gap") is not None else None,
+                align=str(step.get("align", "ring_y")),
+            )
+
+        elif op == "sketch_curve":
+            alias = step.get("as") or step.get("name")
+            h = cv.sketch_curve(
+                waypoints_bl=step.get("waypoints_bl"),
+                waypoints_pt=step.get("waypoints_pt"),
+                kind=str(step.get("kind", "noe")),
+                color=str(step.get("color", "#000000")),
+                dashed=bool(step.get("dashed", False)),
+                double_headed=bool(step["double_headed"]) if step.get("double_headed") is not None else None,
+                line_width=float(step["line_width"]) if step.get("line_width") is not None else None,
+                head_size=int(step.get("head_size", 680)),
+                label=step.get("label"),
+                label_offset=float(step.get("label_offset", 9.0)),
+                label_size=float(step.get("label_size", 9.0)),
+                name=str(alias) if alias else None,
+                tags=step.get("tags"),
+            )
+            handles[h.id] = h
+            if alias:
+                handles[str(alias)] = h
+
+        elif op == "sight_overlay":
+            out_s = step.get("out") or step.get("path")
+            if out_s:
+                cv.sight_overlay(
+                    str(out_s),
+                    grid_step_bl=float(step.get("grid_step_bl", 1.0)),
+                    show_sites=bool(step.get("show_sites", False)),
+                    show_conflicts=bool(step.get("show_conflicts", True)),
+                    width_px=int(step.get("width_px", 1800)),
+                )
+
         else:
             close_ops = difflib.get_close_matches(op, list(_KNOWN_OPS), n=3, cutoff=0.45)
             hint = f" Did you mean {close_ops}?" if close_ops else ""
@@ -1769,6 +1951,7 @@ def run_workbench_ops(
         emit_png=bool(spec.get("emit_png", True)) if emit_png is None else bool(emit_png),
         emit_svg=bool(spec.get("emit_svg", False)) if emit_svg is None else bool(emit_svg),
         emit_doc=bool(spec.get("emit_doc", False)) if emit_doc is None else bool(emit_doc),
+        emit_sight=bool(spec.get("emit_sight", False)) if emit_sight is None else bool(emit_sight),
         width_px=int(width_px if width_px is not None else spec.get("width_px", 2400)),
         margin_pt=float(margin_pt if margin_pt is not None else spec.get("margin_pt", 24.0)),
         margin_px=int(margin_px if margin_px is not None else spec.get("margin_px", 42)),

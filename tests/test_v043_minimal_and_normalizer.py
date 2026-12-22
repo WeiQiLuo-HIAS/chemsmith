@@ -403,16 +403,26 @@ class TestV043UniversalFixes(unittest.TestCase):
             svg_txt = render_svg_text(cdxml_to_vector_doc(p))
             svg_root = ET.fromstring(svg_txt)
 
-            # Collect all <text> elements and verify CCl3, CF3, O2N, CO2Me each have subscripted <tspan>
+            # Collect both positioned rich-line <g class="chem-rich-line"> and plain <text> elements
             text_runs = []
-            for t_el in svg_root.iter():
-                if t_el.tag.endswith("text"):
-                    runs = [
-                        (sp.text or "", float(sp.attrib.get("font-size", "14")), float(sp.attrib.get("dy", "0")))
-                        for sp in t_el
-                        if sp.tag.endswith("tspan")
-                    ]
-                    text_runs.append(("".join(r[0] for r in runs), runs))
+            for el in svg_root.iter():
+                if el.tag.endswith("g") and el.attrib.get("class") == "chem-rich-line":
+                    children = [c for c in el if c.tag.endswith("text")]
+                    if children:
+                        base_y = float(children[0].attrib.get("y", "0"))
+                        runs = [
+                            (c.text or "", float(c.attrib.get("font-size", "14")), float(c.attrib.get("y", "0")) - base_y)
+                            for c in children
+                        ]
+                        text_runs.append(("".join(r[0] for r in runs), runs))
+                elif el.tag.endswith("text"):
+                    tspans = [sp for sp in el if sp.tag.endswith("tspan")]
+                    if tspans:
+                        runs = [
+                            (sp.text or "", float(sp.attrib.get("font-size", "14")), float(sp.attrib.get("dy", "0")))
+                            for sp in tspans
+                        ]
+                        text_runs.append(("".join(r[0] for r in runs), runs))
 
             by_full = dict(text_runs)
             self.assertIn("CCl3", by_full)

@@ -1,0 +1,13 @@
+{
+  "name": "dsh-plugin-chemsmith-shell",
+  "version": "0.9.2",
+  "description": "Thin DeepSeek Harness (Cordis) side-pane shell for the standalone ChemSmith chemistry workstation.",
+  "main": "index.js",
+  "license": "MIT",
+  "keywords": ["chemsmith", "chemistry", "chemdraw", "dsh", "cordis", "thin-shell"],
+  "chemsmithShell": {
+    "hostId": "dsh",
+    "hostName": "DeepSeek Harness",
+    "capabilities": ["ui.sidePane", "chat.sendMessage"]
+  }
+}

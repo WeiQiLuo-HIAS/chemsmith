@@ -74,7 +74,7 @@ python -m venv ~/.chemsmith-venv
   <VENV_PYTHON> -X utf8 -m chemsmith workbench <ops.json> -o <out.cdxml> --preset thesis_a4 --emit-doc
   <VENV_PYTHON> -X utf8 -m chemsmith prefs brief --preset slide_16_9
   ```
-- **自检命令**（`packs` 应输出 `"abbreviation_count": 81`，`mcp --selftest` 应输出 `"ok": true` 与 `"mcp_ok": true`）：
+- **自检命令**（`packs` 应输出 `"abbreviation_count": 85`，`mcp --selftest` 应输出 `"ok": true` 与 `"mcp_ok": true`）：
   ```bash
   <VENV_PYTHON> -X utf8 -m chemsmith packs
   <VENV_PYTHON> -X utf8 -m chemsmith mcp --selftest
@@ -107,4 +107,4 @@ python -m venv ~/.chemsmith-venv
    - 偏好哪种期刊或论文风格（`ACS` / `RSC` / `Angew` / `thesis_minimal` 纯化学极简黑白论文样式 / `thesis_clean` 论文紧致无框三线表与标准黑白记录本配图风格 / `presentation` 大字号组会汇报样式）？
 4. **科研核对提醒**：提醒用户出图与计量核算后在 ChemDraw 或 `record.md` 中核对一次手性构型、箭头指向、投料量与产率。
 
-日常画图指引与 7 大 MCP 工具分工见根目录 [`SKILL.md`](SKILL.md)，所有模板、样式、81 个标准缩写与 Workbench 代码积木原语可随时通过 `chem_catalog` 按需查阅；v0.5 架构说明见 [`docs/ARCHITECTURE_V05.md`](docs/ARCHITECTURE_V05.md)，零代码扩展包见 [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md)，版本记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+日常画图指引与 7 大 MCP 工具分工见根目录 [`SKILL.md`](SKILL.md)，所有模板、样式、85 个标准缩写与 Workbench 代码积木原语可随时通过 `chem_catalog` 按需查阅；v0.5 架构说明见 [`docs/ARCHITECTURE_V05.md`](docs/ARCHITECTURE_V05.md)，零代码扩展包见 [`docs/CUSTOM_PACKS.md`](docs/CUSTOM_PACKS.md)，版本记录见 [`CHANGELOG.md`](CHANGELOG.md)。

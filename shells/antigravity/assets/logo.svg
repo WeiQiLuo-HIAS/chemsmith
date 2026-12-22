@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="csBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#csBg)"/>
+  <polygon points="32,14 47,22.5 47,41.5 32,50 17,41.5 17,22.5" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="9.5" fill="none" stroke="#99f6e4" stroke-width="2.6" stroke-dasharray="14 6"/>
+  <circle cx="47" cy="22.5" r="3.4" fill="#fde047"/>
+  <circle cx="17" cy="41.5" r="3.4" fill="#ffffff"/>
+</svg>

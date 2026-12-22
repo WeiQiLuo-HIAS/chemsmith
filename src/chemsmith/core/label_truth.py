@@ -87,6 +87,28 @@ _HETERO_VAL_SHELLS: Dict[int, Tuple[int, ...]] = {
 }
 
 
+_CATALOG_ID_TOKEN_RE = re.compile(
+    r"^(?:"
+    r"[A-Za-z0-9]{1,8}-\d{2,}(?:-[A-Za-z0-9]+)*"  # C7B-0017, B2A-0046, A1-02, EXP-2025-01, S12-003
+    r"|\d{2,7}-\d{2}-\d"                          # CAS numbers like 68-12-2, 210537-32-9
+    r"|(?:CAS|LOT|CAT|SKU|EXP|BATCH|SAMPLE|ID|NO)[A-Za-z]*\d{2,}(?:-[A-Za-z0-9]+)*"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_catalog_or_id_token(token: str) -> bool:
+    """Return True if token looks like a lab inventory code, catalog/lot number, sample ID, or CAS number."""
+    t = str(token or "").strip("()[]{},.;:'\"#")
+    if not t:
+        return False
+    # Strip optional leading CJK inventory prefix such as 柜C7B-0017 / 货号A1-02
+    t_ascii = re.sub(r"^[\u4e00-\u9fff]+", "", t)
+    if not t_ascii:
+        return False
+    return bool(_CATALOG_ID_TOKEN_RE.match(t_ascii))
+
+
 def split_formula_segments(text: str) -> List[Tuple[str, str]]:
     """Split a chemical formula / CDXML Formula (face=96) string into (chunk, script) tuples.
 
@@ -97,6 +119,7 @@ def split_formula_segments(text: str) -> List[Tuple[str, str]]:
       - Trailing ionic charges (`BF4-`, `NH3+`, `H+`, `OH-`, `O2-`) -> `"super"`
       - Bracket & metal multivalent charges (`Cu2+`, `Fe3+`, `[PdCl4]2-`) -> `"super"`
       - Leading left-flipped anion charge (`-O2C`, `-O3S`) -> `"super"`
+      - Preserves lab catalog/inventory/sample/CAS IDs (e.g. `C7B-0017`, `EXP-2025-01`) verbatim.
     """
     if not text:
         return []
@@ -110,6 +133,15 @@ def split_formula_segments(text: str) -> List[Tuple[str, str]]:
             s0 -= 1
         e0 = idx
         while e0 < n and text[e0].isalnum():
+            e0 += 1
+        return text[s0:e0]
+
+    def _hyphen_tok_at(idx: int) -> str:
+        s0 = idx
+        while s0 > 0 and (text[s0 - 1].isalnum() or text[s0 - 1] == "-"):
+            s0 -= 1
+        e0 = idx
+        while e0 < n and (text[e0].isalnum() or text[e0] == "-"):
             e0 += 1
         return text[s0:e0]
 
@@ -159,7 +191,8 @@ def split_formula_segments(text: str) -> List[Tuple[str, str]]:
             # 1c. Formula subscript digit(s) after letter or closing delimiter
             if prev_ch and (prev_ch.isalpha() or prev_ch in ")]}"):
                 tok_w = _tok_word_at(i)
-                if not _FORMULA_SKIP_WORDS.match(tok_w):
+                full_htok = _hyphen_tok_at(i)
+                if not _FORMULA_SKIP_WORDS.match(tok_w) and not is_catalog_or_id_token(full_htok):
                     raw_parts.append((text[i:j], "sub"))
                     i = j
                     continue
@@ -569,10 +602,10 @@ def _charge_suffix(chg: int) -> str:
     if chg == 1:
         return "+"
     if chg == -1:
-        return "-"
+        return "−"
     if chg > 1:
         return f"{chg}+"
-    return f"{abs(chg)}-"
+    return f"{abs(chg)}−"
 
 
 def resolve_node_label(

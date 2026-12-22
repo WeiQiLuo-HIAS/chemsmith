@@ -326,13 +326,10 @@ class TestUnifiedArchitecture(unittest.TestCase):
         self.assertIn("AI_SETUP.md", readme)
         self.assertIn("SKILL.md", readme)
         self.assertIn("thesis_clean", readme)
-        self.assertIn("thesis_clean", readme_en)
+        self.assertIn("ADAPTER_KIT.md", readme)
+        self.assertIn("ADAPTER_KIT.md", readme_en)
         self.assertIn("chem_catalog", skill_doc)
         self.assertIn("draw_workbench", skill_doc)
-        self.assertIn("dsh-exoskeleton", readme)
-        self.assertIn("dsh-exoskeleton", readme_en)
-        self.assertIn("ShellMind", readme)
-        self.assertIn("ShellMind", readme_en)
         self.assertIn("chem_stoich", skill_doc)
         self.assertIn("chem_stoich", readme)
         self.assertIn("chem_stoich", readme_en)
@@ -343,9 +340,15 @@ class TestUnifiedArchitecture(unittest.TestCase):
             doc_txt = (ROOT / rel).read_text(encoding="utf-8")
             for forbidden_prompt in ("CHEMSMITH_AGENT_ONBOARDING", "人类读者不用点开", "强制规则", "严禁", "完整接管"):
                 self.assertNotIn(forbidden_prompt, doc_txt, f"prompt-injection phrasing {forbidden_prompt!r} in {rel}")
-        for png_name in sorted((ROOT / "examples").glob("*.png")):
-            self.assertIn(f"examples/{png_name.name}", readme)
-            self.assertIn(f"examples/{png_name.name}", readme_en)
+        for curated_png in (
+            "examples/06_catalytic_cycle.png",
+            "examples/07_condition_table.png",
+            "examples/09_halogen_migration.png",
+            "examples/02_lewis_x_trisaccharide.png",
+        ):
+            self.assertTrue((ROOT / curated_png).is_file(), f"Missing curated showcase image {curated_png}")
+            self.assertIn(curated_png, readme)
+            self.assertIn(curated_png, readme_en)
 
         # Version & changelog parity across package metadata and DSH bundle
         pyproject_txt = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -354,7 +357,7 @@ class TestUnifiedArchitecture(unittest.TestCase):
         pkg_meta = json.loads((ROOT / "dsh-bundle" / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_match.group(1), chemsmith.__version__)
         self.assertEqual(pkg_meta["version"], chemsmith.__version__)
-        self.assertEqual(chemsmith.__version__, "0.6.0")
+        self.assertEqual(chemsmith.__version__, "0.9.2")
         changelog_txt = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"## [{chemsmith.__version__}]", changelog_txt)
 

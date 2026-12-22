@@ -18,6 +18,7 @@ from ..core.sugar_truth import SUGAR_TRUTH_TABLE, compile_sugar_spec, parse_suga
 from ..io.cdxml_writer import scene_to_cdxml_text
 from ..layout import assemble_scene
 from ..layout.models import summarize_molecule_scaffolds
+from .kernel import collect_attached_subtree, ray_exit_bbox, solve_subtree_discrete_swing
 from .rich import (
     ColorTable,
     RichSpan,
@@ -348,6 +349,16 @@ _NAMED_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "smiles": "F[N+]12CC[N+](CCl)(CC1)CC2",
         "clear_c1": False,
         "strip_if_unprotected": False,
+        "post_rotate_deg": 90.0,
+        "default_counterion": "2BF4-",
+    },
+    "selectfluor_3d": {
+        "custom_builder": "selectfluor_3d",
+        "default_counterion": "2BF4-",
+    },
+    "selectfluor_persp": {"alias": "selectfluor_3d"},
+    "dabco_3d": {
+        "custom_builder": "dabco_3d",
     },
 }
 
@@ -464,6 +475,31 @@ def _parse_xy(s: Optional[str]) -> Tuple[float, float]:
         return (0.0, 0.0)
     parts = s.strip().split()
     return (float(parts[0]), float(parts[1]))
+
+
+_PEPTIDE_AA3_MAP: Dict[str, str] = {
+    "gly": "G", "ala": "A", "val": "V", "leu": "L", "ile": "I",
+    "pro": "P", "phe": "F", "tyr": "Y", "trp": "W", "ser": "S",
+    "thr": "T", "cys": "C", "met": "M", "asn": "N", "gln": "Q",
+    "asp": "D", "glu": "E", "lys": "K", "arg": "R", "his": "H",
+}
+
+
+def _try_peptide_sequence_to_smiles(spec: str) -> Optional[str]:
+    """Convert standard hyphenated 3-letter peptide sequences (e.g. 'Ala-Gly-Phe-Ser') to stereo SMILES."""
+    raw = str(spec or "").strip()
+    if "-" not in raw:
+        return None
+    tokens = [t.strip() for t in raw.split("-") if t.strip()]
+    if len(tokens) < 2:
+        return None
+    if not all(t.lower() in _PEPTIDE_AA3_MAP for t in tokens):
+        return None
+    seq1 = "".join(_PEPTIDE_AA3_MAP[t.lower()] for t in tokens)
+    rd_pep = Chem.MolFromSequence(seq1)
+    if rd_pep is None:
+        return None
+    return Chem.MolToSmiles(rd_pep, isomericSmiles=True)
 
 
 def _shift_xml_subtree(el: ET.Element, dx: float, dy: float) -> None:
@@ -727,6 +763,11 @@ class Mol:
         explicit_heteroatom_me: bool = False,
         anhydride_shorthand: Optional[Union[str, bool]] = None,
         skeleton_color: Optional[str] = None,
+        view_3d: Any = None,
+        azimuth_deg: Optional[float] = None,
+        elevation_deg: Optional[float] = None,
+        roll_deg: Optional[float] = None,
+        perspective: Optional[float] = None,
         **kwargs: Any,
     ) -> "Mol":
         """Stamp any molecule from a SMILES string, named template, or sugar_truth name/spec into a live editable Mol."""
@@ -817,7 +858,28 @@ class Mol:
                     if conformer != "auto":
                         eff_sugar_spec["conformer"] = conformer
                 else:
-                    raw_smi = str(smiles_or_template)
+                    pep_smi = _try_peptide_sequence_to_smiles(str(smiles_or_template))
+                    if pep_smi is not None:
+                        raw_smi = pep_smi
+                    else:
+                        cand_txt = str(smiles_or_template)
+                        from rdkit import Chem as _Chem, RDLogger as _RDLogger
+
+                        _RDLogger.DisableLog("rdApp.error")
+                        try:
+                            _is_smi = _Chem.MolFromSmiles(cand_txt) is not None
+                        finally:
+                            _RDLogger.EnableLog("rdApp.error")
+                        if not _is_smi:
+                            try:
+                                from ..chem_name import name_to_structure
+
+                                _nm_res = name_to_structure(cand_txt, allow_online=False)
+                                raw_smi = _nm_res["smiles"] if _nm_res.get("ok") else cand_txt
+                            except Exception:
+                                raw_smi = cand_txt
+                        else:
+                            raw_smi = cand_txt
 
         eff_conformer = conformer
         eff_oxo_conf = oxocarbenium_conformer
@@ -845,12 +907,108 @@ class Mol:
                 }
                 if counterion:
                     gh_spec_built["counterion"] = str(counterion)
-            else:
+            elif "smiles" in tpl_spec:
                 raw_smi = tpl_spec["smiles"]
             if eff_conformer == "auto" and "conformer" in tpl_spec:
                 eff_conformer = tpl_spec["conformer"]
             if eff_oxo_conf == "auto" and "oxocarbenium_conformer" in tpl_spec:
                 eff_oxo_conf = tpl_spec["oxocarbenium_conformer"]
+
+        if tpl_spec is not None and tpl_spec.get("custom_builder") in ("selectfluor_3d", "dabco_3d"):
+            # Classic 3D oblique-perspective bicyclo[2.2.2] cage (DABCO / Selectfluor):
+            # three strictly parallel-projected ethyl bridges, front vertical bridge crossing over
+            # back-left bridge with native CDXML CrossingBonds halo, clean separate '+' charges.
+            is_sf = tpl_spec["custom_builder"] == "selectfluor_3d"
+            col_c = normalize_hex_color(skeleton_color or "#000000")
+            bl_c = float(kwargs.get("bond_length", _DEFAULT_BL))
+            lsz_c = float(kwargs.get("label_size", 14.0))
+            nd_map: Dict[str, Dict[str, Any]] = {}
+            bd_list: List[Dict[str, Any]] = []
+            decs_c: List[Dict[str, Any]] = []
+
+            def _mk_nd(nid: str, ux: float, uy: float, el: int, lbl: str = "", chg: int = 0) -> None:
+                nd_d: Dict[str, Any] = {
+                    "id": nid,
+                    "x": round(ux * bl_c, 2),
+                    "y": round(uy * bl_c, 2),
+                    "element": el,
+                    "color": col_c,
+                    "node_type": "Element",
+                    "charge": chg,
+                    "isotope": 0,
+                    "radical": 0,
+                    "num_hydrogens": 0 if lbl else None,
+                    "label_size": lsz_c,
+                    "label_just": "Center",
+                    "label_offset": None,
+                    "label_spans": [RichSpan(lbl, color=col_c, size=lsz_c)] if lbl else None,
+                }
+                nd_map[nid] = nd_d
+
+            # 3D oblique cage coordinates in BL units (back-upper N_b, front-lower N_f)
+            # Keep generous horizontal clearance between front vertical bridge (-0.26) and upper N (+0.34)
+            # so the back-left horizontal bridge displays a crisp visible dash cleanly into N with zero dot slivers.
+            _mk_nd("101", 0.34, -0.30, 7, "N", chg=1 if is_sf else 0)
+            _mk_nd("102", -0.26, 0.48, 7, "N", chg=1 if is_sf else 0)
+            _mk_nd("103", -0.78, -0.08, 6)   # back-left C
+            _mk_nd("104", -1.20, 0.72, 6)    # front-left C
+            _mk_nd("105", 1.24, -0.04, 6)    # back-right C
+            _mk_nd("106", 0.74, 0.74, 6)     # front-right C
+            _mk_nd("107", 0.34, -1.26, 6)    # top-back apex C
+            _mk_nd("108", -0.26, -0.46, 6)   # top-front shoulder C
+
+            # Bonds (b_back_left=201 crossed under b_front_vert=209)
+            bd_list.extend([
+                {"id": "201", "b": "101", "e": "103", "order": "1", "color": col_c, "z": 1, "crossing_bonds": ["209"], "is_markush": False},
+                {"id": "202", "b": "103", "e": "104", "order": "1", "color": col_c, "z": 2, "crossing_bonds": [], "is_markush": False},
+                {"id": "203", "b": "104", "e": "102", "order": "1", "color": col_c, "z": 3, "crossing_bonds": [], "is_markush": False},
+                {"id": "204", "b": "101", "e": "105", "order": "1", "color": col_c, "z": 2, "crossing_bonds": [], "is_markush": False},
+                {"id": "205", "b": "105", "e": "106", "order": "1", "color": col_c, "z": 2, "crossing_bonds": [], "is_markush": False},
+                {"id": "206", "b": "106", "e": "102", "order": "1", "color": col_c, "z": 3, "crossing_bonds": [], "is_markush": False},
+                {"id": "207", "b": "101", "e": "107", "order": "1", "color": col_c, "z": 4, "crossing_bonds": [], "is_markush": False},
+                {"id": "208", "b": "107", "e": "108", "order": "1", "color": col_c, "z": 6, "crossing_bonds": [], "is_markush": False},
+                {"id": "209", "b": "108", "e": "102", "order": "1", "color": col_c, "z": 10, "crossing_bonds": ["201"], "is_markush": False},
+            ])
+            if is_sf:
+                _mk_nd("109", 0.88, -0.94, 6)          # CH2
+                _mk_nd("110", 1.72, -0.72, 17, "Cl")   # Cl
+                _mk_nd("111", -0.46, 1.38, 9, "F")     # F
+                bd_list.extend([
+                    {"id": "210", "b": "101", "e": "109", "order": "1", "color": col_c, "z": 4, "crossing_bonds": [], "is_markush": False},
+                    {"id": "211", "b": "109", "e": "110", "order": "1", "color": col_c, "z": 4, "crossing_bonds": [], "is_markush": False},
+                    {"id": "212", "b": "102", "e": "111", "order": "1", "color": col_c, "z": 4, "crossing_bonds": [], "is_markush": False},
+                ])
+                # Crisp standalone '+' formal charges tucked cleanly beside both bridgehead nitrogens
+                plus_sz = round(lsz_c * 0.92, 1)
+                decs_c.append({"kind": "text_symbol", "subtype": "charge_plus", "x": round(0.76 * bl_c, 2), "y": round(-0.24 * bl_c, 2), "text": "+", "just": "Center", "size": plus_sz, "bold": True, "color": col_c})
+                decs_c.append({"kind": "text_symbol", "subtype": "charge_plus", "x": round(0.28 * bl_c, 2), "y": round(0.32 * bl_c, 2), "text": "+", "just": "Center", "size": plus_sz, "bold": True, "color": col_c})
+
+            mol = cls(
+                nodes=nd_map,
+                bonds=bd_list,
+                decorations=decs_c,
+                bond_length=bl_c,
+                label_size=lsz_c,
+                style_pack=style_pack,
+            )
+            eff_ci = counterion if counterion is not None else tpl_spec.get("default_counterion")
+            if eff_ci is not None and str(eff_ci).strip():
+                _, _, x1_ci, y1_ci = mol.visual_bbox()
+                mol._decorations.append(
+                    {
+                        "kind": "text_symbol",
+                        "subtype": "counterion",
+                        "x": round(0.32 * bl_c, 2),
+                        "y": round(1.52 * bl_c, 2),
+                        "text": str(eff_ci).strip(),
+                        "just": "Left",
+                        "size": max(9.5, round(lsz_c * 0.90, 1)),
+                        "bold": False,
+                        "rich": True,
+                        "color": col_c,
+                    }
+                )
+            return mol
 
         if gh_spec_built is not None:
             ir = ir_from_generic_haworth(gh_spec_built)
@@ -861,6 +1019,53 @@ class Mol:
         else:
             if not raw_smi:
                 raise ValueError("Mol.stamp requires a SMILES string, named template, or sugar_spec.")
+            # Universal 3D cage / bridged-ring perspective projection engine (works for ANY SMILES!)
+            from ..projection_3d import parse_view_3d_spec, project_smiles_to_3d_mol_data
+
+            v3d_cfg = parse_view_3d_spec(
+                view_3d,
+                azimuth_deg=azimuth_deg,
+                elevation_deg=elevation_deg,
+                roll_deg=roll_deg,
+                perspective=perspective,
+            )
+            if v3d_cfg is not None:
+                bl_3d_p = float(kwargs.get("bond_length", _DEFAULT_BL))
+                lsz_3d_p = float(kwargs.get("label_size", 14.0))
+                col_3d_p = normalize_hex_color(skeleton_color or "#000000")
+                proj = project_smiles_to_3d_mol_data(
+                    str(raw_smi),
+                    bond_length=bl_3d_p,
+                    label_size=lsz_3d_p,
+                    color=col_3d_p,
+                    view_3d=v3d_cfg,
+                )
+                mol_p = cls(
+                    nodes=proj["nodes"],
+                    bonds=proj["bonds"],
+                    decorations=proj["decorations"],
+                    bond_length=bl_3d_p,
+                    label_size=lsz_3d_p,
+                    style_pack=style_pack,
+                )
+                eff_ci_p = counterion if counterion is not None else (tpl_spec.get("default_counterion") if tpl_spec else None)
+                if eff_ci_p is not None and str(eff_ci_p).strip():
+                    _, _, x1_p, y1_p = mol_p.visual_bbox()
+                    mol_p._decorations.append(
+                        {
+                            "kind": "text_symbol",
+                            "subtype": "counterion",
+                            "x": round(x1_p - 0.15 * bl_3d_p, 2),
+                            "y": round(y1_p + 0.18 * bl_3d_p, 2),
+                            "text": str(eff_ci_p).strip(),
+                            "just": "Left",
+                            "size": max(9.5, round(lsz_3d_p * 0.90, 1)),
+                            "bold": False,
+                            "rich": True,
+                            "color": col_3d_p,
+                        }
+                    )
+                return mol_p
             ir = ir_from_smiles(str(raw_smi))
             if (
                 tpl_spec is None
@@ -955,6 +1160,18 @@ class Mol:
             asm_keys = list(m_asm.nodes.keys())
             if len(xml_nids) == len(asm_keys):
                 asm_to_xml = dict(zip(asm_keys, xml_nids))
+                # Register stable SMILES-order ('smi:1'..) & SMILES atom-map ('map:1', ':1') anchors
+                # so atom references never drift across rotations, flips, or bond-length edits.
+                for smi_idx, a_ir in enumerate(getattr(ir, "atoms", ()) or (), start=1):
+                    x_nid = asm_to_xml.get(getattr(a_ir, "id", ""))
+                    if not x_nid:
+                        continue
+                    exact_role_ids[f"smi:{smi_idx}"] = x_nid
+                    a_role = str(getattr(a_ir, "role", "") or "").strip()
+                    if a_role:
+                        exact_role_ids[a_role] = x_nid
+                        if a_role.startswith("map:") and a_role[4:]:
+                            exact_role_ids[f":{a_role[4:]}"] = x_nid
                 for sm in getattr(m_asm, "scaffold_matches", ()) or ():
                     pk = str(getattr(sm, "plugin_name", "") or "").lower()
                     if pk in ("pyranose", "furanose"):
@@ -1163,6 +1380,8 @@ class Mol:
                 post_dec = tpl_spec.get("post_decorate")
                 if isinstance(post_dec, (tuple, list)) and len(post_dec) >= 2:
                     mol.decorate(str(post_dec[0]), str(post_dec[1]))
+                if tpl_spec.get("post_rotate_deg"):
+                    mol.rotate(float(tpl_spec["post_rotate_deg"]))
             elif not is_generic_haworth_tpl:
                 if protect and not sugar_pg_applied:
                     p_str = str(protect).strip()
@@ -1180,8 +1399,68 @@ class Mol:
                     mol.attach("C1", str(c1).strip(), dir=c1_dir)
             if skeleton_color:
                 mol._apply_recolor(str(skeleton_color), sites=None)
+            # Attach salt counterion label (e.g. '2BF4-', 'PF6-', 'OTf-') on lower-right for non-generic-haworth mols
+            eff_ci = counterion
+            if eff_ci is None and tpl_spec is not None and not is_generic_haworth_tpl:
+                eff_ci = tpl_spec.get("default_counterion")
+            if eff_ci is not None and str(eff_ci).strip() and not is_generic_haworth_tpl:
+                x0_ci, y0_ci, x1_ci, y1_ci = mol.visual_bbox()
+                ci_col = normalize_hex_color(skeleton_color or mol.dominant_color())
+                ci_sz = max(9.5, round(lsz * 0.90, 1))
+                mol._decorations.append(
+                    {
+                        "kind": "text_symbol",
+                        "subtype": "counterion",
+                        "x": x1_ci + 0.22 * bl,
+                        "y": y1_ci - 0.08 * bl,
+                        "text": str(eff_ci).strip(),
+                        "just": "Left",
+                        "size": ci_sz,
+                        "bold": False,
+                        "rich": True,
+                        "color": ci_col,
+                    }
+                )
         finally:
             mol._replaying = False
+
+        # Enforce uniform median bond length on plain 2D SMILES when RDKit produces extreme macrocycle/bicyclic scale blowup,
+        # while strictly preserving 3D chair/furanose perspective conformers and intentional label_bond_compensation.
+        has_3d_conf = bool(
+            conformer
+            or oxocarbenium_conformer
+            or (mol._scaffold_summary and any(s.get("conformer") for s in mol._scaffold_summary))
+        )
+        has_comp = bool(kwargs.get("label_bond_compensation"))
+        if tpl_spec is None and eff_sugar_spec is None and not is_generic_haworth_tpl and not has_3d_conf and not has_comp and len(mol._bonds) >= 2:
+            b_lens = []
+            for bd_n in mol._bonds:
+                nu_n = mol._nodes.get(str(bd_n.get("b", "")))
+                nv_n = mol._nodes.get(str(bd_n.get("e", "")))
+                if nu_n is not None and nv_n is not None:
+                    dl_n = math.hypot(float(nv_n["x"]) - float(nu_n["x"]), float(nv_n["y"]) - float(nu_n["y"]))
+                    if dl_n > 1e-3:
+                        b_lens.append(dl_n)
+            if b_lens:
+                b_lens.sort()
+                med_bl = b_lens[len(b_lens) // 2]
+                if med_bl > 1e-3 and (med_bl > bl * 1.22 or med_bl < bl * 0.72):
+                    sc_n = bl / med_bl
+                    cx_n = sum(float(n["x"]) for n in mol._nodes.values()) / float(len(mol._nodes))
+                    cy_n = sum(float(n["y"]) for n in mol._nodes.values()) / float(len(mol._nodes))
+                    for nd_n in mol._nodes.values():
+                        nd_n["x"] = cx_n + (float(nd_n["x"]) - cx_n) * sc_n
+                        nd_n["y"] = cy_n + (float(nd_n["y"]) - cy_n) * sc_n
+                    for dec_n in mol._decorations:
+                        if "x" in dec_n:
+                            dec_n["x"] = cx_n + (float(dec_n["x"]) - cx_n) * sc_n
+                        if "y" in dec_n:
+                            dec_n["y"] = cy_n + (float(dec_n["y"]) - cy_n) * sc_n
+                        if "points" in dec_n and isinstance(dec_n["points"], list):
+                            dec_n["points"] = [
+                                (cx_n + (float(px) - cx_n) * sc_n, cy_n + (float(py) - cy_n) * sc_n)
+                                for px, py in dec_n["points"]
+                            ]
 
         return mol
 
@@ -1406,11 +1685,16 @@ class Mol:
             keys = list(self._nodes.keys())
             if 0 <= idx < len(keys):
                 return keys[idx]
+        # Match dummy atom explicitly when querying '*' or 'R' placeholder
+        if s in ("*", "[*]"):
+            for nid, nd in self._nodes.items():
+                if int(nd.get("element", 6)) == 0 or _plain_text_of_spans(nd.get("label_spans")) == "*":
+                    return nid
         # Match by node label text (supporting plain or markup forms like 'R3' and 'R^3')
         s_plain = re.sub(r"[_^{}*]", "", s)
         for nid, nd in self._nodes.items():
             ptxt = _plain_text_of_spans(nd.get("label_spans"))
-            if ptxt and (ptxt == s or ptxt == s_plain):
+            if ptxt and (ptxt == s or (s_plain and ptxt == s_plain)):
                 return nid
         # Match by unique element symbol
         el_hits = [nid for nid, nd in self._nodes.items() if _element_symbol(nd["element"]) == s]
@@ -2276,9 +2560,22 @@ class Mol:
             eff_just = str(just).strip().capitalize() if just else (nd.get("label_just") or "Left")
             nd["node_type"] = "GenericNickname"
             nd["element"] = 0
+            nd["charge"] = 0
+            nd["radical"] = 0
             nd["num_h"] = None
             nd["inner_fragment"] = None
             nd["color"] = col_hex
+            # Clear stale radical/charge symbol decorations attached to the replaced node
+            if self._decorations:
+                nx_old, ny_old = float(nd.get("x", 0.0)), float(nd.get("y", 0.0))
+                sym_r = max(12.0, 0.72 * float(self.bond_length or 25.2))
+                self._decorations = [
+                    d for d in self._decorations
+                    if not (
+                        d.get("kind") == "symbol"
+                        and math.hypot(float(d.get("x", 0.0)) - nx_old, float(d.get("y", 0.0)) - ny_old) <= sym_r
+                    )
+                ]
             nd["label_just"] = eff_just
             nd["label_size"] = sz
             nd["label_spans"] = parse_workbench_text(
@@ -2288,6 +2585,8 @@ class Mol:
                 auto_chem=True,
             )
             nd["label_offset"] = _label_anchor_offset(eff_just, sz)
+            if just is None:
+                self._auto_orient_node_label(nid)
         self._record_edit(
             "set_label",
             (site_or_text, new_text),
@@ -2355,6 +2654,98 @@ class Mol:
             (site_or_text, eff_just),
             {"auto_flip_text": bool(auto_flip_text), "all_matches": bool(all_matches)},
         )
+        return self
+
+    def swap_substituents(
+        self,
+        sub_a: str,
+        sub_b: str,
+        *,
+        center: Optional[str] = None,
+    ) -> "Mol":
+        """Swap the spatial bond directions of two acyclic single-bonded substituents attached to the same center atom.
+
+        Rotates each substituent subtree (plus any cap/symbol decorations anchored on its atoms) cleanly
+        around the shared center atom while preserving exact bond lengths, internal angles, and chemical
+        connectivity, and refreshes terminal label orientation automatically.
+        """
+        nid_a = self._resolve_site_id(str(sub_a))
+        nid_b = self._resolve_site_id(str(sub_b))
+        if nid_a == nid_b:
+            return self
+        adj = self._adj_map()
+        if center is not None:
+            cid = self._resolve_site_id(str(center))
+        else:
+            nbs_a = {nb for nb, _ in adj.get(nid_a, [])}
+            nbs_b = {nb for nb, _ in adj.get(nid_b, [])}
+            common = [n for n in nbs_a & nbs_b if n in self._nodes]
+            if not common:
+                raise ValueError(
+                    f"Substituents '{sub_a}' ({nid_a}) and '{sub_b}' ({nid_b}) do not share a common parent atom."
+                )
+            cid = common[0]
+
+        sub_set_a = collect_attached_subtree(self._nodes, self._bonds, cid, nid_a)
+        sub_set_b = collect_attached_subtree(self._nodes, self._bonds, cid, nid_b)
+        if not sub_set_a or not sub_set_b:
+            raise ValueError(
+                f"Cannot swap cyclic/ring bonds around center atom '{cid}'; both branches must be acyclic substituents."
+            )
+        if sub_set_a & sub_set_b:
+            raise ValueError(f"Subtrees for '{sub_a}' and '{sub_b}' share a ring and cannot be swapped.")
+
+        cx_p, cy_p = float(self._nodes[cid]["x"]), float(self._nodes[cid]["y"])
+        ang_a = math.atan2(float(self._nodes[nid_a]["y"]) - cy_p, float(self._nodes[nid_a]["x"]) - cx_p)
+        ang_b = math.atan2(float(self._nodes[nid_b]["y"]) - cy_p, float(self._nodes[nid_b]["x"]) - cx_p)
+
+        def _collect_decos_for(nids: Set[str]) -> List[Dict[str, Any]]:
+            # Match cap_shape / symbol decorations whose center lies near any atom in nids
+            picked: List[Dict[str, Any]] = []
+            max_r = max(16.0, 0.85 * float(self.bond_length or _DEFAULT_BL))
+            for dec in self._decorations:
+                if dec.get("kind") not in ("cap_shape", "symbol"):
+                    continue
+                dx_d, dy_d = float(dec.get("x", 0.0)), float(dec.get("y", 0.0))
+                # Pick nearest atom in the entire molecule; assign decoration if its nearest atom is in nids
+                best_n = min(
+                    self._nodes.keys(),
+                    key=lambda k: math.hypot(float(self._nodes[k]["x"]) - dx_d, float(self._nodes[k]["y"]) - dy_d),
+                )
+                if best_n in nids:
+                    d_min = math.hypot(float(self._nodes[best_n]["x"]) - dx_d, float(self._nodes[best_n]["y"]) - dy_d)
+                    if d_min <= max_r:
+                        picked.append(dec)
+            return picked
+
+        decos_a = _collect_decos_for(sub_set_a)
+        decos_b = _collect_decos_for(sub_set_b)
+
+        def _rot_branch(nids: Set[str], decos: List[Dict[str, Any]], d_rad: float) -> None:
+            ca, sa = math.cos(d_rad), math.sin(d_rad)
+            for n_i in nids:
+                nd = self._nodes[n_i]
+                rx, ry = float(nd["x"]) - cx_p, float(nd["y"]) - cy_p
+                nd["x"] = cx_p + rx * ca - ry * sa
+                nd["y"] = cy_p + rx * sa + ry * ca
+            for dec in decos:
+                rx, ry = float(dec["x"]) - cx_p, float(dec["y"]) - cy_p
+                dec["x"] = cx_p + rx * ca - ry * sa
+                dec["y"] = cy_p + rx * sa + ry * ca
+                if "x2" in dec and "y2" in dec:
+                    rx2, ry2 = float(dec["x2"]) - cx_p, float(dec["y2"]) - cy_p
+                    dec["x2"] = cx_p + rx2 * ca - ry2 * sa
+                    dec["y2"] = cy_p + rx2 * sa + ry2 * ca
+
+        _rot_branch(sub_set_a, decos_a, ang_b - ang_a)
+        _rot_branch(sub_set_b, decos_b, ang_a - ang_b)
+
+        # Refresh auto label orientation on moved labeled atoms
+        for n_i in sub_set_a | sub_set_b:
+            if self._nodes[n_i].get("label_spans"):
+                self._auto_orient_node_label(n_i)
+        self._stamp_recipe = None
+        self._record_edit("swap_substituents", (sub_a, sub_b), {"center": center})
         return self
 
     def swap_group(
@@ -2723,16 +3114,19 @@ class Mol:
                     }
                 )
             else:
-                self._decorations.append(
-                    {
-                        "kind": "highlight",
-                        "x": nd["x"],
-                        "y": nd["y"],
-                        "radius": r_px,
-                        "color": hl_col,
-                        "opacity": op_v,
-                    }
-                )
+                hl_dec: Dict[str, Any] = {
+                    "kind": "highlight",
+                    "x": nd["x"],
+                    "y": nd["y"],
+                    "radius": r_px,
+                    "color": hl_col,
+                    "opacity": op_v,
+                }
+                if st_col:
+                    hl_dec["stroke"] = st_col
+                    hl_dec["line_width"] = float(line_width)
+                    hl_dec["dashed"] = bool(dashed)
+                self._decorations.append(hl_dec)
         return self
 
     def cap(
@@ -2755,6 +3149,7 @@ class Mol:
         label_size: Optional[float] = None,
         label_bold: bool = True,
         flip_c6: bool = False,
+        replace_end_id: Optional[str] = None,
     ) -> "Mol":
         """Seamlessly cap a covalent bond endpoint with a 3D shaded sphere, resin bead, capsule, or geometric placeholder."""
         self._record_edit(
@@ -2809,6 +3204,8 @@ class Mol:
         sh_k = str(shape or "sphere").strip().lower().replace("-", "_")
         if sh_k == "pill":
             sh_k = "capsule"
+        elif sh_k in ("flat", "flat_circle", "solid_circle", "dot", "disc", "disk"):
+            sh_k = "circle"
         if color is None:
             eff_col = "#CBD5E1" if sh_k == "resin" else "#E6D5F7"
         else:
@@ -2859,39 +3256,95 @@ class Mol:
         cap_cx = src_nd["x"] + ux_c * (bl_px + edge_dist)
         cap_cy = src_nd["y"] + uy_c * (bl_px + edge_dist)
 
-        end_nid = self._alloc_id()
-        self._nodes[end_nid] = {
-            "id": end_nid,
-            "x": end_x,
-            "y": end_y,
-            "element": 6,
-            "charge": 0,
-            "isotope": 0,
-            "num_h": 0,
-            "radical": 0,
-            "color": b_col,
-            "node_type": "Element",
-            "label_just": "",
-            "label_display": "",
-            "label_spans": None,
-            "label_size": self.label_size,
-            "label_offset": None,
-            "inner_fragment": None,
-        }
-        self._bonds.append(
-            {
-                "id": self._alloc_id(),
-                "b": src_id,
-                "e": end_nid,
-                "order": "1",
-                "display": eff_disp,
-                "double_position": "",
+        if replace_end_id is not None and str(replace_end_id) in self._nodes:
+            # In-place replacement of an existing terminal atom: strictly preserves 1-based node ordering!
+            end_nid = str(replace_end_id)
+            nd_rep = self._nodes[end_nid]
+            old_rx, old_ry = float(nd_rep.get("x", 0.0)), float(nd_rep.get("y", 0.0))
+            if self._decorations:
+                sym_r = max(12.0, 0.72 * float(self.bond_length or 25.2))
+                self._decorations = [
+                    d for d in self._decorations
+                    if not (
+                        d.get("kind") == "symbol"
+                        and math.hypot(float(d.get("x", 0.0)) - old_rx, float(d.get("y", 0.0)) - old_ry) <= sym_r
+                    )
+                ]
+            nd_rep["x"] = end_x
+            nd_rep["y"] = end_y
+            nd_rep["element"] = 6
+            nd_rep["charge"] = 0
+            nd_rep["isotope"] = 0
+            nd_rep["num_h"] = 0
+            nd_rep["radical"] = 0
+            nd_rep["color"] = b_col
+            nd_rep["node_type"] = "Element"
+            nd_rep["label_just"] = ""
+            nd_rep["label_display"] = ""
+            nd_rep["label_spans"] = None
+            nd_rep["label_offset"] = None
+            nd_rep["inner_fragment"] = None
+            # Reuse existing connecting bond between src_id and end_nid (update display & color)
+            reused_b = None
+            for bd_ex in self._bonds:
+                if {str(bd_ex.get("b")), str(bd_ex.get("e"))} == {src_id, end_nid}:
+                    reused_b = bd_ex
+                    break
+            if reused_b is not None:
+                reused_b["b"] = src_id
+                reused_b["e"] = end_nid
+                reused_b["order"] = "1"
+                reused_b["display"] = eff_disp
+                reused_b["color"] = b_col
+            else:
+                self._bonds.append(
+                    {
+                        "id": self._alloc_id(),
+                        "b": src_id,
+                        "e": end_nid,
+                        "order": "1",
+                        "display": eff_disp,
+                        "double_position": "",
+                        "color": b_col,
+                        "z": 5,
+                        "crossing_bonds": [],
+                        "is_markush": False,
+                    }
+                )
+        else:
+            end_nid = self._alloc_id()
+            self._nodes[end_nid] = {
+                "id": end_nid,
+                "x": end_x,
+                "y": end_y,
+                "element": 6,
+                "charge": 0,
+                "isotope": 0,
+                "num_h": 0,
+                "radical": 0,
                 "color": b_col,
-                "z": 5,
-                "crossing_bonds": [],
-                "is_markush": False,
+                "node_type": "Element",
+                "label_just": "",
+                "label_display": "",
+                "label_spans": None,
+                "label_size": self.label_size,
+                "label_offset": None,
+                "inner_fragment": None,
             }
-        )
+            self._bonds.append(
+                {
+                    "id": self._alloc_id(),
+                    "b": src_id,
+                    "e": end_nid,
+                    "order": "1",
+                    "display": eff_disp,
+                    "double_position": "",
+                    "color": b_col,
+                    "z": 5,
+                    "crossing_bonds": [],
+                    "is_markush": False,
+                }
+            )
         self._decorations.append(
             {
                 "kind": "cap_shape",
@@ -2942,9 +3395,13 @@ class Mol:
         col_hex = normalize_hex_color(color)
         btype = "Round" if str(style or "square").strip().lower().startswith("r") else "Square"
         cut_bonds: List[Tuple[str, str]] = []
+        in_set: Set[str] = set()
         if bonds_or_sites and isinstance(bonds_or_sites[0], (list, tuple)) and len(bonds_or_sites[0]) == 2:
             for pair in bonds_or_sites:
-                cut_bonds.append((self._resolve_site_id(str(pair[0])), self._resolve_site_id(str(pair[1]))))
+                u_p = self._resolve_site_id(str(pair[0]))
+                v_p = self._resolve_site_id(str(pair[1]))
+                cut_bonds.append((u_p, v_p))
+                in_set.add(v_p)
         else:
             # Resolve atom subset and find all bonds crossing from inside to outside
             in_set = {self._resolve_site_id(str(s)) for s in bonds_or_sites}
@@ -2959,6 +3416,10 @@ class Mol:
 
         if not cut_bonds:
             return self
+
+        grp_key = f"bg_{len(self._decorations)}"
+        sub_s_meta = str(subscript or "n").strip()
+        inner_atoms_list = sorted(in_set)
 
         eff_h_bl = float(height_bl) if height_bl is not None else (0.72 if len(cut_bonds) == 1 else 1.15)
         eff_lip = float(lip_size) if lip_size is not None else (16.0 if (btype == "Round" and len(cut_bonds) == 1) else (34.0 if btype == "Round" else 65.0))
@@ -2986,7 +3447,7 @@ class Mol:
             rx2, ry2 = p_right[0] - nx_b * half_h, p_right[1] - ny_b * half_h
             if -(ry2 - ry1) * (-ux_b) + (rx2 - rx1) * (-uy_b) < 0:
                 rx1, ry1, rx2, ry2 = rx2, ry2, rx1, ry1
-            for bx1, by1, bx2, by2 in ((lx1, ly1, lx2, ly2), (rx1, ry1, rx2, ry2)):
+            for idx_b, (bx1, by1, bx2, by2) in enumerate(((lx1, ly1, lx2, ly2), (rx1, ry1, rx2, ry2))):
                 self._decorations.append(
                     {
                         "kind": "bracket",
@@ -2998,6 +3459,11 @@ class Mol:
                         "lip_size": eff_lip,
                         "line_width": float(line_width),
                         "color": col_hex,
+                        "group_key": grp_key,
+                        "cut_bond": (u, v),
+                        "inner_atom": v if idx_b == 0 else u,
+                        "inner_atoms": inner_atoms_list,
+                        "subscript": sub_s_meta,
                     }
                 )
             r_bot = (rx1, ry1) if ry1 >= ry2 else (rx2, ry2)
@@ -3037,6 +3503,11 @@ class Mol:
                         "lip_size": eff_lip,
                         "line_width": float(line_width),
                         "color": col_hex,
+                        "group_key": grp_key,
+                        "cut_bond": (u, v),
+                        "inner_atom": v,
+                        "inner_atoms": inner_atoms_list,
+                        "subscript": sub_s_meta,
                     }
                 )
                 bot_pt = (bx1, by1) if by1 >= by2 else (bx2, by2)
@@ -3245,6 +3716,8 @@ class Mol:
             "bold": "Bold",
             "dashed": "Dash",
             "dash": "Dash",
+            "dotted": "Dot",
+            "dot": "Dot",
             "dative": "Dative",
             "coord": "Dative",
             "coordinate": "Dative",
@@ -3253,11 +3726,20 @@ class Mol:
             "dative_rev": "DativeEnd",
             "solid": "",
             "plain": "",
+            "single": "",
+            "double": "",
+            "triple": "",
+        }
+        order_override_map = {
+            "single": "1",
+            "double": "2",
+            "triple": "3",
         }
         st_key = str(style or "").strip().lower().replace("-", "_")
         if st_key not in disp_map:
             raise ValueError(f"Unknown bond style {style!r}; expected one of {sorted(disp_map.keys())}.")
         disp_val = disp_map[st_key]
+        ord_val_override = order_override_map.get(st_key)
         col_hex = normalize_hex_color(color) if color else None
         self._record_edit("set_bond", (site_or_pair, style), {"target": target, "color": color})
 
@@ -3284,8 +3766,24 @@ class Mol:
             else:
                 site_name = "C1" if raw_s.lower() == "anomeric" else raw_s
                 cid = self._resolve_site_id(site_name)
-                ring_ids = set(self._role_ids.values())
                 tgt_id = self._resolve_site_id(str(target)) if target is not None else None
+
+                def _is_ring_edge(u_id: str, v_id: str) -> bool:
+                    # True graph-theoretic cycle check: (u, v) is in a ring iff u can still reach v without this edge.
+                    seen_r: Set[str] = {u_id}
+                    stack_r: List[str] = [u_id]
+                    while stack_r:
+                        cur_r = stack_r.pop()
+                        for n_r, _ in adj.get(cur_r, []):
+                            if (cur_r == u_id and n_r == v_id) or (cur_r == v_id and n_r == u_id):
+                                continue
+                            if n_r == v_id:
+                                return True
+                            if n_r not in seen_r:
+                                seen_r.add(n_r)
+                                stack_r.append(n_r)
+                    return False
+
                 for nb_id, bd in adj.get(cid, []):
                     if tgt_id is not None:
                         if nb_id == tgt_id:
@@ -3296,10 +3794,18 @@ class Mol:
                         ord_v = float(bd.get("order", "1"))
                     except (TypeError, ValueError):
                         ord_v = 1.0
-                    if abs(ord_v - 1.0) <= 0.15 and nb_id not in ring_ids:
+                    if abs(ord_v - 1.0) <= 0.15 and not _is_ring_edge(cid, nb_id):
                         matched_bonds.append(bd)
 
         for bd in matched_bonds:
+            if ord_val_override is not None:
+                bd["order"] = ord_val_override
+                if ord_val_override != "1":
+                    bd["display"] = ""
+                    if ord_val_override == "2" and not bd.get("double_position"):
+                        bd["double_position"] = "Center"
+            elif disp_val in ("WedgeBegin", "WedgedHashBegin", "Wavy"):
+                bd["order"] = "1"
             if disp_val in ("Dative", "DativeEnd") and orient_pair is not None:
                 # Ensure arrow points from orient_pair[0] -> orient_pair[1] for 'dative'
                 if bd["b"] != orient_pair[0]:
@@ -3486,6 +3992,235 @@ class Mol:
                 )
         return self
 
+    def atom_ink_bbox(self, site: str) -> Tuple[float, float, float, float]:
+        """Return exact true visual ink bounding box (x0, y0, x1, y1) for atom/site `site`."""
+        nid = self._resolve_site_id(site)
+        nd = self._nodes[nid]
+        x, y = float(nd["x"]), float(nd["y"])
+        sz = float(nd.get("label_size", self.label_size))
+        spans = nd.get("label_spans")
+        if spans:
+            just = nd.get("label_just") or "Left"
+            ox, oy = nd.get("label_offset") or _label_anchor_offset(just, sz)
+            return measure_rich_bbox(spans, x + ox, y + oy, just=just, default_size=sz)
+        if int(nd.get("element", 6)) not in (0, 6):
+            sym = _element_symbol(int(nd["element"]))
+            if sym:
+                adj = self._adj_map()
+                nbs = adj.get(nid, [])
+                bo_sum = sum(
+                    float(bd["order"])
+                    for _, bd in nbs
+                    if str(bd.get("order", "1")).replace(".", "", 1).isdigit()
+                )
+                num_h = nd.get("num_h")
+                if num_h is None:
+                    shells = {7: 3, 8: 2, 9: 1, 15: 3, 16: 2, 17: 1, 35: 1, 53: 1}
+                    base_v = shells.get(int(nd["element"]), 0)
+                    num_h = max(0, int(round(base_v + int(nd.get("charge", 0)) - bo_sum))) if base_v else 0
+                disp = sym + (f"H{num_h}" if num_h > 1 else ("H" if num_h == 1 else ""))
+                w_h = sum(estimate_char_width(ch, sz) for ch in disp)
+                if num_h > 0 and nbs:
+                    avg_nx = sum(float(self._nodes[nb]["x"]) for nb, _ in nbs) / len(nbs)
+                    if x < avg_nx - 0.5:
+                        x0, x1 = x + 0.36 * sz - w_h, x + 0.36 * sz
+                    else:
+                        x0, x1 = x - 0.36 * sz, x - 0.36 * sz + w_h
+                else:
+                    x0, x1 = x - 0.5 * w_h, x + 0.5 * w_h
+                return (x0, y - 0.45 * sz, x1, y + 0.45 * sz)
+        # Unlabeled skeletal carbon vertex: compact core radius
+        r_core = max(2.2, 0.11 * self.bond_length)
+        return (x - r_core, y - r_core, x + r_core, y + r_core)
+
+    def all_ink_bboxes(self, *, exclude_sites: Sequence[str] = ()) -> List[Tuple[float, float, float, float]]:
+        """Return visual ink boxes of all atoms/labels in this Mol (optionally excluding endpoint sites)."""
+        ex_ids: Set[str] = set()
+        for s in exclude_sites:
+            try:
+                ex_ids.add(self._resolve_site_id(s))
+            except Exception:
+                pass
+        return [self.atom_ink_bbox(nid) for nid in self._nodes if nid not in ex_ids]
+
+    def clearance_point(
+        self,
+        site: str,
+        toward_xy: Tuple[float, float],
+        *,
+        margin: Optional[float] = None,
+    ) -> Tuple[float, float]:
+        """Return exact start/end anchor on the outer perimeter of `site`'s true ink box facing `toward_xy`."""
+        nid = self._resolve_site_id(site)
+        nd = self._nodes[nid]
+        ox, oy = float(nd["x"]), float(nd["y"])
+        box = self.atom_ink_bbox(nid)
+        pad = float(margin) if margin is not None else max(2.4, 0.11 * self.bond_length)
+        tx, ty = float(toward_xy[0]), float(toward_xy[1])
+        return ray_exit_bbox((ox, oy), (tx - ox, ty - oy), box, pad=pad, max_dist=max(24.0, 1.2 * self.bond_length))
+
+    def _auto_orient_node_label(self, nid: str) -> None:
+        """Orient a degree-1 terminal contracted label (OH<->HO, CO2Me<->MeO2C) away from its incoming bond."""
+        nd = self._nodes.get(nid)
+        if not nd or not nd.get("label_spans"):
+            return
+        adj = self._adj_map()
+        nbs = adj.get(nid, [])
+        if len(nbs) != 1:
+            return
+        nb_id = nbs[0][0]
+        nb = self._nodes.get(nb_id)
+        if nb is None:
+            return
+        dx = float(nd["x"]) - float(nb["x"])
+        if abs(dx) < 0.12 * self.bond_length:
+            return
+        want_just = "Right" if dx < 0.0 else "Left"
+        sz = float(nd.get("label_size", self.label_size))
+        ptxt = _plain_text_of_spans(nd["label_spans"])
+        nd["label_just"] = want_just
+        nd["label_offset"] = _label_anchor_offset(want_just, sz)
+        if ptxt:
+            flipped = flip_left_chem_label(ptxt) if want_just == "Right" else _unflip_right_chem_label(ptxt)
+            if flipped != ptxt:
+                nd["label_spans"] = parse_workbench_text(
+                    flipped,
+                    default_color=nd["color"],
+                    default_size=sz,
+                    auto_chem=True,
+                )
+
+    def nudge_atoms(
+        self,
+        sites: Sequence[str],
+        *,
+        dx_bl: float = 0.0,
+        dy_bl: float = 0.0,
+        dx: Optional[float] = None,
+        dy: Optional[float] = None,
+    ) -> "Mol":
+        """Translate a subset of atoms by exact bond-length (BL) or point offsets, like ChemDraw arrow-key nudging."""
+        off_x = float(dx) if dx is not None else float(dx_bl) * self.bond_length
+        off_y = float(dy) if dy is not None else float(dy_bl) * self.bond_length
+        if abs(off_x) < 1e-6 and abs(off_y) < 1e-6:
+            return self
+        resolved: Set[str] = set()
+        for s in sites:
+            resolved.add(self._resolve_site_id(s))
+        old_xy: Dict[str, Tuple[float, float]] = {
+            nid: (float(self._nodes[nid]["x"]), float(self._nodes[nid]["y"])) for nid in resolved
+        }
+        for nid in resolved:
+            self._nodes[nid]["x"] = old_xy[nid][0] + off_x
+            self._nodes[nid]["y"] = old_xy[nid][1] + off_y
+            self._auto_orient_node_label(nid)
+        # Shift decorations pinned to nudged atoms
+        for dec in self._decorations:
+            if dec.get("anchor_id") in resolved:
+                if "x" in dec:
+                    dec["x"] = float(dec["x"]) + off_x
+                if "y" in dec:
+                    dec["y"] = float(dec["y"]) + off_y
+        self._record_edit(
+            "nudge_atoms",
+            (list(sites),),
+            {"dx_bl": float(dx_bl), "dy_bl": float(dy_bl), "dx": dx, "dy": dy},
+        )
+        return self
+
+    def swing(
+        self,
+        site: str,
+        deg: Optional[float] = None,
+        *,
+        auto: bool = False,
+        flip: bool = False,
+        anchor: Optional[str] = None,
+    ) -> "Mol":
+        """Rigidly rotate or auto-resolve collisions for an exocyclic substituent subtree without distorting the core.
+
+        - ``mol.swing("C3", deg=30)`` rotates the exocyclic branch attached to C3 by +30 deg (CW in screen y-down).
+        - ``mol.swing("C3", flip=True)`` mirrors the exocyclic branch across its attachment bond axis.
+        - ``mol.swing("C3", auto=True)`` runs the deterministic FragmentSolver to pick the closest clash-free canonical angle.
+        """
+        adj = self._adj_map()
+        nid = self._resolve_site_id(site)
+        anchor_id: Optional[str] = self._resolve_site_id(anchor) if anchor is not None else None
+        sub_ids: Set[str] = set()
+
+        if anchor_id is not None:
+            sub_ids = collect_attached_subtree(self._nodes, self._bonds, anchor_id, nid)
+        else:
+            # First try treating `nid` as a ring/core anchor with exocyclic substituent(s)
+            exo_candidates: List[Tuple[str, Set[str]]] = []
+            for nb, _ in adj.get(nid, []):
+                st = collect_attached_subtree(self._nodes, self._bonds, nid, nb)
+                if st:
+                    exo_candidates.append((nb, st))
+            if len(exo_candidates) == 1:
+                anchor_id = nid
+                sub_ids = exo_candidates[0][1]
+            elif len(exo_candidates) > 1:
+                # Pick the smallest non-trivial substituent branch (or the one with a label / exocyclic group)
+                exo_candidates.sort(key=lambda pair: (len(pair[1]), pair[0]))
+                anchor_id = nid
+                sub_ids = exo_candidates[0][1]
+            else:
+                # `nid` itself may be the first atom of a substituent; pivot around its parent neighbor
+                for nb, _ in adj.get(nid, []):
+                    st = collect_attached_subtree(self._nodes, self._bonds, nb, nid)
+                    if st and len(st) < len(self._nodes):
+                        anchor_id = nb
+                        sub_ids = st
+                        break
+
+        if not anchor_id or not sub_ids:
+            return self
+
+        eff_deg = float(deg) if deg is not None else 0.0
+        eff_mirror = bool(flip)
+        if auto or (deg is None and not flip):
+            eff_deg, eff_mirror, _ = solve_subtree_discrete_swing(
+                self._nodes,
+                self._bonds,
+                anchor_id,
+                sub_ids,
+                bond_length=self.bond_length,
+            )
+
+        if abs(eff_deg) > 1e-5 or eff_mirror:
+            ax, ay = float(self._nodes[anchor_id]["x"]), float(self._nodes[anchor_id]["y"])
+            direct_child = next(
+                (nb for nb, _ in adj.get(anchor_id, []) if nb in sub_ids),
+                next(iter(sub_ids)),
+            )
+            adx = float(self._nodes[direct_child]["x"]) - ax
+            ady = float(self._nodes[direct_child]["y"]) - ay
+            alen = math.hypot(adx, ady) or 1.0
+            ux_ax, uy_ax = adx / alen, ady / alen
+            rad = math.radians(eff_deg)
+            c, s = math.cos(rad), math.sin(rad)
+
+            for sid in sub_ids:
+                rx = float(self._nodes[sid]["x"]) - ax
+                ry = float(self._nodes[sid]["y"]) - ay
+                if eff_mirror:
+                    proj = rx * ux_ax + ry * uy_ax
+                    rx = 2.0 * proj * ux_ax - rx
+                    ry = 2.0 * proj * uy_ax - ry
+                self._nodes[sid]["x"] = ax + rx * c - ry * s
+                self._nodes[sid]["y"] = ay + rx * s + ry * c
+
+            for sid in sub_ids:
+                self._auto_orient_node_label(sid)
+
+        self._record_edit(
+            "swing",
+            (site,),
+            {"deg": eff_deg, "auto": bool(auto), "flip": bool(eff_mirror), "anchor": anchor},
+        )
+        return self
+
     def _widest_exterior_dir(self, nid: str) -> Tuple[float, float]:
         """Return unit vector (ux, uy) bisecting the widest open exterior angular gap around atom `nid`."""
         nd = self._nodes[nid]
@@ -3590,19 +4325,76 @@ class Mol:
                 return (ox_v, oy_v, uv_v)
             uv = _dir_from_pos(ext_uv)
             dist = default_dist_bl * bl
+            # For auto-placed lone pairs/radicals on heteroatoms or labeled nodes (e.g. OH, NH2, SH, CO2H),
+            # inspect the real rendered atom ink bbox (which includes implicit H text!) and pick a clear direction.
+            if str(pos or "auto").strip().lower() == "auto":
+                ib = self.atom_ink_bbox(nid)
+                el_n = int(nd.get("element", 6) or 6)
+                has_txt = bool(nd.get("label_spans")) or (el_n != 6)
+                if has_txt and ib is not None:
+                    sp_chk = max(4.2, 0.26 * bl) * 0.55 if k in ("lone_pair", "lonepair", "lp") else 1.5
+                    def _hits_ink(px_t: float, py_t: float, uv_t: Tuple[float, float]) -> bool:
+                        tx_t, ty_t = -uv_t[1] * sp_chk, uv_t[0] * sp_chk
+                        for qx, qy in ((px_t, py_t), (px_t + tx_t, py_t + ty_t), (px_t - tx_t, py_t - ty_t)):
+                            if ib[0] - 2.6 <= qx <= ib[2] + 2.6 and ib[1] - 2.6 <= qy <= ib[3] + 2.6:
+                                return True
+                        return False
+
+                    tx_c, ty_c = sx + uv[0] * dist, sy + uv[1] * dist
+                    tail_right = (ib[2] - sx) > 0.45 * bl
+                    tail_left = (sx - ib[0]) > 0.45 * bl
+                    if _hits_ink(tx_c, ty_c, uv) or (tail_right and uv[0] > 0.45) or (tail_left and uv[0] < -0.45):
+                        # Collect neighbor bond directions so we stay well clear of covalent bonds too
+                        nbr_vecs: List[Tuple[float, float]] = []
+                        for b in self._bonds:
+                            if str(b.get("b")) == nid or str(b.get("e")) == nid:
+                                onid = str(b["e"]) if str(b["b"]) == nid else str(b["b"])
+                                if onid in self._nodes:
+                                    dx_b = float(self._nodes[onid]["x"]) - sx
+                                    dy_b = float(self._nodes[onid]["y"]) - sy
+                                    dl_b = max(1e-4, math.hypot(dx_b, dy_b))
+                                    nbr_vecs.append((dx_b / dl_b, dy_b / dl_b))
+                        best_cand = (0.0, -1.0)
+                        best_dist = max(dist, 0.56 * bl)
+                        best_score = -1e9
+                        for cand_uv in ((0.0, -1.0), (0.0, 1.0), (-0.7071, -0.7071), (0.7071, -0.7071), (-0.7071, 0.7071), (0.7071, 0.7071), (-1.0, 0.0), (1.0, 0.0)):
+                            # Never place a heteroatom's lone pair out past its attached H (H has no lone pair!)
+                            if (tail_right and cand_uv[0] > 0.45) or (tail_left and cand_uv[0] < -0.45):
+                                continue
+                            # Compute minimum distance along cand_uv to clear the ink bbox completely
+                            d_try = max(dist, 0.44 * bl)
+                            if abs(cand_uv[1]) > 0.5:
+                                half_h = max(abs(sy - ib[1]), abs(ib[3] - sy))
+                                d_try = max(d_try, (half_h + 3.4) / abs(cand_uv[1]))
+                            elif abs(cand_uv[0]) > 0.5:
+                                span_x = (ib[2] - sx) if cand_uv[0] > 0 else (sx - ib[0])
+                                d_try = max(d_try, (max(0.0, span_x) + 3.6) / abs(cand_uv[0]))
+                            px_c = sx + cand_uv[0] * d_try
+                            py_c = sy + cand_uv[1] * d_try
+                            in_box = _hits_ink(px_c, py_c, cand_uv)
+                            max_dot = max((cand_uv[0] * bx + cand_uv[1] * by for bx, by in nbr_vecs), default=-1.0)
+                            # Prefer close, clear vertical positions over far-right over-H positions
+                            dist_pen = 0.06 * (d_try / max(1.0, bl))
+                            sc = (-10.0 if in_box else 0.0) - max_dot - dist_pen + (0.25 if cand_uv == (0.0, -1.0) else 0.0)
+                            if sc > best_score:
+                                best_score = sc
+                                best_cand = cand_uv
+                                best_dist = d_try
+                        uv = best_cand
+                        dist = best_dist
             return (uv[0] * dist, uv[1] * dist, uv)
 
         if k in ("lone_pair", "lonepair", "lp"):
             dx_o, dy_o, uv = resolve_offset(0.36)
-            # Tangent perpendicular to exterior bisector; spacing scales cleanly with bond_length
-            sp_lp = max(4.2, 0.26 * bl)
-            tx_v, ty_v = -uv[1] * sp_lp, uv[0] * sp_lp
+            # Tangent perpendicular to exterior bisector; centered symmetrically around (sx+dx_o, sy+dy_o)
+            sp_lp = max(4.2, 0.24 * bl)
+            tx_v, ty_v = -uv[1] * (0.5 * sp_lp), uv[0] * (0.5 * sp_lp)
             self._decorations.append(
                 {
                     "kind": "symbol",
                     "symbol_type": "LonePair",
-                    "x": sx + dx_o,
-                    "y": sy + dy_o,
+                    "x": sx + dx_o - tx_v,
+                    "y": sy + dy_o - ty_v,
                     "x2": sx + dx_o + tx_v,
                     "y2": sy + dy_o + ty_v,
                     "color": col_hex,
@@ -3612,6 +4404,16 @@ class Mol:
 
         if k in ("radical", "dot", "electron"):
             nd["radical"] = 0
+            # Deduplicate any pre-existing Electron symbol near this atom so SMILES + decorate never double-dot
+            self._decorations = [
+                d
+                for d in self._decorations
+                if not (
+                    d.get("kind") == "symbol"
+                    and str(d.get("symbol_type", "")).lower() == "electron"
+                    and math.hypot(float(d.get("x", 0.0)) - sx, float(d.get("y", 0.0)) - sy) < 0.85 * bl
+                )
+            ]
             dx_o, dy_o, _ = resolve_offset(0.36)
             self._decorations.append(
                 {
@@ -4107,16 +4909,32 @@ class Mol:
         return self
 
     def _try_3d_restamp_flip(self, axis: str) -> bool:
-        """Re-stamp using ChemSmith's native true 3D rotate_180_h / rotate_180_v (solid front bold, zero hashed chairs)."""
+        """Re-stamp true 3D chair/sugar templates (rotate_180_h/v); preserve 2D rotations and active bond_length."""
         if not self._stamp_recipe:
             return False
-        cur_tr = str(self._stamp_recipe.get("transform") or "").strip().lower()
+        rec_raw = self._stamp_recipe
+        # True 3D restamp is only for 3D carbohydrate/chair templates; plain 2D molecules use fast 2D flip
+        # so custom rotations, stylesheet bond_length scaling, and edits are never wiped!
+        is_3d_sugar = bool(
+            rec_raw.get("sugar_spec")
+            or rec_raw.get("conformer")
+            or rec_raw.get("oxocarbenium_conformer")
+            or rec_raw.get("template")
+            or (self._scaffold_summary and any(s.get("conformer") for s in self._scaffold_summary))
+        )
+        if not is_3d_sugar:
+            return False
+        if any(t.get("op") == "rotate" for t in self._transform_history):
+            return False
+        cur_tr = str(rec_raw.get("transform") or "").strip().lower()
         if axis == "h":
             next_tr = None if cur_tr == "rotate_180_h" else "rotate_180_h"
         else:
             next_tr = None if cur_tr == "rotate_180_v" else "rotate_180_v"
         old_cx, old_cy = self.ring_cx, self.ring_cy
-        rec = copy.deepcopy(self._stamp_recipe)
+        old_bl = float(self.bond_length or _DEFAULT_BL)
+        old_ls = float(self.label_size or 11.0)
+        rec = copy.deepcopy(rec_raw)
         saved_edits = [
             (mname, tuple(a.clone() if isinstance(a, Mol) else copy.deepcopy(a) for a in args), copy.deepcopy(kw))
             for mname, args, kw in self._edit_log
@@ -4152,6 +4970,20 @@ class Mol:
             finally:
                 fresh._replaying = False
             fresh._edit_log = saved_edits
+            if abs(float(fresh.bond_length or _DEFAULT_BL) - old_bl) > 0.05 and float(fresh.bond_length or _DEFAULT_BL) > 1e-3:
+                sc = old_bl / float(fresh.bond_length or _DEFAULT_BL)
+                fcx, fcy = fresh.ring_cx, fresh.ring_cy
+                for nd_f in fresh._nodes.values():
+                    nd_f["x"] = fcx + (float(nd_f["x"]) - fcx) * sc
+                    nd_f["y"] = fcy + (float(nd_f["y"]) - fcy) * sc
+                    nd_f["label_size"] = old_ls
+                for dec_f in fresh._decorations:
+                    if "x" in dec_f:
+                        dec_f["x"] = fcx + (float(dec_f["x"]) - fcx) * sc
+                    if "y" in dec_f:
+                        dec_f["y"] = fcy + (float(dec_f["y"]) - fcy) * sc
+                fresh.bond_length = old_bl
+                fresh.label_size = old_ls
             fresh._translate(old_cx - fresh.ring_cx, old_cy - fresh.ring_cy)
         except Exception:
             return False
@@ -4457,8 +5289,26 @@ class Mol:
             else:
                 sz_d = float(dec.get("size", 12.0))
                 just_d = str(dec.get("just", "Center") or "Center")
-                sp_d = [RichSpan(dec["text"], bold=bool(dec.get("bold")), size=sz_d)]
+                if dec.get("rich") or dec.get("subtype") == "counterion":
+                    sp_d = parse_workbench_text(
+                        str(dec["text"]),
+                        default_color=str(dec.get("color") or "#000000"),
+                        default_size=sz_d,
+                        default_bold=bool(dec.get("bold")),
+                        default_italic=bool(dec.get("italic")),
+                        auto_chem=True,
+                    )
+                else:
+                    sp_d = [RichSpan(dec["text"], bold=bool(dec.get("bold")), size=sz_d)]
                 bx0, by0, bx1, by1 = measure_rich_bbox(sp_d, dec["x"], dec["y"], just=just_d, default_size=sz_d)
+                rot_d = abs(float(dec.get("rotation") or 0.0)) % 180.0
+                if 45.0 <= rot_d <= 135.0:
+                    # Swap horizontal/vertical spans around anchor center for vertical rotated text
+                    hw_r = 0.5 * (bx1 - bx0)
+                    hh_r = 0.5 * (by1 - by0)
+                    cx_r, cy_r = float(dec["x"]), float(dec["y"])
+                    bx0, bx1 = cx_r - hh_r, cx_r + hh_r
+                    by0, by1 = cy_r - hw_r, cy_r + hw_r
                 xs.extend([bx0, bx1])
                 ys.extend([by0, by1])
 
@@ -4508,6 +5358,24 @@ class Mol:
                         },
                     )
                 )
+                if dec.get("stroke"):
+                    scidx_h = color_table.register(str(dec["stroke"]))
+                    s_attr_h: Dict[str, str] = {
+                        "id": alloc_id(),
+                        "Z": alloc_z(),
+                        "GraphicType": "Oval",
+                        "OvalType": "Circle",
+                        "FillType": "None",
+                        "BoundingBox": f"{cx - r:.2f} {cy - r:.2f} {cx + r:.2f} {cy + r:.2f}",
+                        "Center3D": f"{cx:.2f} {cy:.2f} 0",
+                        "MajorAxisEnd3D": f"{cx + r:.2f} {cy:.2f} 0",
+                        "MinorAxisEnd3D": f"{cx:.2f} {cy + r:.2f} 0",
+                        "LineWidth": f"{float(dec.get('line_width', 1.15)):.2f}",
+                        "color": str(scidx_h),
+                    }
+                    if dec.get("dashed"):
+                        s_attr_h["LineType"] = "Dashed"
+                    bg_elems.append(ET.Element("graphic", s_attr_h))
             elif dec["kind"] == "highlight_poly":
                 pts_hp = [(float(px_h) + dx, float(py_h) + dy) for px_h, py_h in dec.get("points", ())]
                 if len(pts_hp) >= 3:
@@ -4670,16 +5538,15 @@ class Mol:
                 ox, oy = nd.get("label_offset") or _label_anchor_offset(just, sz)
                 tx = x + ox
                 ty = y + oy
-                t_el = ET.SubElement(
-                    n_el,
-                    "t",
-                    {
-                        "p": f"{tx:.2f} {ty:.2f}",
-                        "Justification": just,
-                        "LabelJustification": just,
-                        "LabelAlignment": just,
-                    },
-                )
+                t_attrs = {
+                    "p": f"{tx:.2f} {ty:.2f}",
+                    "Justification": just,
+                    "LabelJustification": just,
+                    "LabelAlignment": just,
+                }
+                if nd.get("label_line_height") is not None:
+                    t_attrs["LineHeight"] = f"{float(nd['label_line_height']):.3f}"
+                t_el = ET.SubElement(n_el, "t", t_attrs)
                 spans_to_s_elements(t_el, spans, color_table, default_size=sz)
 
         # Emit bonds in ascending original Z order so CrossingBonds preserve exact front/rear layering!
@@ -4702,12 +5569,38 @@ class Mol:
                 b_attr["Display"] = str(bd["display"])
             if bd.get("double_position") in ("Left", "Right", "Center"):
                 b_attr["DoublePosition"] = str(bd["double_position"])
+            if bd.get("line_width") is not None:
+                b_attr["LineWidth"] = f"{float(bd['line_width']):.2f}"
+            if bd.get("bold_width") is not None:
+                b_attr["BoldWidth"] = f"{float(bd['bold_width']):.2f}"
+            if bd.get("bond_spacing") is not None:
+                b_attr["BondSpacing"] = f"{float(bd['bond_spacing']):.1f}"
+            if bd.get("hash_spacing") is not None:
+                b_attr["HashSpacing"] = f"{float(bd['hash_spacing']):.2f}"
+            if bd.get("dash_pattern"):
+                dp_b = bd["dash_pattern"]
+                b_attr["DashPattern"] = ",".join(f"{float(v):.1f}" for v in dp_b) if isinstance(dp_b, (list, tuple)) else str(dp_b)
+            if bd.get("stroke_opacity") is not None and float(bd["stroke_opacity"]) < 0.999:
+                b_attr["StrokeOpacity"] = f"{float(bd['stroke_opacity']):.3f}"
             if cidx != 3:
                 b_attr["color"] = str(cidx)
+            if bd.get("end_color"):
+                ecidx = color_table.register(str(bd["end_color"]))
+                if ecidx != cidx:
+                    b_attr["EndColor"] = str(ecidx)
             cbs = [bond_id_map[cb] for cb in (bd.get("crossing_bonds") or []) if cb in bond_id_map]
             if cbs:
                 b_attr["CrossingBonds"] = " ".join(cbs)
             ET.SubElement(frag, "b", b_attr)
+
+        # Lookup map from unordered node pair -> emitted CDXML bond ID for native <bracketedgroup> binding
+        pair_to_bond_id: Dict[Tuple[str, str], str] = {}
+        for bd in self._bonds:
+            old_bid = bd["id"]
+            if old_bid in bond_id_map:
+                pair_to_bond_id[(bd["b"], bd["e"])] = bond_id_map[old_bid]
+                pair_to_bond_id[(bd["e"], bd["b"])] = bond_id_map[old_bid]
+        bracket_groups: Dict[str, Dict[str, Any]] = {}
 
         # 3. Foreground decorations (•, ••, ⊕, ⊖, wavy lines, symmetric-anhydride brackets & repeat counts)
         for dec in self._decorations:
@@ -4729,11 +5622,12 @@ class Mol:
                 fg_elems.append(ET.Element("graphic", l_attr))
             elif dec["kind"] == "bracket":
                 cidx = color_table.register(dec.get("color", "#000000"))
+                gid_br = alloc_id()
                 fg_elems.append(
                     ET.Element(
                         "graphic",
                         {
-                            "id": alloc_id(),
+                            "id": gid_br,
                             "Z": alloc_z(),
                             "GraphicType": "Bracket",
                             "BracketType": str(dec.get("bracket_type", "Round")),
@@ -4747,6 +5641,21 @@ class Mol:
                         },
                     )
                 )
+                gkey = dec.get("group_key")
+                if gkey:
+                    grp = bracket_groups.setdefault(
+                        str(gkey),
+                        {
+                            "subscript": str(dec.get("subscript", "n") or "n"),
+                            "inner_atoms": list(dec.get("inner_atoms") or ()),
+                            "attachments": [],
+                        },
+                    )
+                    cb = dec.get("cut_bond")
+                    bid_cb = pair_to_bond_id.get((cb[0], cb[1])) if isinstance(cb, (list, tuple)) and len(cb) == 2 else None
+                    ia_nid = dec.get("inner_atom")
+                    ia_id = node_id_map.get(str(ia_nid)) if ia_nid else None
+                    grp["attachments"].append((gid_br, bid_cb, ia_id))
             elif dec["kind"] == "symbol":
                 cidx = color_table.register(dec.get("color", "#000000"))
                 sx_s = float(dec["x"]) + dx
@@ -5008,26 +5917,64 @@ class Mol:
                 ty = dec["y"] + dy
                 sz_d = float(dec.get("size", 12.0))
                 just_d = str(dec.get("just", "Center") or "Center")
-                t_el = ET.Element(
-                    "t",
-                    {
-                        "id": alloc_id(),
-                        "Z": alloc_z(),
-                        "p": f"{tx:.2f} {ty:.2f}",
-                        "Justification": just_d,
-                        "CaptionJustification": just_d,
-                        "LabelJustification": just_d,
-                    },
-                )
-                sp = RichSpan(
-                    text=str(dec["text"]),
-                    color=dec["color"],
-                    bold=bool(dec.get("bold")),
-                    italic=bool(dec.get("italic")),
-                    size=sz_d,
-                )
-                spans_to_s_elements(t_el, [sp], color_table, default_size=sz_d)
+                t_attrs: Dict[str, str] = {
+                    "id": alloc_id(),
+                    "Z": alloc_z(),
+                    "p": f"{tx:.2f} {ty:.2f}",
+                    "Justification": just_d,
+                    "CaptionJustification": just_d,
+                    "LabelJustification": just_d,
+                }
+                if dec.get("rotation"):
+                    t_attrs["RotationAngle"] = f"{float(dec['rotation']):.2f}"
+                t_el = ET.Element("t", t_attrs)
+                if dec.get("rich") or dec.get("subtype") == "counterion":
+                    sp_list = parse_workbench_text(
+                        str(dec["text"]),
+                        default_color=str(dec["color"]),
+                        default_size=sz_d,
+                        default_bold=bool(dec.get("bold")),
+                        default_italic=bool(dec.get("italic")),
+                        auto_chem=True,
+                    )
+                    spans_to_s_elements(t_el, sp_list, color_table, default_size=sz_d)
+                else:
+                    sp = RichSpan(
+                        text=str(dec["text"]),
+                        color=dec["color"],
+                        bold=bool(dec.get("bold")),
+                        italic=bool(dec.get("italic")),
+                        size=sz_d,
+                    )
+                    spans_to_s_elements(t_el, [sp], color_table, default_size=sz_d)
                 fg_elems.append(t_el)
+
+        # Emit native ChemDraw <bracketedgroup> (0x8017) with <bracketattachment> & <crossingbond> bindings
+        for grp in bracket_groups.values():
+            sub_lbl = str(grp.get("subscript", "n") or "n").strip()
+            is_num_rep = False
+            try:
+                float(sub_lbl)
+                is_num_rep = True
+            except ValueError:
+                is_num_rep = False
+            bg_attrs: Dict[str, str] = {
+                "id": alloc_id(),
+                "BracketUsage": "MultipleGroup" if is_num_rep else "SRU",
+            }
+            if is_num_rep:
+                bg_attrs["RepeatCount"] = sub_lbl
+            else:
+                bg_attrs["SRULabel"] = sub_lbl
+            obj_ids = [node_id_map[nid] for nid in grp.get("inner_atoms", ()) if nid in node_id_map]
+            if obj_ids:
+                bg_attrs["BracketedObjectIDs"] = " ".join(obj_ids)
+            bg_el = ET.Element("bracketedgroup", bg_attrs)
+            for gid_br, bid_cb, ia_id in grp.get("attachments", ()):
+                ba_el = ET.SubElement(bg_el, "bracketattachment", {"id": alloc_id(), "GraphicID": gid_br})
+                if bid_cb and ia_id:
+                    ET.SubElement(ba_el, "crossingbond", {"id": alloc_id(), "BondID": bid_cb, "InnerAtomID": ia_id})
+            fg_elems.append(bg_el)
 
         return bg_elems, frag, fg_elems
 
@@ -5104,7 +6051,8 @@ class Mol:
             if cand is not None:
                 raw_smi = cand.get("smiles")
             elif _try_parse_truth_sugar(sot) is None:
-                raw_smi = sot
+                pep_s = _try_peptide_sequence_to_smiles(sot)
+                raw_smi = pep_s if pep_s is not None else sot
         if raw_smi:
             try:
                 rmol = Chem.MolFromSmiles(str(raw_smi))
@@ -5189,6 +6137,889 @@ class Mol:
             "kwargs": {str(k): self._encode_json_val(v) for k, v in kw.items()},
         }
 
+    def _pick_open_angle_rad(self, nid: str) -> float:
+        """Choose a natural ChemDraw growth angle (radians, screen y-down) away from existing neighbors."""
+        nd = self._nodes[nid]
+        x0, y0 = float(nd["x"]), float(nd["y"])
+        adj = self._adj_map()
+        nbs = adj.get(nid, [])
+        if not nbs:
+            return math.radians(-30.0)
+        angles = sorted(
+            math.atan2(float(self._nodes[nb]["y"]) - y0, float(self._nodes[nb]["x"]) - x0)
+            for nb, _ in nbs
+            if nb in self._nodes
+        )
+        if not angles:
+            return math.radians(-30.0)
+        if len(angles) == 1:
+            # Prefer a 120-degree zig-zag turning outward from the molecule centroid
+            a_back = angles[0]
+            cands = (a_back + math.radians(120.0), a_back - math.radians(120.0))
+            xs = [float(n["x"]) for n in self._nodes.values()]
+            ys = [float(n["y"]) for n in self._nodes.values()]
+            cx = sum(xs) / max(1, len(xs))
+            cy = sum(ys) / max(1, len(ys))
+            bl = float(self.bond_length)
+            best_a = cands[0]
+            best_d = -1.0
+            for ca in cands:
+                px, py = x0 + bl * math.cos(ca), y0 + bl * math.sin(ca)
+                d = math.hypot(px - cx, py - cy)
+                if d > best_d:
+                    best_d = d
+                    best_a = ca
+            return best_a
+        # Multi-neighbor vertex: bisect the largest angular gap
+        best_gap = -1.0
+        best_mid = math.radians(-30.0)
+        for i in range(len(angles)):
+            a1 = angles[i]
+            a2 = angles[i + 1] if (i + 1) < len(angles) else (angles[0] + 2.0 * math.pi)
+            gap = a2 - a1
+            if gap > best_gap:
+                best_gap = gap
+                best_mid = a1 + 0.5 * gap
+        return best_mid
+
+    def _make_carbon_node(self, x: float, y: float, *, color: str = "#000000") -> Dict[str, Any]:
+        nid = self._alloc_id()
+        return {
+            "id": nid,
+            "x": float(x),
+            "y": float(y),
+            "element": 6,
+            "charge": 0,
+            "radical": 0,
+            "isotope": 0,
+            "num_h": None,
+            "node_type": "Element",
+            "color": normalize_hex_color(color),
+            "label_just": "",
+            "label_display": "",
+            "label_spans": None,
+            "label_size": float(self.label_size),
+            "label_offset": None,
+            "inner_fragment": None,
+            "is_markush": False,
+            "is_truncation_tip": False,
+        }
+
+    def grow_bond(
+        self,
+        site_or_id: str,
+        *,
+        style: str = "single",
+        angle_deg: Optional[float] = None,
+        color: Optional[str] = None,
+    ) -> str:
+        """Grow a new 1.0 BL chemical bond and terminal carbon atom from an existing atom vertex."""
+        nid = self._resolve_site_id(str(site_or_id))
+        nd = self._nodes[nid]
+        x0, y0 = float(nd["x"]), float(nd["y"])
+        ang = math.radians(float(angle_deg)) if angle_deg is not None else self._pick_open_angle_rad(nid)
+        bl = float(self.bond_length)
+        nx = x0 + bl * math.cos(ang)
+        ny = y0 + bl * math.sin(ang)
+        col_hex = normalize_hex_color(color) if color else str(nd.get("color", "#000000"))
+
+        # Clear stale terminal hydrogen count/label on heteroatoms (e.g. OH -> O) when adding a new bond
+        if nd.get("element", 6) != 6 and nd.get("num_h") is not None and int(nd["num_h"]) > 0:
+            nd["num_h"] = max(0, int(nd["num_h"]) - 1)
+        plain_lbl = _plain_text_of_spans(nd.get("label_spans"))
+        if plain_lbl in ("OH", "HO", "SH", "HS"):
+            nd["label_spans"] = None
+            nd["label_display"] = ""
+            nd["num_h"] = 0
+        elif plain_lbl in ("NH2", "H2N"):
+            nd["label_spans"] = None
+            nd["label_display"] = ""
+            nd["num_h"] = 1
+        elif plain_lbl in ("NH", "HN"):
+            nd["label_spans"] = None
+            nd["label_display"] = ""
+            nd["num_h"] = 0
+
+        new_node = self._make_carbon_node(nx, ny, color=col_hex)
+        new_id = new_node["id"]
+        self._nodes[new_id] = new_node
+
+        st_key = str(style or "single").strip().lower().replace("-", "_")
+        order_s = {"single": "1", "double": "2", "triple": "3"}.get(st_key, "1")
+        disp_s = {
+            "wedge": "WedgeBegin",
+            "hash": "WedgedHashBegin",
+            "wavy": "Wavy",
+            "bold": "Bold",
+            "dashed": "Dash",
+            "dash": "Dash",
+            "dotted": "Dot",
+            "dot": "Dot",
+            "dative": "Dative",
+        }.get(st_key, "")
+        bid = self._alloc_id()
+        self._bonds.append(
+            {
+                "id": bid,
+                "b": nid,
+                "e": new_id,
+                "order": order_s,
+                "display": disp_s,
+                "double_position": "Center" if order_s == "2" else "",
+                "color": col_hex,
+                "z": 1,
+                "crossing_bonds": [],
+                "is_markush": False,
+            }
+        )
+        self._stamp_recipe = None
+        return new_id
+
+    def connect_atoms(
+        self,
+        u_site: str,
+        v_site: str,
+        *,
+        style: str = "single",
+        color: Optional[str] = None,
+    ) -> str:
+        """Connect two existing atoms with a chemical bond (ring closure / drag-snap), or update existing bond."""
+        u = self._resolve_site_id(str(u_site))
+        v = self._resolve_site_id(str(v_site))
+        if u == v:
+            raise ValueError("Cannot connect an atom to itself.")
+        for bd in self._bonds:
+            if {bd["b"], bd["e"]} == {u, v}:
+                self.set_bond((u, v), style=style, color=color)
+                return str(bd.get("id") or "")
+        for nid in (u, v):
+            nd = self._nodes[nid]
+            if nd.get("element", 6) != 6 and nd.get("num_h") is not None and int(nd["num_h"]) > 0:
+                nd["num_h"] = max(0, int(nd["num_h"]) - 1)
+            plain_lbl = _plain_text_of_spans(nd.get("label_spans"))
+            if plain_lbl in ("OH", "HO", "SH", "HS"):
+                nd["label_spans"] = None
+                nd["label_display"] = ""
+                nd["num_h"] = 0
+            elif plain_lbl in ("NH2", "H2N"):
+                nd["label_spans"] = None
+                nd["label_display"] = ""
+                nd["num_h"] = 1
+            elif plain_lbl in ("NH", "HN"):
+                nd["label_spans"] = None
+                nd["label_display"] = ""
+                nd["num_h"] = 0
+        st_key = str(style or "single").strip().lower().replace("-", "_")
+        order_s = {"single": "1", "double": "2", "triple": "3"}.get(st_key, "1")
+        disp_s = {
+            "wedge": "WedgeBegin",
+            "hash": "WedgedHashBegin",
+            "wavy": "Wavy",
+            "bold": "Bold",
+            "dashed": "Dash",
+            "dash": "Dash",
+            "dotted": "Dot",
+            "dot": "Dot",
+            "dative": "Dative",
+        }.get(st_key, "")
+        col_hex = normalize_hex_color(color) if color else str(self._nodes[u].get("color", "#000000"))
+        bid = self._alloc_id()
+        self._bonds.append(
+            {
+                "id": bid,
+                "b": u,
+                "e": v,
+                "order": order_s,
+                "display": disp_s,
+                "double_position": "Center" if order_s == "2" else "",
+                "color": col_hex,
+                "z": 1,
+                "crossing_bonds": [],
+                "is_markush": False,
+            }
+        )
+        self._stamp_recipe = None
+        return bid
+
+    def set_element_hotkey(self, site_or_id: str, symbol_or_group: str) -> "Mol":
+        """ChemDraw-style instant hotkey atom/group swap (e.g. 'O', 'N', 'Cl', 'NHBoc', 'C')."""
+        nid = self._resolve_site_id(str(site_or_id))
+        tok = str(symbol_or_group or "").strip()
+        nd = self._nodes[nid]
+        plain_elements = {
+            "C": 6, "N": 7, "O": 8, "S": 16, "P": 15,
+            "F": 9, "Cl": 17, "Br": 35, "I": 53, "B": 5, "Si": 14, "H": 1,
+        }
+        if not tok or tok == "C":
+            nd["element"] = 6
+            nd["node_type"] = "Element"
+            nd["label_spans"] = None
+            nd["label_display"] = ""
+            nd["num_h"] = None
+            nd["inner_fragment"] = None
+            self._stamp_recipe = None
+            return self
+        if tok in plain_elements:
+            nd["element"] = plain_elements[tok]
+            nd["node_type"] = "Element"
+            nd["label_spans"] = None
+            nd["label_display"] = ""
+            nd["num_h"] = None
+            nd["inner_fragment"] = None
+            self._stamp_recipe = None
+            return self
+        self.set_label(nid, tok)
+        self._stamp_recipe = None
+        return self
+
+    def check_valences(self) -> List[Dict[str, Any]]:
+        """Fast ChemDraw-style live valence audit returning red-box warnings for hypervalent atoms."""
+        adj = self._adj_map()
+        max_val_map = {
+            6: 4.0,   # C
+            7: 3.0,   # N (N+ -> 4)
+            8: 2.0,   # O (O+ -> 3)
+            9: 1.0,   # F
+            17: 1.0,  # Cl
+            35: 1.0,  # Br
+            53: 1.0,  # I
+            5: 3.0,   # B (B- -> 4)
+            14: 4.0,  # Si
+            15: 5.0,  # P
+            16: 6.0,  # S
+        }
+        warnings: List[Dict[str, Any]] = []
+        for nid, nd in self._nodes.items():
+            if nd.get("is_markush") or nd.get("node_type", "Element") != "Element":
+                continue
+            # Skip abbreviated superatom nicknames (e.g. CO2Me, Ph, OBn)
+            lbl_txt = _plain_text_of_spans(nd.get("label_spans"))
+            if lbl_txt and lbl_txt not in ("C", "N", "O", "S", "P", "F", "Cl", "Br", "I", "B", "Si", "OH", "HO", "NH", "HN", "NH2", "H2N", "SH", "HS", "CH3", "H3C", "Me"):
+                continue
+            el = int(nd.get("element", 6) or 6)
+            if el not in max_val_map:
+                continue
+            chg = int(nd.get("charge", 0) or 0)
+            rad = int(nd.get("radical", 0) or 0)
+            vmax = max_val_map[el]
+            if el == 7 and chg > 0:
+                vmax = 4.0
+            elif el == 8 and chg > 0:
+                vmax = 3.0
+            elif el == 5 and chg < 0:
+                vmax = 4.0
+            bond_sum = 0.0
+            for _, bd in adj.get(nid, []):
+                if bd.get("is_markush"):
+                    continue
+                if str(bd.get("display", "")) in ("Dative", "DativeEnd"):
+                    continue
+                try:
+                    bond_sum += float(bd.get("order", "1"))
+                except (TypeError, ValueError):
+                    bond_sum += 1.0
+            eff_val = bond_sum + rad
+            if eff_val > vmax + 0.05:
+                sym = _element_symbol(el) or f"Z{el}"
+                warnings.append(
+                    {
+                        "node_id": nid,
+                        "element": sym,
+                        "valence": round(eff_val, 1),
+                        "max_valence": round(vmax, 1),
+                        "x": float(nd["x"]),
+                        "y": float(nd["y"]),
+                        "message": f"化合价异常：{sym} 键级 {eff_val:g}（常规上限 {vmax:g}）",
+                    }
+                )
+        return warnings
+
+    def fuse_or_attach_ring(
+        self,
+        ring_kind: str,
+        *,
+        bond_uv: Optional[Tuple[str, str]] = None,
+        node_id: Optional[str] = None,
+        color: Optional[str] = None,
+    ) -> List[str]:
+        """Fuse a benzene/cyclohexane/cyclopentane ring onto an existing bond, or attach it to an atom."""
+        rk = str(ring_kind or "benzene").strip().lower()
+        n_sides = 5 if "5" in rk or "pent" in rk else 6
+        is_aromatic = rk in ("benzene", "phenyl", "ph", "ring_benzene")
+        col_hex = normalize_hex_color(color) if color else self.dominant_color()
+
+        def _min_dist_to_existing(pt_x: float, pt_y: float, skip_ids: Set[str]) -> float:
+            ds = [
+                math.hypot(pt_x - float(n["x"]), pt_y - float(n["y"]))
+                for k, n in self._nodes.items()
+                if k not in skip_ids
+            ]
+            return min(ds) if ds else 1e6
+
+        if bond_uv is not None:
+            u = self._resolve_site_id(str(bond_uv[0]))
+            v = self._resolve_site_id(str(bond_uv[1]))
+            shared_bd = next(
+                (bd for bd in self._bonds if {bd["b"], bd["e"]} == {u, v}),
+                None,
+            )
+            if shared_bd is None:
+                raise ValueError(f"Bond ({u}, {v}) not found for ring fusion.")
+            ux, uy = float(self._nodes[u]["x"]), float(self._nodes[u]["y"])
+            vx, vy = float(self._nodes[v]["x"]), float(self._nodes[v]["y"])
+            dx, dy = vx - ux, vy - uy
+            L = math.hypot(dx, dy)
+            if L < 4.0:
+                L = float(self.bond_length)
+                dx, dy = L, 0.0
+            ex, ey = dx / L, dy / L
+            # Two candidate outward normals (left/right of u->v)
+            apothem = L / (2.0 * math.tan(math.pi / n_sides))
+            mx, my = 0.5 * (ux + vx), 0.5 * (uy + vy)
+            cand_sides = [
+                (-ey, ex),
+                (ey, -ex),
+            ]
+            skip_s = {u, v}
+            best_norm = max(
+                cand_sides,
+                key=lambda nm: _min_dist_to_existing(mx + nm[0] * apothem, my + nm[1] * apothem, skip_s),
+            )
+            cx = mx + best_norm[0] * apothem
+            cy = my + best_norm[1] * apothem
+            rad = L / (2.0 * math.sin(math.pi / n_sides))
+            ang_u = math.atan2(uy - cy, ux - cx)
+            ang_v = math.atan2(vy - cy, vx - cx)
+            # Determine step sign from v continuing around the polygon back to u
+            diff_uv = (ang_v - ang_u + math.pi) % (2.0 * math.pi) - math.pi
+            step_ang = (2.0 * math.pi / n_sides) * (1.0 if diff_uv >= 0 else -1.0)
+
+            new_ids: List[str] = []
+            for k in range(1, n_sides - 1):
+                a_k = ang_v + step_ang * k
+                nd_k = self._make_carbon_node(cx + rad * math.cos(a_k), cy + rad * math.sin(a_k), color=col_hex)
+                self._nodes[nd_k["id"]] = nd_k
+                new_ids.append(nd_k["id"])
+
+            chain = [v, *new_ids, u]
+            # Check bridgehead valency so aromatic-on-aromatic fusion yields valid 10-pi naphthalene
+            # while aromatic-on-saturated fusion (e.g. cyclohexane -> tetralin) places 3 double bonds.
+            adj_cur = self._adj_map()
+            bridge_has_dbl = any(
+                str(bd_nb.get("order", "1")) in ("2", "1.5")
+                for bh in (u, v)
+                for _, bd_nb in adj_cur.get(bh, [])
+            )
+            for idx_e in range(len(chain) - 1):
+                a_id, b_id = chain[idx_e], chain[idx_e + 1]
+                is_dbl = is_aromatic and (
+                    (idx_e % 2 == 1) if bridge_has_dbl else (idx_e % 2 == 0)
+                )
+                pa = (float(self._nodes[a_id]["x"]), float(self._nodes[a_id]["y"]))
+                pb = (float(self._nodes[b_id]["x"]), float(self._nodes[b_id]["y"]))
+                self._bonds.append(
+                    {
+                        "id": self._alloc_id(),
+                        "b": a_id,
+                        "e": b_id,
+                        "order": "2" if is_dbl else "1",
+                        "display": "",
+                        "double_position": _ring_double_pos(pa, pb, (cx, cy)) if is_dbl else "",
+                        "color": col_hex,
+                        "z": 1,
+                        "crossing_bonds": [],
+                        "is_markush": False,
+                    }
+                )
+            self._stamp_recipe = None
+            return new_ids
+
+        if node_id is not None:
+            # Attach ring via a 1.0 BL single bond along the open angle of `node_id`
+            first_id = self.grow_bond(node_id, style="single", color=col_hex)
+            p_src = self._nodes[self._resolve_site_id(str(node_id))]
+            p_v0 = self._nodes[first_id]
+            ang_out = math.atan2(float(p_v0["y"]) - float(p_src["y"]), float(p_v0["x"]) - float(p_src["x"]))
+            bl = float(self.bond_length)
+            rad = bl / (2.0 * math.sin(math.pi / n_sides))
+            cx = float(p_v0["x"]) + rad * math.cos(ang_out)
+            cy = float(p_v0["y"]) + rad * math.sin(ang_out)
+            ang_v0 = ang_out + math.pi
+            ring_ids = [first_id]
+            for k in range(1, n_sides):
+                a_k = ang_v0 + k * (2.0 * math.pi / n_sides)
+                nd_k = self._make_carbon_node(cx + rad * math.cos(a_k), cy + rad * math.sin(a_k), color=col_hex)
+                self._nodes[nd_k["id"]] = nd_k
+                ring_ids.append(nd_k["id"])
+            for idx_e in range(n_sides):
+                a_id = ring_ids[idx_e]
+                b_id = ring_ids[(idx_e + 1) % n_sides]
+                is_dbl = is_aromatic and (idx_e % 2 == 0)
+                pa = (float(self._nodes[a_id]["x"]), float(self._nodes[a_id]["y"]))
+                pb = (float(self._nodes[b_id]["x"]), float(self._nodes[b_id]["y"]))
+                self._bonds.append(
+                    {
+                        "id": self._alloc_id(),
+                        "b": a_id,
+                        "e": b_id,
+                        "order": "2" if is_dbl else "1",
+                        "display": "",
+                        "double_position": _ring_double_pos(pa, pb, (cx, cy)) if is_dbl else "",
+                        "color": col_hex,
+                        "z": 1,
+                        "crossing_bonds": [],
+                        "is_markush": False,
+                    }
+                )
+            self._stamp_recipe = None
+            return ring_ids
+
+        raise ValueError("fuse_or_attach_ring requires either bond_uv or node_id.")
+
+    def clean_structure(
+        self,
+        *,
+        preserve_templates: bool = True,
+        enforce_chair: bool = False,
+    ) -> Dict[str, Any]:
+        """Template-aware ChemDraw-class structure cleanup (never flattens 4C1/1C4 chairs or 3D cages).
+
+        - Ordinary 2D organic molecules: full RDKit 2D coordinate cleanup normalized to `self.bond_length`,
+          rigidly aligned (rotation + translation only, zero chirality flip) back onto the original pose.
+        - Molecules containing pyranose chairs, 3D bridged/cage scaffolds, or transition-metal cores:
+          locks the stereochemical/3D core (plus well-formed direct axial/equatorial stubs) via RDKit
+          `coordMap` and cleanly normalizes distorted peripheral chains/substituents without flattening!
+        - When `enforce_chair=True`: upgrades flat 6-membered pyranose rings (5C+1O) to canonical 4C1 chair.
+        """
+        from rdkit import Geometry
+        from rdkit.Chem import AllChem
+        from ..scaffolds.templates import get_pyranose_template
+
+        real_nids = [nid for nid, nd in self._nodes.items() if not nd.get("is_markush")]
+        if len(real_nids) <= 1:
+            return {"ok": True, "changed": False, "preserved_templates": [], "locked_atoms": 0, "summary": "无需规整"}
+
+        bl = float(self.bond_length or _DEFAULT_BL)
+        orig_pts: Dict[str, Tuple[float, float]] = {
+            nid: (float(self._nodes[nid]["x"]), float(self._nodes[nid]["y"]))
+            for nid in real_nids
+        }
+        orig_cx = sum(p[0] for p in orig_pts.values()) / len(orig_pts)
+        orig_cy = sum(p[1] for p in orig_pts.values()) / len(orig_pts)
+
+        # Build topology-faithful RDKit mirror (abstract nicknames use placeholder C so 2D layout never fails)
+        rw = Chem.RWMol()
+        nid_to_idx: Dict[str, int] = {}
+        idx_to_nid: Dict[int, str] = {}
+        for nid in real_nids:
+            nd = self._nodes[nid]
+            el = nd.get("element", 6)
+            try:
+                anum = int(el)
+            except Exception:
+                anum = _PT.GetAtomicNumber(str(el)) if isinstance(el, str) else 6
+            if anum <= 0 or anum > 118 or nd.get("node_type") in ("GenericNickname", "Nickname", "Fragment"):
+                anum = 6
+            a = Chem.Atom(anum)
+            if nd.get("charge"):
+                try:
+                    a.SetFormalCharge(int(nd["charge"]))
+                except Exception:
+                    pass
+            idx = rw.AddAtom(a)
+            nid_to_idx[nid] = idx
+            idx_to_nid[idx] = nid
+
+        omap = {
+            "1": Chem.BondType.SINGLE,
+            "2": Chem.BondType.DOUBLE,
+            "3": Chem.BondType.TRIPLE,
+            "1.5": Chem.BondType.AROMATIC,
+        }
+        seen_edges: Set[Tuple[int, int]] = set()
+        for bd in self._bonds or []:
+            if bd.get("is_markush"):
+                continue
+            u_s = str(bd.get("b") or bd.get("u") or "")
+            v_s = str(bd.get("e") or bd.get("v") or "")
+            if u_s in nid_to_idx and v_s in nid_to_idx and u_s != v_s:
+                iu, iv = nid_to_idx[u_s], nid_to_idx[v_s]
+                ek = (min(iu, iv), max(iu, iv))
+                if ek not in seen_edges:
+                    seen_edges.add(ek)
+                    try:
+                        rw.AddBond(iu, iv, omap.get(str(bd.get("order", "1")), Chem.BondType.SINGLE))
+                    except Exception:
+                        pass
+
+        rdm = rw.GetMol()
+        try:
+            Chem.SanitizeMol(rdm)
+        except Exception:
+            try:
+                Chem.SanitizeMol(
+                    rdm,
+                    Chem.SanitizeFlags.SANITIZE_FINDRADICALS
+                    | Chem.SanitizeFlags.SANITIZE_SYMMRINGS
+                    | Chem.SanitizeFlags.SANITIZE_SETAROMATICITY,
+                )
+            except Exception:
+                try:
+                    Chem.GetSymmSSSR(rdm)
+                except Exception:
+                    pass
+
+        try:
+            sssr_rings: List[List[int]] = [list(r) for r in Chem.GetSymmSSSR(rdm)]
+        except Exception:
+            sssr_rings = []
+
+        locked_nids: Set[str] = set()
+        preserved_labels: List[str] = []
+        chair_upgraded = False
+
+        def _is_chair_like_ring(ring_nids: List[str]) -> bool:
+            """Geometric detector distinguishing chair/half-chair projections from flat regular hexagons."""
+            if len(ring_nids) != 6:
+                return False
+            pts = [orig_pts[n] for n in ring_nids]
+            angles: List[float] = []
+            for k in range(6):
+                p_prev = pts[(k - 1) % 6]
+                p_cur = pts[k]
+                p_next = pts[(k + 1) % 6]
+                v1 = (p_prev[0] - p_cur[0], p_prev[1] - p_cur[1])
+                v2 = (p_next[0] - p_cur[0], p_next[1] - p_cur[1])
+                n1, n2 = math.hypot(*v1), math.hypot(*v2)
+                if n1 < 1e-4 or n2 < 1e-4:
+                    continue
+                cos_a = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+                angles.append(math.degrees(math.acos(cos_a)))
+            # Compute PCA aspect ratio of the 6 vertices
+            cx_r = sum(p[0] for p in pts) / 6.0
+            cy_r = sum(p[1] for p in pts) / 6.0
+            sxx = sum((p[0] - cx_r) ** 2 for p in pts)
+            syy = sum((p[1] - cy_r) ** 2 for p in pts)
+            sxy = sum((p[0] - cx_r) * (p[1] - cy_r) for p in pts)
+            tr = sxx + syy
+            det = max(0.0, (sxx - syy) ** 2 + 4.0 * sxy * sxy)
+            l1 = 0.5 * (tr + math.sqrt(det))
+            l2 = max(1e-6, 0.5 * (tr - math.sqrt(det)))
+            aspect = math.sqrt(l1 / l2)
+            sharp_cnt = sum(1 for a in angles if a < 90.0 or a > 142.0)
+            return sharp_cnt >= 2 or aspect >= 1.52
+
+        def _is_pyranose_ring(ring_idx: List[int]) -> Optional[int]:
+            """Return index of ring oxygen if this 6-membered ring is 5C + 1O saturated/oxocarbenium pyranose."""
+            if len(ring_idx) != 6:
+                return None
+            o_idxs = [i for i in ring_idx if int(self._nodes[idx_to_nid[i]].get("element", 6)) == 8]
+            c_idxs = [i for i in ring_idx if int(self._nodes[idx_to_nid[i]].get("element", 6)) == 6]
+            if len(o_idxs) == 1 and len(c_idxs) == 5:
+                return o_idxs[0]
+            return None
+
+        if preserve_templates or enforce_chair:
+            # (a) Explicit sugar / conformer role metadata from ChemSmith semantic truth
+            sugar_roles = [self._role_ids[k] for k in ("C1", "C2", "C3", "C4", "C5", "O5") if k in self._role_ids and self._role_ids[k] in orig_pts]
+            if len(sugar_roles) >= 5:
+                locked_nids.update(sugar_roles)
+                conf_name = ""
+                for sc in (self._scaffold_summary or []):
+                    if isinstance(sc, dict) and sc.get("conformer"):
+                        conf_name = str(sc["conformer"])
+                        break
+                preserved_labels.append(f"糖环构象 ({conf_name})" if conf_name else "糖环椅式")
+
+            # (b) Explicit 3D cage / metallocene / folded template recipes
+            _3d_keys = (
+                "adamantane", "norbornane", "bcp_", "bch_", "cubane", "estrane",
+                "cp2ti", "rh2_", "ir_ppy", "ru_bpy", "oxo", "spiro", "haworth", "chair", "4c1", "1c4",
+            )
+            rec_str = ""
+            if isinstance(self._stamp_recipe, dict):
+                rec_str = " ".join(str(v) for v in self._stamp_recipe.values() if isinstance(v, str)).lower()
+            if any(k in rec_str for k in _3d_keys) and sssr_rings:
+                for r in sssr_rings:
+                    for ai in r:
+                        locked_nids.add(idx_to_nid[ai])
+                if "3D 骨架模板" not in preserved_labels and not preserved_labels:
+                    preserved_labels.append("3D 骨架模板")
+
+            # (c) Pure geometry + topology detection (works even on imported .cdx / hand-drawn structures!)
+            for r in sssr_rings:
+                r_nids = [idx_to_nid[ai] for ai in r]
+                o_idx = _is_pyranose_ring(r)
+                if o_idx is not None:
+                    if _is_chair_like_ring(r_nids):
+                        locked_nids.update(r_nids)
+                        if not any("糖环" in s or "椅式" in s for s in preserved_labels):
+                            preserved_labels.append("吡喃糖椅式")
+                    elif enforce_chair:
+                        # Upgrade flat 6-membered pyranose ring in-place to canonical 4C1 chair template!
+                        o_pos = r.index(o_idx)
+                        ordered_idx = r[o_pos:] + r[:o_pos]
+                        # Heuristic: choose direction so C5 (the ring carbon bearing an exocyclic CH2/C) sits at index 5
+                        adj_r = self._adj_map()
+                        def _exo_carbon_score(nid_c: str) -> int:
+                            r_set = set(r_nids)
+                            sc_v = 0
+                            for nb_id, _ in adj_r.get(nid_c, []):
+                                if nb_id not in r_set and int(self._nodes[nb_id].get("element", 6)) == 6:
+                                    sc_v += 2
+                            return sc_v
+
+                        c_after = idx_to_nid[ordered_idx[1]]
+                        c_before = idx_to_nid[ordered_idx[-1]]
+                        if _exo_carbon_score(c_after) > _exo_carbon_score(c_before):
+                            ordered_idx = [ordered_idx[0]] + list(reversed(ordered_idx[1:]))
+                        role_seq = ("O5", "C1", "C2", "C3", "C4", "C5")
+                        tpl = get_pyranose_template("4C1")
+                        rcx = sum(orig_pts[n][0] for n in r_nids) / 6.0
+                        rcy = sum(orig_pts[n][1] for n in r_nids) / 6.0
+                        for ai_k, rname in zip(ordered_idx, role_seq):
+                            tx, ty = tpl.coords[rname]
+                            nid_k = idx_to_nid[ai_k]
+                            orig_pts[nid_k] = (rcx + tx * bl, rcy + ty * bl)
+                            self._nodes[nid_k]["x"] = orig_pts[nid_k][0]
+                            self._nodes[nid_k]["y"] = orig_pts[nid_k][1]
+                            locked_nids.add(nid_k)
+                        chair_upgraded = True
+                        preserved_labels.append("已扶正为 4C1 椅式")
+
+            # (d) Bridged / cage polycycles (two rings sharing >= 3 atoms: adamantane, norbornane, BCP, [3.3.0])
+            for i in range(len(sssr_rings)):
+                s_i = set(sssr_rings[i])
+                for j in range(i + 1, len(sssr_rings)):
+                    if len(s_i & set(sssr_rings[j])) >= 3:
+                        for ai in (s_i | set(sssr_rings[j])):
+                            locked_nids.add(idx_to_nid[ai])
+                        if "3D 桥环 / 笼状骨架" not in preserved_labels:
+                            preserved_labels.append("3D 桥环 / 笼状骨架")
+
+            # (e) Transition metal coordination core
+            for nid in real_nids:
+                el_n = int(self._nodes[nid].get("element", 6) or 6)
+                if (21 <= el_n <= 30) or (39 <= el_n <= 48) or (57 <= el_n <= 80):
+                    locked_nids.add(nid)
+                    for nb_id, _ in self._adj_map().get(nid, []):
+                        if nb_id in orig_pts:
+                            locked_nids.add(nb_id)
+                    if "金属配位核" not in preserved_labels:
+                        preserved_labels.append("金属配位核")
+
+            # Keep well-formed direct axial/equatorial stubs attached to a preserved chair ring intact
+            if locked_nids and not chair_upgraded:
+                adj_cur = self._adj_map()
+                extra_stubs: Set[str] = set()
+                for nid in list(locked_nids):
+                    p0 = orig_pts[nid]
+                    for nb_id, _ in adj_cur.get(nid, []):
+                        if nb_id in locked_nids or nb_id not in orig_pts:
+                            continue
+                        nb_deg = len(adj_cur.get(nb_id, []))
+                        if nb_deg == 1:
+                            dist_b = math.hypot(orig_pts[nb_id][0] - p0[0], orig_pts[nb_id][1] - p0[1])
+                            if 0.78 * bl <= dist_b <= 1.28 * bl:
+                                extra_stubs.add(nb_id)
+                locked_nids.update(extra_stubs)
+
+        rdkit_bl = 1.5
+        scale_to_rd = rdkit_bl / bl
+        scale_from_rd = bl / rdkit_bl
+        new_pts: Dict[str, Tuple[float, float]] = {}
+
+        if locked_nids:
+            unlocked_nids = [n for n in real_nids if n not in locked_nids]
+            if not unlocked_nids:
+                # Entire molecule is a preserved 3D/chair core — keep exact coordinates intact
+                new_pts = dict(orig_pts)
+            else:
+                lock_list = list(locked_nids)
+                lcx = sum(orig_pts[n][0] for n in lock_list) / len(lock_list)
+                lcy = sum(orig_pts[n][1] for n in lock_list) / len(lock_list)
+                coord_map: Dict[int, Any] = {}
+                for n in lock_list:
+                    rx = (orig_pts[n][0] - lcx) * scale_to_rd
+                    ry = -(orig_pts[n][1] - lcy) * scale_to_rd
+                    coord_map[nid_to_idx[n]] = Geometry.Point2D(rx, ry)
+                try:
+                    AllChem.Compute2DCoords(rdm, coordMap=coord_map, canonOrient=False, clearConfs=True)
+                    conf = rdm.GetConformer()
+                    # Align RDKit's locked-atom centroid exactly onto (lcx, lcy) so peripheral bonds join seamlessly
+                    rd_lock_pts = {}
+                    for n in lock_list:
+                        pt = conf.GetAtomPosition(nid_to_idx[n])
+                        rd_lock_pts[n] = (lcx + pt.x * scale_from_rd, lcy - pt.y * scale_from_rd)
+                    shift_x = sum(orig_pts[n][0] - rd_lock_pts[n][0] for n in lock_list) / len(lock_list)
+                    shift_y = sum(orig_pts[n][1] - rd_lock_pts[n][1] for n in lock_list) / len(lock_list)
+                    for n in real_nids:
+                        if n in locked_nids:
+                            new_pts[n] = orig_pts[n]
+                        else:
+                            pt = conf.GetAtomPosition(nid_to_idx[n])
+                            new_pts[n] = (lcx + pt.x * scale_from_rd + shift_x, lcy - pt.y * scale_from_rd + shift_y)
+                except Exception:
+                    new_pts = dict(orig_pts)
+        else:
+            # Full ChemDraw-style 2D organic cleanup + rigid Kabsch rotation alignment (preserves orientation & chirality)
+            try:
+                AllChem.Compute2DCoords(rdm, clearConfs=True)
+                conf = rdm.GetConformer()
+                raw_new: Dict[str, Tuple[float, float]] = {}
+                for n in real_nids:
+                    pt = conf.GetAtomPosition(nid_to_idx[n])
+                    raw_new[n] = (pt.x * scale_from_rd, -pt.y * scale_from_rd)
+                # Normalize median bond length precisely to `bl`
+                blens = []
+                for bd in self._bonds or []:
+                    u_s, v_s = str(bd.get("b") or ""), str(bd.get("e") or "")
+                    if u_s in raw_new and v_s in raw_new:
+                        d_b = math.hypot(raw_new[v_s][0] - raw_new[u_s][0], raw_new[v_s][1] - raw_new[u_s][1])
+                        if d_b > 1e-3:
+                            blens.append(d_b)
+                if blens:
+                    blens.sort()
+                    med_b = blens[len(blens) // 2]
+                    k_sc = bl / med_b
+                    raw_new = {n: (p[0] * k_sc, p[1] * k_sc) for n, p in raw_new.items()}
+
+                ncx = sum(p[0] for p in raw_new.values()) / len(raw_new)
+                ncy = sum(p[1] for p in raw_new.values()) / len(raw_new)
+                # Optimal 2D pure rotation (no reflection) aligning raw_new -> orig_pts
+                num = 0.0
+                den = 0.0
+                for n in real_nids:
+                    px, py = orig_pts[n][0] - orig_cx, orig_pts[n][1] - orig_cy
+                    qx, qy = raw_new[n][0] - ncx, raw_new[n][1] - ncy
+                    num += qx * py - qy * px
+                    den += qx * px + qy * py
+                theta = math.atan2(num, den) if (abs(num) > 1e-6 or abs(den) > 1e-6) else 0.0
+                # Snap gentle orientation to clean 15-degree ChemDraw increments
+                theta = math.radians(round(math.degrees(theta) / 15.0) * 15.0)
+                ct, st = math.cos(theta), math.sin(theta)
+                for n in real_nids:
+                    qx, qy = raw_new[n][0] - ncx, raw_new[n][1] - ncy
+                    new_pts[n] = (orig_cx + qx * ct - qy * st, orig_cy + qx * st + qy * ct)
+            except Exception:
+                new_pts = dict(orig_pts)
+
+        # Write cleaned coordinates back while keeping all labels, colors, stereo wedges, and charges lossless
+        max_delta = 0.0
+        for nid, (nx, ny) in new_pts.items():
+            ox, oy = float(self._nodes[nid]["x"]), float(self._nodes[nid]["y"])
+            max_delta = max(max_delta, math.hypot(nx - ox, ny - oy))
+            self._nodes[nid]["x"] = float(nx)
+            self._nodes[nid]["y"] = float(ny)
+
+        # Refresh ring double-bond inner placement and heteroatom/group left-right orientation
+        ring_centers: List[Tuple[Set[str], Tuple[float, float]]] = []
+        for r in sssr_rings:
+            r_set = {idx_to_nid[ai] for ai in r}
+            rcx = sum(float(self._nodes[n]["x"]) for n in r_set) / len(r_set)
+            rcy = sum(float(self._nodes[n]["y"]) for n in r_set) / len(r_set)
+            ring_centers.append((r_set, (rcx, rcy)))
+        for bd in self._bonds or []:
+            if str(bd.get("order", "1")) == "2":
+                u_s, v_s = str(bd.get("b") or ""), str(bd.get("e") or "")
+                if u_s in self._nodes and v_s in self._nodes:
+                    for r_set, rc in ring_centers:
+                        if u_s in r_set and v_s in r_set:
+                            pa = (float(self._nodes[u_s]["x"]), float(self._nodes[u_s]["y"]))
+                            pb = (float(self._nodes[v_s]["x"]), float(self._nodes[v_s]["y"]))
+                            bd["double_position"] = _ring_double_pos(pa, pb, rc)
+                            break
+
+        for nid in real_nids:
+            if nid not in locked_nids or chair_upgraded:
+                try:
+                    self._auto_orient_node_label(nid)
+                except Exception:
+                    pass
+
+        # Hard invariant: snap near-vertical axial/terminal bonds to exact 90.0 deg
+        from ..invariants import enforce_vertical_bonds
+
+        vert_fixed = enforce_vertical_bonds(self, tol_deg=8.0)
+
+        if max_delta > 0.25 or chair_upgraded or vert_fixed > 0:
+            self._stamp_recipe = None
+
+        if preserved_labels:
+            uniq_lbls = list(dict.fromkeys(preserved_labels))
+            summary = f"已完成规整（已自动保护：{'、'.join(uniq_lbls)}）"
+        else:
+            summary = "已完成结构规整（键长与键角已恢复标准）"
+
+        return {
+            "ok": True,
+            "changed": bool(max_delta > 0.25 or chair_upgraded),
+            "preserved_templates": list(dict.fromkeys(preserved_labels)),
+            "locked_atoms": len(locked_nids),
+            "chair_upgraded": chair_upgraded,
+            "summary": summary,
+        }
+
+    def analyze(self) -> Dict[str, Any]:
+        """Compute exact RDKit formula, MW, exact mass, and 4-decimal HRMS adducts from live graph truth.
+
+        Uses the exact same abbreviation-expansion + unresolved-label audit as `reaction_table` and
+        `compute_elemental_analysis`: any unresolved abbreviation/placeholder label halts MW calculation
+        cleanly instead of silently dropping fragments or falling back to a stale SMILES recipe.
+        """
+        from rdkit.Chem import Descriptors, rdMolDescriptors
+
+        rdm = None
+        smi = ""
+        unresolved_labels: List[str] = []
+        if self._nodes:
+            try:
+                from ..surgical import _build_expanded_rdkit_with_audit
+
+                rdm, unresolved_labels = _build_expanded_rdkit_with_audit(self)
+                if rdm is not None:
+                    smi = Chem.MolToSmiles(rdm, isomericSmiles=True)
+            except Exception:
+                rdm = None
+
+        if unresolved_labels:
+            lbl_str = ", ".join(unresolved_labels)
+            return {
+                "ok": False,
+                "unresolved_labels": unresolved_labels,
+                "error": f"当前结构含未解析的基团/缩写标签 ({lbl_str})，暂停计算精确分子量；请展开完整结构或先注册对应缩写。",
+            }
+
+        if rdm is None and not self._nodes and isinstance(self._stamp_recipe, dict):
+            rec_smi = self._stamp_recipe.get("smiles") or self._stamp_recipe.get("smiles_or_template")
+            if isinstance(rec_smi, str) and rec_smi.strip():
+                pep_s = _try_peptide_sequence_to_smiles(rec_smi)
+                cand_s = pep_s or rec_smi.strip()
+                rdm = Chem.MolFromSmiles(cand_s)
+                if rdm is not None:
+                    smi = Chem.MolToSmiles(rdm, isomericSmiles=True)
+
+        if rdm is None:
+            return {"ok": False, "error": "当前结构含通式/未解析基团或无法构建合法化学图，无法直接计算精确分子量"}
+
+        formula = rdMolDescriptors.CalcMolFormula(rdm)
+        mw = Descriptors.MolWt(rdm)
+        exact = Descriptors.ExactMolWt(rdm)
+        h_mass = 1.007276
+        na_mass = 22.989218
+        k_mass = 38.963158
+        return {
+            "ok": True,
+            "smiles": smi,
+            "formula": formula,
+            "mw": round(mw, 2),
+            "exact_mass": round(exact, 4),
+            "m_plus_h": round(exact + h_mass, 4),
+            "m_plus_na": round(exact + na_mass, 4),
+            "m_plus_k": round(exact + k_mass, 4),
+            "m_minus_h": round(exact - h_mass, 4),
+        }
+
     def inspect(self) -> Dict[str, Any]:
         """Return a chemist-readable summary of conformer, ring substituent faces/eq-ax, motifs, and metrics."""
         scaffs = [copy.deepcopy(s) for s in (self._scaffold_summary or [])]
@@ -5234,6 +7065,7 @@ class Mol:
                 "label_spans": [sp.to_dict() for sp in spans] if spans is not None else None,
                 "label_size": float(nd.get("label_size", self.label_size)),
                 "label_offset": [float(off[0]), float(off[1])] if off is not None else None,
+                "label_line_height": float(nd["label_line_height"]) if nd.get("label_line_height") is not None else None,
                 "inner_fragment_xml": ET.tostring(inn, encoding="unicode") if inn is not None else None,
                 "is_markush": bool(nd.get("is_markush", False)),
                 "is_truncation_tip": bool(nd.get("is_truncation_tip", False)),
@@ -5253,6 +7085,13 @@ class Mol:
                     "z": int(bd.get("z", 1)),
                     "crossing_bonds": [str(c) for c in (bd.get("crossing_bonds") or [])],
                     "is_markush": bool(bd.get("is_markush", False)),
+                    **(
+                        {
+                            k_ex: bd[k_ex]
+                            for k_ex in ("line_width", "bold_width", "bond_spacing", "hash_spacing", "dash_pattern", "stroke_opacity", "end_color")
+                            if bd.get(k_ex) is not None
+                        }
+                    ),
                 }
             )
 
@@ -5314,6 +7153,11 @@ class Mol:
                 "label_spans": spans,
                 "label_size": float(nd.get("label_size", 14.0)),
                 "label_offset": lbl_off,
+                **(
+                    {"label_line_height": float(nd["label_line_height"])}
+                    if nd.get("label_line_height") is not None
+                    else {}
+                ),
                 "inner_fragment": inn_el,
                 "is_markush": bool(nd.get("is_markush", False)),
                 "is_truncation_tip": bool(nd.get("is_truncation_tip", False)),
@@ -5333,6 +7177,13 @@ class Mol:
                     "z": int(bd.get("z", 1)),
                     "crossing_bonds": [str(c) for c in (bd.get("crossing_bonds") or [])],
                     "is_markush": bool(bd.get("is_markush", False)),
+                    **(
+                        {
+                            k_ex: bd[k_ex]
+                            for k_ex in ("line_width", "bold_width", "bond_spacing", "hash_spacing", "dash_pattern", "stroke_opacity", "end_color")
+                            if bd.get(k_ex) is not None
+                        }
+                    ),
                 }
             )
 

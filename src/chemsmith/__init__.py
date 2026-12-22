@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from . import live
 from .io import normalize_external_cdxml
 from .pipeline import draw, draw_from_ir, preview_file, verify_file
 from .recipe import load_recipe, render_recipe
@@ -16,7 +17,7 @@ from .workbench import (
     run_workbench_ops,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.9.2"
 
 __all__ = [
     "__version__",

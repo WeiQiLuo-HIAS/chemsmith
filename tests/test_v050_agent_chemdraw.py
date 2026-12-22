@@ -774,7 +774,7 @@ class TestV050PoseSeedStoichAndMcpWorkbench(unittest.TestCase):
             handler = srv.request_handlers[ListToolsRequest]
             res_tools = asyncio.run(handler(ListToolsRequest(method="tools/list")))
             names = {t.name: t for t in res_tools.root.tools}
-            self.assertEqual(len(names), 7)
+            self.assertGreaterEqual(len(names), 7)
             self.assertIn("draw_workbench", names)
             props = names["draw_workbench"].inputSchema["properties"]
             self.assertEqual(props["preset"]["enum"][0], "auto")

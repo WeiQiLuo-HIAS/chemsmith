@@ -434,7 +434,7 @@ class TestV033Fixes(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_08_multihop_superatoms_and_upright_disaccharides(self) -> None:
         reg = AbbreviationRegistry(load_packs(include_user_packs=False))
-        self.assertEqual(len(reg.entries), 81)
+        self.assertEqual(len(reg.entries), 85)
         for req in ("CCl3", "N2", "NO2", "CF3", "NHBoc", "Ph"):
             self.assertIsNotNone(reg.get(req), f"Missing built-in abbreviation {req}")
 
