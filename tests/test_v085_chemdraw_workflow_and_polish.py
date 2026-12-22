@@ -70,10 +70,10 @@ class TestV085ChemDrawWorkflowAndPolish(unittest.TestCase):
 
     def test_01_honest_version_calibration(self) -> None:
         repo = Path(__file__).resolve().parent.parent
-        self.assertEqual(__version__, "0.6.0")
         ag_pkg = json.loads((repo / "shells" / "antigravity" / "plugin.json").read_text(encoding="utf-8"))
         dsh_pkg = json.loads((repo / "shells" / "dsh" / "package.json").read_text(encoding="utf-8"))
-        self.assertTrue(ag_pkg["version"].startswith(("0.8.", "0.9.")))
+        self.assertTrue(__version__.startswith(("0.9.", "1.")))
+        self.assertEqual(__version__, ag_pkg["version"])
         self.assertEqual(ag_pkg["version"], dsh_pkg["version"])
         inst_txt = (repo / "scripts" / "build_windows_installer.py").read_text(encoding="utf-8")
         self.assertIn(f'APP_VERSION = "{ag_pkg["version"]}"', inst_txt)
